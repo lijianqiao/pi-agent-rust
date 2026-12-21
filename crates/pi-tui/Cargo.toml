@@ -1,0 +1,20 @@
+[package]
+name = "pi-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+crossterm = "0.28"
+unicode-width = "0.2"
+unicode-segmentation = "1"
+pulldown-cmark = { version = "0.12", default-features = false }
+regex = { workspace = true }
+ignore = "0.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+crossterm_winapi = "0.9"

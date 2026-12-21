@@ -1,0 +1,407 @@
+//! Local packages are references. Remote packages are installed explicitly, never on startup.
+use crate::settings::{Scope, SettingsManager};
+use crate::tools::path_utils::resolve_path;
+use anyhow::{bail, ensure, Context, Result};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn source(entry: &Value) -> Option<&str> {
+    entry.as_str().or_else(|| entry.get("source")?.as_str())
+}
+
+fn entries(settings: &SettingsManager, scope: Scope) -> &[Value] {
+    let doc = match scope {
+        Scope::Global => settings.global_settings(),
+        Scope::Project => settings.project_settings(),
+    };
+    doc.get("packages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+fn remote(src: &str) -> bool {
+    src.starts_with("git:") || src.starts_with("npm:")
+}
+
+fn cache(base: &Path, src: &str) -> PathBuf {
+    base.join("packages")
+        .join(format!("{:x}", Sha256::digest(src.as_bytes())))
+}
+
+fn npm_name(spec: &str) -> Result<&str> {
+    let re =
+        regex::Regex::new(r"^((?:@[a-zA-Z0-9_-][\w.-]*/)?[a-zA-Z0-9_][\w.-]*)(?:@[\w.~^+-]+)?$")?;
+    let captures = re
+        .captures(spec)
+        .context("Expected npm:[@scope/]name[@version]")?;
+    Ok(captures.get(1).unwrap().as_str())
+}
+
+fn root(src: &str, base: &Path) -> Result<PathBuf> {
+    if let Some(spec) = src.strip_prefix("npm:") {
+        Ok(cache(base, src).join("node_modules").join(npm_name(spec)?))
+    } else if src.starts_with("git:") {
+        Ok(cache(base, src).join("repo"))
+    } else {
+        Ok(resolve_path(src, base))
+    }
+}
+
+fn run(cmd: &mut Command) -> Result<()> {
+    let status = cmd
+        .status()
+        .with_context(|| format!("Failed to start {:?}", cmd.get_program()))?;
+    ensure!(
+        status.success(),
+        "{:?} exited with {status}",
+        cmd.get_program()
+    );
+    Ok(())
+}
+
+fn managed(dir: &Path, src: &str) -> Result<()> {
+    ensure!(
+        !dir.is_symlink() && fs::read_to_string(dir.join(".pi-source"))? == src,
+        "Unrecognized package directory {}",
+        dir.display()
+    );
+    Ok(())
+}
+
+fn install(src: &str, base: &Path) -> Result<()> {
+    if !remote(src) {
+        return Resources::default().collect(&root(src, base)?);
+    }
+    let dest = cache(base, src);
+    let parent = dest.parent().unwrap();
+    fs::create_dir_all(parent)?;
+    let temp = tempfile::tempdir_in(parent)?;
+    let stage = temp.path().join("stage");
+    fs::create_dir(&stage)?;
+    let pkg = if let Some(spec) = src.strip_prefix("npm:") {
+        let name = npm_name(spec)?;
+        let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+        run(Command::new(npm).current_dir(&stage).args([
+            "install",
+            "--prefix",
+            ".",
+            "--no-save",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+            "--",
+            spec,
+        ]))?;
+        stage.join("node_modules").join(name)
+    } else {
+        let spec = src.trim_start_matches("git:");
+        let (url, branch) = match spec.rsplit_once('@') {
+            Some((url, branch)) if url.contains('/') => (url, Some(branch)),
+            _ => (spec, None),
+        };
+        let url = if url.contains("://") || url.starts_with("git@") {
+            url.to_owned()
+        } else {
+            format!("https://{url}")
+        };
+        ensure!(
+            ["https://", "ssh://", "git@", "file://"]
+                .iter()
+                .any(|p| url.starts_with(p)),
+            "Unsupported git URL"
+        );
+        let mut git = Command::new("git");
+        git.current_dir(&stage).args(["clone", "--depth", "1"]);
+        if let Some(branch) = branch {
+            git.args(["--branch", branch]);
+        }
+        run(git.args(["--", &url, "repo"]))?;
+        stage.join("repo")
+    };
+    Resources::default().collect(&pkg)?;
+    fs::write(stage.join(".pi-source"), src)?;
+    let previous = temp.path().join("previous");
+    if dest.exists() {
+        managed(&dest, src)?;
+        fs::rename(&dest, &previous)?;
+    }
+    if let Err(err) = fs::rename(&stage, &dest) {
+        if previous.exists() {
+            fs::rename(&previous, &dest)?;
+        }
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+pub fn command(
+    args: &[String],
+    local: bool,
+    cwd: &Path,
+    agent: &Path,
+    settings: &mut SettingsManager,
+) -> Result<()> {
+    let project = cwd.join(".pi");
+    let (scope, base) = if local {
+        (Scope::Project, project.as_path())
+    } else {
+        (Scope::Global, agent)
+    };
+    let mut items = entries(settings, scope).to_vec();
+    let cmd = args[0].as_str();
+    ensure!(args.len() <= 2, "Expected at most one package source");
+    ensure!(
+        settings.errors.is_empty(),
+        "Cannot manage packages with invalid settings"
+    );
+    let requested = args.get(1).map(|s| {
+        if remote(s) {
+            s.clone()
+        } else {
+            resolve_path(s, cwd).display().to_string()
+        }
+    });
+    let matches = |v: &Value| {
+        source(v).is_some_and(|s| {
+            requested
+                .as_ref()
+                .is_none_or(|r| s == r || (!remote(s) && resolve_path(s, base) == Path::new(r)))
+        })
+    };
+    if matches!(cmd, "list" | "update") {
+        let mut found = false;
+        for item in items.iter().filter(|v| matches(v)) {
+            let src = source(item).unwrap();
+            if cmd == "update" {
+                install(src, base)?;
+            }
+            println!("{src}");
+            found = true;
+        }
+        ensure!(found || requested.is_none(), "Package not found");
+        return Ok(());
+    }
+    let src = requested.as_deref().context("Expected package source")?;
+    match cmd {
+        "install" => {
+            install(src, base)?;
+            if !items.iter().any(matches) {
+                items.push(json!(src));
+            }
+        }
+        "remove" => {
+            ensure!(items.iter().any(matches), "Package not found");
+            items.retain(|v| !matches(v));
+        }
+        _ => bail!("Unknown package command"),
+    }
+    settings.set(scope, "packages", None, Value::Array(items));
+    if let Some(e) = settings.errors.last() {
+        bail!("{e}");
+    }
+    if cmd == "remove" && remote(src) {
+        let dir = cache(base, src);
+        if dir.exists() {
+            managed(&dir, src)?;
+            fs::remove_dir_all(dir)?;
+        }
+    }
+    println!("{cmd}: {src}");
+    Ok(())
+}
+
+#[derive(Default)]
+pub struct Resources {
+    pub extensions: Vec<String>,
+    pub skills: Vec<String>,
+    pub prompts: Vec<String>,
+    pub themes: Vec<String>,
+}
+
+impl Resources {
+    pub fn load(settings: &SettingsManager, agent: &Path, cwd: &Path, project: bool) -> Self {
+        Self::load_with_warnings(settings, agent, cwd, project, |message| {
+            eprintln!("Warning: {message}")
+        })
+    }
+
+    pub(crate) fn load_with_warnings(
+        settings: &SettingsManager,
+        agent: &Path,
+        cwd: &Path,
+        project: bool,
+        mut warn: impl FnMut(String),
+    ) -> Self {
+        let mut out = Self::default();
+        for (scope, base) in [
+            (Scope::Global, agent.to_owned()),
+            (Scope::Project, cwd.join(".pi")),
+        ] {
+            if scope == Scope::Project && !project {
+                continue;
+            }
+            for item in entries(settings, scope) {
+                let Some(src) = source(item) else { continue };
+                if item.get("autoload") == Some(&Value::Bool(false)) {
+                    continue;
+                }
+                let mut package = Self::default();
+                let result = root(src, &base).and_then(|p| {
+                    package.collect(&p)?;
+                    package.filter(&p, item)
+                });
+                if let Err(e) = result {
+                    warn(format!("无法加载包 {src}：{e}"));
+                    continue;
+                }
+                out.extensions.extend(package.extensions);
+                out.skills.extend(package.skills);
+                out.prompts.extend(package.prompts);
+                out.themes.extend(package.themes);
+            }
+        }
+        out
+    }
+
+    fn filter(&mut self, dir: &Path, item: &Value) -> Result<()> {
+        for (kind, paths) in [
+            ("extensions", &mut self.extensions),
+            ("skills", &mut self.skills),
+            ("prompts", &mut self.prompts),
+            ("themes", &mut self.themes),
+        ] {
+            let Some(filter) = item.get(kind) else {
+                continue;
+            };
+            let patterns: Vec<String> = serde_json::from_value(filter.clone())?;
+            if patterns.is_empty() {
+                paths.clear();
+                continue;
+            }
+            let mut include = vec![];
+            let mut exclude = vec![];
+            for pattern in &patterns {
+                let (out, glob) = match pattern.as_bytes().first() {
+                    Some(b'!' | b'-') => (&mut exclude, &pattern[1..]),
+                    Some(b'+') => (&mut include, &pattern[1..]),
+                    _ => (&mut include, pattern.as_str()),
+                };
+                out.push(
+                    globset::GlobBuilder::new(glob)
+                        .literal_separator(true)
+                        .build()?
+                        .compile_matcher(),
+                );
+            }
+            let mut files = vec![];
+            for path in paths.drain(..).map(PathBuf::from) {
+                if path.is_file() {
+                    files.push(path);
+                } else if kind == "extensions" {
+                    use crate::extensions::loader;
+                    files.extend(
+                        loader::resolve_extension_entries(&path)
+                            .unwrap_or_else(|| loader::discover_extensions_in_dir(&path)),
+                    );
+                } else {
+                    let ext = if kind == "themes" { "json" } else { "md" };
+                    files.extend(
+                        ignore::WalkBuilder::new(&path)
+                            .build()
+                            .flatten()
+                            .map(|e| e.into_path())
+                            .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == ext)),
+                    );
+                }
+            }
+            for file in files {
+                let rel = file.strip_prefix(dir)?;
+                if (include.is_empty() || include.iter().any(|g| g.is_match(rel)))
+                    && !exclude.iter().any(|g| g.is_match(rel))
+                {
+                    paths.push(file.display().to_string());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect(&mut self, dir: &Path) -> Result<()> {
+        if dir.is_file() {
+            self.extensions.push(dir.display().to_string());
+            return Ok(());
+        }
+        ensure!(dir.is_dir(), "Package not found at {}", dir.display());
+        let file = dir.join("package.json");
+        let manifest: Value = if file.is_file() {
+            serde_json::from_slice(&fs::read(file)?)?
+        } else {
+            Value::Null
+        };
+        let pi = manifest.get("pi").and_then(Value::as_object);
+        for (kind, out) in [
+            ("extensions", &mut self.extensions),
+            ("skills", &mut self.skills),
+            ("prompts", &mut self.prompts),
+            ("themes", &mut self.themes),
+        ] {
+            let Some(value) = pi.and_then(|m| m.get(kind)) else {
+                if pi.is_none() && dir.join(kind).is_dir() {
+                    out.push(dir.join(kind).display().to_string());
+                }
+                continue;
+            };
+            let paths: Vec<String> = serde_json::from_value(value.clone())
+                .with_context(|| format!("Invalid pi.{kind}"))?;
+            for path in paths {
+                let p = dir.join(&path);
+                ensure!(
+                    p.exists() && p.canonicalize()?.starts_with(dir.canonicalize()?),
+                    "Invalid pi.{kind} path {path}"
+                );
+                out.push(p.display().to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn filters_narrow_resources_and_can_disable_extensions() {
+        let d = tempfile::tempdir().unwrap();
+        for path in ["extensions", "prompts"] {
+            fs::create_dir(d.path().join(path)).unwrap();
+        }
+        for name in ["one", "two"] {
+            fs::write(d.path().join(format!("prompts/{name}.md")), "test").unwrap();
+        }
+        let mut r = Resources::default();
+        r.collect(d.path()).unwrap();
+        r.filter(
+            d.path(),
+            &json!({"extensions":[],"prompts":["prompts/*.md","!prompts/two.md"]}),
+        )
+        .unwrap();
+        assert!(r.extensions.is_empty());
+        assert_eq!(r.prompts.len(), 1);
+        assert_eq!(Path::new(&r.prompts[0]), d.path().join("prompts/one.md"));
+    }
+
+    #[test]
+    fn npm_specs_are_package_names() {
+        assert_eq!(npm_name("@org/tools@1.0.0").unwrap(), "@org/tools");
+        assert_eq!(npm_name("tools@latest").unwrap(), "tools");
+        for invalid in ["--global", "../path", "name & cmd", "https://example.org"] {
+            assert!(npm_name(invalid).is_err());
+        }
+    }
+}

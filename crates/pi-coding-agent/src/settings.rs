@@ -1,0 +1,813 @@
+//! Settings: global `~/.pi/agent/settings.json` deep-merged with project `.pi/settings.json`
+//! (port of `core/settings-manager.ts`).
+//!
+//! Settings are kept as JSON so unknown keys survive round trips. Writes only touch the
+//! fields this session changed, re-reading the file under a lock first, so two pi processes
+//! editing different settings don't clobber each other.
+
+use crate::config::{get_agent_dir, CONFIG_DIR_NAME};
+use crate::frontmatter::strip_bom;
+use crate::tools::path_utils::normalize_path;
+use pi_ai::ThinkingLevel;
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_TOOL_NAMES: &[&str] = &["read", "bash", "edit", "write"];
+
+pub mod defaults {
+    pub const COMPACTION_ENABLED: bool = true;
+    pub const COMPACTION_RESERVE_TOKENS: u64 = 16384;
+    pub const COMPACTION_KEEP_RECENT_TOKENS: u64 = 20000;
+    pub const BRANCH_SUMMARY_RESERVE_TOKENS: u64 = 16384;
+    pub const RETRY_ENABLED: bool = true;
+    pub const RETRY_MAX_RETRIES: u64 = 3;
+    pub const RETRY_BASE_DELAY_MS: u64 = 2000;
+    pub const RETRY_MAX_AGENT_DELAY_MS: u64 = 60_000;
+    pub const PROVIDER_MAX_RETRY_DELAY_MS: u64 = 60_000;
+    pub const STEERING_MODE: &str = "one-at-a-time";
+    pub const FOLLOW_UP_MODE: &str = "one-at-a-time";
+    pub const TRANSPORT: &str = "auto";
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Global,
+    Project,
+}
+
+fn is_obj(v: &Value) -> bool {
+    v.is_object()
+}
+
+/// Recursive merge: objects merge, everything else is replaced by the override.
+pub fn deep_merge(base: &Value, over: &Value) -> Value {
+    match (base, over) {
+        (Value::Object(b), Value::Object(o)) => {
+            let mut out = b.clone();
+            for (k, ov) in o {
+                let merged = match b.get(k) {
+                    Some(bv) if is_obj(bv) && is_obj(ov) => deep_merge(bv, ov),
+                    _ => ov.clone(),
+                };
+                out.insert(k.clone(), merged);
+            }
+            Value::Object(out)
+        }
+        _ => over.clone(),
+    }
+}
+
+pub fn is_tool_modifier(e: &str) -> bool {
+    e.starts_with('+') || e.starts_with('-')
+}
+
+/// Validate a `--tools` style list; returns the problem, if any.
+pub fn get_tool_list_error(entries: &[String]) -> Option<String> {
+    let mods: Vec<&String> = entries.iter().filter(|e| is_tool_modifier(e)).collect();
+    if mods.is_empty() {
+        return None;
+    }
+    if mods.len() < entries.len() {
+        return Some("tool names cannot be mixed with +name or -name entries".into());
+    }
+    mods.iter()
+        .find(|e| e.contains('*'))
+        .map(|p| format!("+name and -name entries take exact tool names, not patterns: {p}"))
+}
+
+/// Apply `+name` / `-name` entries to `base` in order.
+pub fn apply_tool_modifiers(base: &[String], entries: &[String]) -> Vec<String> {
+    let mut tools = base.to_vec();
+    for e in entries.iter().filter(|e| is_tool_modifier(e)) {
+        let name = &e[1..];
+        let idx = tools.iter().position(|t| t == name);
+        if e.starts_with('+') && idx.is_none() && !name.is_empty() {
+            tools.push(name.to_string());
+        } else if e.starts_with('-') {
+            if let Some(i) = idx {
+                tools.remove(i);
+            }
+        }
+    }
+    tools
+}
+
+fn resolve_default_tools(entries: &[String]) -> Vec<String> {
+    let plain: Vec<String> = entries
+        .iter()
+        .filter(|e| !is_tool_modifier(e))
+        .cloned()
+        .collect();
+    let base = if !plain.is_empty() || entries.is_empty() {
+        plain
+    } else {
+        DEFAULT_TOOL_NAMES.iter().map(|s| s.to_string()).collect()
+    };
+    apply_tool_modifiers(&base, entries)
+}
+
+/// Merge two layers; `defaultTools` lists of only modifiers append instead of replace.
+pub fn merge_settings(base: &Value, over: &Value) -> Value {
+    let mut merged = deep_merge(base, over);
+    if let (Some(Value::Array(b)), Some(Value::Array(o))) =
+        (base.get("defaultTools"), over.get("defaultTools"))
+    {
+        if o.iter()
+            .all(|v| v.as_str().map(is_tool_modifier).unwrap_or(false))
+        {
+            let mut all = b.clone();
+            all.extend(o.iter().cloned());
+            merged["defaultTools"] = Value::Array(all);
+        }
+    }
+    merged
+}
+
+/// Upgrade legacy keys (queueMode, websockets, showCacheMissNotices, skills object).
+pub fn migrate_settings(mut s: Map<String, Value>) -> Map<String, Value> {
+    if s.contains_key("queueMode") && !s.contains_key("steeringMode") {
+        let v = s.remove("queueMode").unwrap();
+        s.insert("steeringMode".into(), v);
+    }
+    if !s.contains_key("transport") {
+        if let Some(Value::Bool(b)) = s.get("websockets").cloned() {
+            s.insert(
+                "transport".into(),
+                json!(if b { "websocket" } else { "sse" }),
+            );
+            s.remove("websockets");
+        }
+    }
+    if let Some(Value::Bool(shown)) = s.get("showCacheMissNotices").cloned() {
+        let mut notices = json!({"cacheMisses": shown, "cacheWarming": shown, "compactionCosts": shown, "reasoningDrops": shown});
+        if let Some(Value::Object(existing)) = s.get("notices") {
+            for (k, v) in existing {
+                notices[k] = v.clone();
+            }
+        }
+        s.insert("notices".into(), notices);
+    }
+    s.remove("showCacheMissNotices");
+    if let Some(Value::Object(skills)) = s.get("skills").cloned() {
+        if let Some(e) = skills.get("enableSkillCommands") {
+            if !s.contains_key("enableSkillCommands") {
+                s.insert("enableSkillCommands".into(), e.clone());
+            }
+        }
+        match skills.get("customDirectories") {
+            Some(Value::Array(a)) if !a.is_empty() => {
+                s.insert("skills".into(), Value::Array(a.clone()));
+            }
+            _ => {
+                s.remove("skills");
+            }
+        }
+    }
+    s
+}
+
+fn load_file(path: &Path) -> (Value, Option<String>) {
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (json!({}), None),
+        Err(e) => (
+            json!({}),
+            Some(format!("无法读取设置 {}：{e}", path.display())),
+        ),
+        Ok(c) => match serde_json::from_str::<Value>(strip_bom(&c)) {
+            Ok(Value::Object(m)) => (Value::Object(migrate_settings(m)), None),
+            Ok(_) => (
+                json!({}),
+                Some(format!(
+                    "Invalid settings file {}: expected an object",
+                    path.display()
+                )),
+            ),
+            Err(e) => (
+                json!({}),
+                Some(format!("Failed to parse {}: {e}", path.display())),
+            ),
+        },
+    }
+}
+
+pub struct SettingsManager {
+    global_path: Option<PathBuf>,
+    project_path: Option<PathBuf>,
+    global: Value,
+    project: Value,
+    merged: Value,
+    overrides: Value,
+    /// Top-level fields changed this session, with the nested keys changed (empty = whole field).
+    modified: BTreeMap<Scope2, BTreeMap<String, BTreeSet<String>>>,
+    pub errors: Vec<String>,
+    global_load_error: bool,
+    project_load_error: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Scope2 {
+    Global,
+    Project,
+}
+
+impl SettingsManager {
+    pub fn create(cwd: &Path, agent_dir: Option<&Path>) -> Self {
+        Self::for_project(cwd, agent_dir, true)
+    }
+
+    pub fn for_project(cwd: &Path, agent_dir: Option<&Path>, trusted: bool) -> Self {
+        let agent_dir = agent_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(get_agent_dir);
+        let gp = agent_dir.join("settings.json");
+        let pp = cwd.join(CONFIG_DIR_NAME).join("settings.json");
+        let (g, ge) = load_file(&gp);
+        let (p, pe) = if trusted {
+            load_file(&pp)
+        } else {
+            (json!({}), None)
+        };
+        let mut m = SettingsManager {
+            global_path: Some(gp),
+            project_path: trusted.then_some(pp),
+            global: g,
+            project: p,
+            merged: json!({}),
+            overrides: json!({}),
+            modified: BTreeMap::new(),
+            errors: ge.iter().chain(pe.iter()).cloned().collect(),
+            global_load_error: ge.is_some(),
+            project_load_error: pe.is_some(),
+        };
+        m.remerge();
+        m
+    }
+
+    /// Settings that never touch disk.
+    pub fn in_memory(global: Value) -> Self {
+        let mut m = SettingsManager {
+            global_path: None,
+            project_path: None,
+            global: Value::Object(migrate_settings(
+                global.as_object().cloned().unwrap_or_default(),
+            )),
+            project: json!({}),
+            merged: json!({}),
+            overrides: json!({}),
+            modified: BTreeMap::new(),
+            errors: vec![],
+            global_load_error: false,
+            project_load_error: false,
+        };
+        m.remerge();
+        m
+    }
+
+    fn remerge(&mut self) {
+        self.merged = merge_settings(
+            &merge_settings(&self.global, &self.project),
+            &self.overrides,
+        );
+    }
+
+    /// Runtime overrides (e.g. from CLI flags) layered over both files, never saved.
+    pub fn apply_overrides(&mut self, overrides: Value) {
+        self.overrides = merge_settings(&self.overrides, &overrides);
+        self.remerge();
+    }
+
+    pub fn reload(&mut self) {
+        self.errors.clear();
+        if let Some(p) = &self.global_path {
+            let (g, e) = load_file(p);
+            self.global_load_error = e.is_some();
+            if let Some(error) = e {
+                self.errors.push(error);
+            } else {
+                self.global = g;
+            }
+        }
+        if let Some(p) = &self.project_path {
+            let (pr, e) = load_file(p);
+            self.project_load_error = e.is_some();
+            if let Some(error) = e {
+                self.errors.push(error);
+            } else {
+                self.project = pr;
+            }
+        }
+        self.modified.clear();
+        self.remerge();
+    }
+
+    pub fn settings(&self) -> &Value {
+        &self.merged
+    }
+    pub fn global_load_failed(&self) -> bool {
+        self.global_load_error
+    }
+    pub fn global_settings(&self) -> &Value {
+        &self.global
+    }
+    pub fn project_settings(&self) -> &Value {
+        &self.project
+    }
+
+    fn get(&self, path: &[&str]) -> Option<&Value> {
+        let mut v = &self.merged;
+        for k in path {
+            v = v.get(*k)?;
+        }
+        (!v.is_null()).then_some(v)
+    }
+    fn get_str(&self, path: &[&str]) -> Option<String> {
+        self.get(path).and_then(|v| v.as_str()).map(String::from)
+    }
+    fn get_bool(&self, path: &[&str], d: bool) -> bool {
+        self.get(path).and_then(|v| v.as_bool()).unwrap_or(d)
+    }
+    fn get_u64(&self, path: &[&str], d: u64) -> u64 {
+        self.get(path).and_then(|v| v.as_u64()).unwrap_or(d)
+    }
+    fn get_strings(&self, key: &str) -> Vec<String> {
+        self.get(&[key])
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Set `field` (or `field.nested`) in a scope and persist just that change.
+    pub fn set(&mut self, scope: Scope, field: &str, nested: Option<&str>, value: Value) {
+        let (target, s2) = match scope {
+            Scope::Global => (&mut self.global, Scope2::Global),
+            Scope::Project => (&mut self.project, Scope2::Project),
+        };
+        if !target.is_object() {
+            *target = json!({});
+        }
+        match nested {
+            None => {
+                if value.is_null() {
+                    target.as_object_mut().unwrap().remove(field);
+                } else {
+                    target[field] = value;
+                }
+            }
+            Some(n) => {
+                if !target.get(field).map(is_obj).unwrap_or(false) {
+                    target[field] = json!({});
+                }
+                target[field][n] = value;
+            }
+        }
+        let entry = self
+            .modified
+            .entry(s2)
+            .or_default()
+            .entry(field.to_string())
+            .or_default();
+        if let Some(n) = nested {
+            entry.insert(n.to_string());
+        } else {
+            entry.clear();
+        }
+        self.remerge();
+        self.save(s2);
+    }
+
+    fn save(&mut self, s2: Scope2) {
+        let (path, snapshot, load_err) = match s2 {
+            Scope2::Global => (
+                self.global_path.clone(),
+                self.global.clone(),
+                self.global_load_error,
+            ),
+            Scope2::Project => (
+                self.project_path.clone(),
+                self.project.clone(),
+                self.project_load_error,
+            ),
+        };
+        // Never overwrite a file we couldn't parse.
+        let (Some(path), false) = (path, load_err) else {
+            return;
+        };
+        let modified = self.modified.get(&s2).cloned().unwrap_or_default();
+        if let Err(e) = persist(&path, &snapshot, &modified) {
+            self.errors
+                .push(format!("Failed to save {}: {e}", path.display()));
+        }
+    }
+
+    // ---- typed accessors -------------------------------------------------------------
+
+    pub fn session_dir(&self) -> Option<String> {
+        self.get_str(&["sessionDir"]).map(|s| normalize_path(&s))
+    }
+    pub fn default_provider(&self) -> Option<String> {
+        self.get_str(&["defaultProvider"])
+    }
+    pub fn default_model(&self) -> Option<String> {
+        self.get_str(&["defaultModel"])
+    }
+    pub fn set_default_model_and_provider(&mut self, provider: &str, model: &str) {
+        self.set(Scope::Global, "defaultProvider", None, json!(provider));
+        self.set(Scope::Global, "defaultModel", None, json!(model));
+    }
+    pub fn default_thinking_level(&self) -> Option<ThinkingLevel> {
+        self.get(&["defaultThinkingLevel"])
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+    }
+    pub fn set_default_thinking_level(&mut self, level: ThinkingLevel) {
+        self.set(
+            Scope::Global,
+            "defaultThinkingLevel",
+            None,
+            serde_json::to_value(level).unwrap(),
+        );
+    }
+    /// Per-model default thinking level (`"provider/modelId"` keys).
+    pub fn model_thinking_level(&self, provider: &str, id: &str) -> Option<ThinkingLevel> {
+        self.get(&["modelThinkingLevels", &format!("{provider}/{id}")])
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+    }
+    pub fn is_overridden_by_project(&self, field: &str, nested: Option<&str>) -> bool {
+        let Some(value) = self.project.get(field) else {
+            return false;
+        };
+        match nested {
+            Some(key) => value.get(key).is_some_and(|v| !v.is_null()),
+            None => !value.is_null(),
+        }
+    }
+    pub fn set_steering_mode(&mut self, mode: &str) {
+        self.set(Scope::Global, "steeringMode", None, json!(mode));
+    }
+    pub fn set_follow_up_mode(&mut self, mode: &str) {
+        self.set(Scope::Global, "followUpMode", None, json!(mode));
+    }
+    pub fn set_hide_thinking_block(&mut self, hide: bool) {
+        self.set(Scope::Global, "hideThinkingBlock", None, json!(hide));
+    }
+    pub fn steering_mode(&self) -> String {
+        self.get_str(&["steeringMode"])
+            .filter(|s| s == "all")
+            .unwrap_or_else(|| defaults::STEERING_MODE.into())
+    }
+    pub fn follow_up_mode(&self) -> String {
+        self.get_str(&["followUpMode"])
+            .filter(|s| s == "all")
+            .unwrap_or_else(|| defaults::FOLLOW_UP_MODE.into())
+    }
+    pub fn transport(&self) -> String {
+        self.get_str(&["transport"])
+            .unwrap_or_else(|| defaults::TRANSPORT.into())
+    }
+    pub fn theme(&self) -> Option<String> {
+        self.get_str(&["theme"])
+    }
+    pub fn set_theme(&mut self, theme: &str) {
+        self.set(Scope::Global, "theme", None, json!(theme));
+    }
+    pub fn compaction_enabled(&self) -> bool {
+        self.get_bool(&["compaction", "enabled"], defaults::COMPACTION_ENABLED)
+    }
+    pub fn set_compaction_enabled(&mut self, enabled: bool) {
+        self.set(Scope::Global, "compaction", Some("enabled"), json!(enabled));
+    }
+    fn compaction_token(
+        &self,
+        field: &str,
+        model: Option<(&str, &str)>,
+        default: u64,
+    ) -> anyhow::Result<u64> {
+        let check = |v: &Value, what: &str| -> anyhow::Result<u64> {
+            v.as_u64().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Invalid {what} setting: {v}. Expected a non-negative safe integer."
+                )
+            })
+        };
+        let ordinary = match self.get(&["compaction", field]) {
+            Some(v) => Some(check(v, &format!("compaction.{field}"))?),
+            None => None,
+        };
+        let mut over = None;
+        if let Some((p, id)) = model {
+            let key = format!("{p}/{id}");
+            if let Some(entry) = self.get(&["compaction", "modelOverrides", &key]) {
+                if !entry.is_object() {
+                    anyhow::bail!("Invalid compaction.modelOverrides[\"{key}\"] setting: {entry}. Expected an object.");
+                }
+                if let Some(v) = entry.get(field) {
+                    over = Some(check(
+                        v,
+                        &format!("compaction.modelOverrides[\"{key}\"].{field}"),
+                    )?);
+                }
+            }
+        }
+        Ok(over.or(ordinary).unwrap_or(default))
+    }
+    pub fn compaction_reserve_tokens(&self, model: Option<(&str, &str)>) -> anyhow::Result<u64> {
+        self.compaction_token("reserveTokens", model, defaults::COMPACTION_RESERVE_TOKENS)
+    }
+    pub fn compaction_keep_recent_tokens(
+        &self,
+        model: Option<(&str, &str)>,
+    ) -> anyhow::Result<u64> {
+        self.compaction_token(
+            "keepRecentTokens",
+            model,
+            defaults::COMPACTION_KEEP_RECENT_TOKENS,
+        )
+    }
+    pub fn branch_summary_reserve_tokens(&self) -> u64 {
+        self.get_u64(
+            &["branchSummary", "reserveTokens"],
+            defaults::BRANCH_SUMMARY_RESERVE_TOKENS,
+        )
+    }
+    pub fn branch_summary_skip_prompt(&self) -> bool {
+        self.get_bool(&["branchSummary", "skipPrompt"], false)
+    }
+    pub fn retry_enabled(&self) -> bool {
+        self.get_bool(&["retry", "enabled"], defaults::RETRY_ENABLED)
+    }
+    pub fn set_retry_enabled(&mut self, enabled: bool) {
+        self.set(Scope::Global, "retry", Some("enabled"), json!(enabled));
+    }
+    pub fn retry_max_retries(&self) -> u64 {
+        self.get_u64(&["retry", "maxRetries"], defaults::RETRY_MAX_RETRIES)
+    }
+    pub fn retry_base_delay_ms(&self) -> u64 {
+        self.get_u64(&["retry", "baseDelayMs"], defaults::RETRY_BASE_DELAY_MS)
+    }
+    pub fn retry_max_agent_delay_ms(&self) -> u64 {
+        self.get_u64(
+            &["retry", "maxAgentDelayMs"],
+            defaults::RETRY_MAX_AGENT_DELAY_MS,
+        )
+    }
+    pub fn provider_max_retry_delay_ms(&self) -> u64 {
+        self.get(&["retry", "provider", "maxRetryDelayMs"])
+            .or_else(|| self.get(&["retry", "maxDelayMs"]))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(defaults::PROVIDER_MAX_RETRY_DELAY_MS)
+    }
+    pub fn provider_timeout_ms(&self) -> Option<u64> {
+        self.get(&["retry", "provider", "timeoutMs"])
+            .and_then(|v| v.as_u64())
+    }
+    pub fn hide_thinking_block(&self) -> bool {
+        self.get_bool(&["hideThinkingBlock"], false)
+    }
+    pub fn shell_path(&self) -> Option<String> {
+        self.get_str(&["shellPath"]).map(|s| normalize_path(&s))
+    }
+    pub fn shell_command_prefix(&self) -> Option<String> {
+        self.get_str(&["shellCommandPrefix"])
+    }
+    /// `false`, `true` or `"header"`.
+    pub fn quiet_startup(&self) -> Value {
+        self.get(&["quietStartup"]).cloned().unwrap_or(json!(false))
+    }
+    pub fn enable_skill_commands(&self) -> bool {
+        self.get_bool(&["enableSkillCommands"], true)
+    }
+    pub fn skill_paths(&self) -> Vec<String> {
+        self.get_strings("skills")
+    }
+    pub fn prompt_template_paths(&self) -> Vec<String> {
+        self.get_strings("prompts")
+    }
+    pub fn theme_paths(&self) -> Vec<String> {
+        self.get_strings("themes")
+    }
+    pub fn extension_paths(&self) -> Vec<String> {
+        self.get_strings("extensions")
+    }
+    pub fn packages(&self) -> Vec<Value> {
+        self.get(&["packages"])
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default()
+    }
+    pub fn enabled_models(&self) -> Option<Vec<String>> {
+        self.get(&["enabledModels"])
+            .map(|_| self.get_strings("enabledModels"))
+    }
+    pub fn set_enabled_models(&mut self, patterns: Option<Vec<String>>) {
+        self.set(
+            Scope::Global,
+            "enabledModels",
+            None,
+            patterns.map(|p| json!(p)).unwrap_or(Value::Null),
+        );
+    }
+    /// The resolved `defaultTools` selection; `None` when no layer sets it.
+    pub fn default_tools(&self) -> Option<Vec<String>> {
+        self.get(&["defaultTools"])
+            .map(|_| resolve_default_tools(&self.get_strings("defaultTools")))
+    }
+    pub fn image_auto_resize(&self) -> bool {
+        self.get_bool(&["images", "autoResize"], true)
+    }
+    pub fn block_images(&self) -> bool {
+        self.get_bool(&["images", "blockImages"], false)
+    }
+    pub fn thinking_budgets(&self) -> Option<pi_ai::ThinkingBudgets> {
+        self.get(&["thinkingBudgets"])
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+    }
+    pub fn double_escape_action(&self) -> String {
+        self.get_str(&["doubleEscapeAction"])
+            .unwrap_or_else(|| "tree".into())
+    }
+    pub fn last_changelog_version(&self) -> Option<String> {
+        self.get_str(&["lastChangelogVersion"])
+    }
+    pub fn editor_padding_x(&self) -> u64 {
+        self.get_u64(&["editorPaddingX"], 0)
+    }
+    pub fn autocomplete_max_visible(&self) -> u64 {
+        self.get_u64(&["autocompleteMaxVisible"], 5)
+    }
+    pub fn code_block_indent(&self) -> String {
+        self.get_str(&["markdown", "codeBlockIndent"])
+            .unwrap_or_else(|| "  ".into())
+    }
+}
+
+/// Write only the modified fields into the current file contents, under a lock.
+pub(crate) fn persist(
+    path: &Path,
+    snapshot: &Value,
+    modified: &BTreeMap<String, BTreeSet<String>>,
+) -> anyhow::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let lock = PathBuf::from(format!("{}.lock", path.display()));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match std::fs::create_dir(&lock) {
+            Ok(()) => break,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let result = (|| -> anyhow::Result<()> {
+        let mut current = match std::fs::read_to_string(path) {
+            Ok(c) if !c.trim().is_empty() => migrate_settings(
+                serde_json::from_str::<Value>(strip_bom(&c))?
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => Map::new(),
+        };
+        for (field, nested) in modified {
+            let value = snapshot.get(field).cloned().unwrap_or(Value::Null);
+            if !nested.is_empty() && value.is_object() {
+                let mut base = current
+                    .get(field)
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                for k in nested {
+                    base.insert(k.clone(), value.get(k).cloned().unwrap_or(Value::Null));
+                }
+                current.insert(field.clone(), Value::Object(base));
+            } else if value.is_null() {
+                current.remove(field);
+            } else {
+                current.insert(field.clone(), value);
+            }
+        }
+        let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+        serde_json::to_writer_pretty(temp.as_file_mut(), &Value::Object(current))?;
+        temp.persist(path)?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir(&lock);
+    result
+}
+
+/// 会话和交互编辑器共享的设置。
+pub struct SharedSettings(std::sync::RwLock<SettingsManager>);
+
+impl SharedSettings {
+    pub fn new(manager: SettingsManager) -> Self {
+        Self(std::sync::RwLock::new(manager))
+    }
+    pub fn read(&self) -> std::sync::RwLockReadGuard<'_, SettingsManager> {
+        self.0.read().unwrap()
+    }
+    pub fn write(&self) -> std::sync::RwLockWriteGuard<'_, SettingsManager> {
+        self.0.write().unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reload_keeps_last_valid_defaults_and_honors_project_trust() {
+        let d = tempfile::tempdir().unwrap();
+        let agent = d.path().join("agent");
+        let project = d.path().join(".pi");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let global = agent.join("settings.json");
+        std::fs::write(&global, r#"{"retry":{"enabled":false}}"#).unwrap();
+        std::fs::write(
+            project.join("settings.json"),
+            r#"{"retry":{"enabled":true}}"#,
+        )
+        .unwrap();
+        let mut trusted = super::SettingsManager::for_project(d.path(), Some(&agent), true);
+        let mut untrusted = super::SettingsManager::for_project(d.path(), Some(&agent), false);
+        std::fs::write(&global, "{").unwrap();
+        trusted.reload();
+        untrusted.reload();
+        assert!(trusted.is_overridden_by_project("retry", Some("enabled")));
+        assert!(!trusted.is_overridden_by_project("retry", Some("maxRetries")));
+        assert!(trusted.retry_enabled());
+        assert!(!untrusted.retry_enabled());
+        assert!(untrusted.global_load_failed());
+        untrusted.set_retry_enabled(true);
+        assert_eq!(std::fs::read_to_string(global).unwrap(), "{");
+    }
+
+    use super::*;
+
+    #[test]
+    fn merge_and_tools() {
+        let g = json!({"defaultTools": ["read", "bash"], "compaction": {"enabled": false, "reserveTokens": 100}});
+        let p = json!({"defaultTools": ["+grep", "-bash"], "compaction": {"reserveTokens": 200}});
+        let m = merge_settings(&g, &p);
+        assert_eq!(
+            m["compaction"],
+            json!({"enabled": false, "reserveTokens": 200})
+        );
+        assert_eq!(
+            resolve_default_tools(&["read".into(), "bash".into(), "+grep".into(), "-bash".into()]),
+            vec!["read", "grep"]
+        );
+        assert_eq!(
+            resolve_default_tools(&["+ls".into()]),
+            vec!["read", "bash", "edit", "write", "ls"]
+        );
+        assert!(get_tool_list_error(&["read".into(), "+ls".into()]).is_some());
+        let mig = migrate_settings(json!({"queueMode": "all", "websockets": true, "skills": {"customDirectories": ["/s"]}}).as_object().cloned().unwrap());
+        assert_eq!(
+            Value::Object(mig),
+            json!({"steeringMode": "all", "transport": "websocket", "skills": ["/s"]})
+        );
+    }
+
+    #[test]
+    fn persist_only_modified_fields() {
+        let d = tempfile::tempdir().unwrap();
+        let agent = d.path().join("agent");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::write(
+            agent.join("settings.json"),
+            r#"{"theme":"dark","compaction":{"keepRecentTokens":5}}"#,
+        )
+        .unwrap();
+        let mut s = SettingsManager::create(d.path(), Some(&agent));
+        // Another process edits the file meanwhile.
+        std::fs::write(
+            agent.join("settings.json"),
+            r#"{"theme":"light","compaction":{"keepRecentTokens":5},"other":1}"#,
+        )
+        .unwrap();
+        s.set_default_model_and_provider("anthropic", "claude-x");
+        s.set_compaction_enabled(false);
+        let file: Value =
+            serde_json::from_str(&std::fs::read_to_string(agent.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(file["theme"], "light");
+        assert_eq!(file["other"], 1);
+        assert_eq!(file["defaultModel"], "claude-x");
+        assert_eq!(
+            file["compaction"],
+            json!({"keepRecentTokens": 5, "enabled": false})
+        );
+        assert_eq!(s.compaction_keep_recent_tokens(None).unwrap(), 5);
+        assert_eq!(s.compaction_reserve_tokens(None).unwrap(), 16384);
+        assert!(!s.compaction_enabled());
+    }
+}

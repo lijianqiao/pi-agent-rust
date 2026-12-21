@@ -1,0 +1,335 @@
+use super::auth::{clear_cache, service_account_jwt};
+use super::*;
+use crate::providers::test_server::*;
+use crate::transcript::normalize_context;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use serde_json::{json, Value};
+use tokio::sync::Mutex;
+
+/// A throwaway RSA key generated for these tests only.
+const TEST_KEY: &str = include_str!("test_key.pem");
+const TEST_PUBLIC_KEY_DER: &[u8] = include_bytes!("test_key.pub.der");
+
+/// The tests below change process-wide env vars.
+static ENV: Mutex<()> = Mutex::const_new(());
+
+const VARS: [&str; 8] = [
+    "GOOGLE_CLOUD_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GCLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "GCE_METADATA_HOST",
+    "HOME",
+    "APPDATA",
+];
+
+struct EnvGuard {
+    saved: Vec<(&'static str, Option<String>)>,
+}
+
+impl EnvGuard {
+    fn new(set: &[(&'static str, &str)]) -> Self {
+        let saved = VARS.iter().map(|k| (*k, std::env::var(k).ok())).collect();
+        for k in VARS {
+            if k != "HOME" {
+                std::env::remove_var(k);
+            }
+        }
+        for (k, v) in set {
+            std::env::set_var(k, v);
+        }
+        clear_cache();
+        EnvGuard { saved }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, v) in &self.saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        clear_cache();
+    }
+}
+
+fn model(base: &str) -> Model {
+    let mut m = Model::new("gemini-2.5-pro", GOOGLE_VERTEX_API, "google-vertex", base);
+    m.reasoning = true;
+    m
+}
+
+fn context() -> Context {
+    normalize_context(
+        "Be brief.",
+        &[],
+        vec![Message::User(UserMessage::new("hi"))],
+    )
+}
+
+fn reply() -> String {
+    sse_body(&[(
+        "",
+        json!({
+            "responseId": "r1",
+            "candidates": [{"content": {"parts": [{"text": "Hello"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 2, "totalTokenCount": 12}
+        }),
+    )])
+}
+
+#[test]
+fn endpoints_follow_the_sdk() {
+    let catalog = model("https://{location}-aiplatform.googleapis.com");
+    let adc = |l: &str| VertexAuth::Adc {
+        project: "p1".into(),
+        location: l.into(),
+    };
+    assert_eq!(
+        endpoint(&catalog, &adc("us-central1")),
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/p1/locations/us-central1/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    );
+    assert_eq!(
+        endpoint(&catalog, &adc("global")),
+        "https://aiplatform.googleapis.com/v1/projects/p1/locations/global/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    );
+    assert_eq!(
+        endpoint(&catalog, &VertexAuth::ApiKey("k".into())),
+        "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    );
+    let custom = model("https://proxy.example.com/vertex/v1beta1/");
+    assert_eq!(
+        endpoint(&custom, &adc("x")),
+        "https://proxy.example.com/vertex/v1beta1/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    );
+    assert!(includes_api_version("https://x/v1"));
+    assert!(!includes_api_version("https://x/vertex"));
+}
+
+#[test]
+fn markers_and_placeholders_mean_adc() {
+    let _g = ENV.blocking_lock();
+    let _e = EnvGuard::new(&[]);
+    for key in ["gcp-vertex-credentials", "<authenticated>", "  "] {
+        let opts = StreamOptions {
+            api_key: Some(key.into()),
+            ..Default::default()
+        };
+        assert!(resolve_auth(&opts)
+            .unwrap_err()
+            .contains("requires a project ID"));
+    }
+    std::env::set_var("GCLOUD_PROJECT", "p");
+    assert!(resolve_auth(&StreamOptions::default())
+        .unwrap_err()
+        .contains("requires a location"));
+    std::env::set_var("GOOGLE_CLOUD_LOCATION", "eu");
+    assert_eq!(
+        resolve_auth(&StreamOptions::default()).unwrap(),
+        VertexAuth::Adc {
+            project: "p".into(),
+            location: "eu".into()
+        }
+    );
+    let opts = StreamOptions {
+        api_key: Some("real".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_auth(&opts).unwrap(),
+        VertexAuth::ApiKey("real".into())
+    );
+}
+
+#[test]
+fn service_account_jwt_is_signed_with_the_key() {
+    let jwt = service_account_jwt(
+        "sa@p.iam.gserviceaccount.com",
+        TEST_KEY,
+        Some("kid1"),
+        "https://t/token",
+        1000,
+    )
+    .unwrap();
+    let parts: Vec<&str> = jwt.split('.').collect();
+    assert_eq!(parts.len(), 3);
+    let header: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
+    let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
+    assert_eq!(header, json!({"alg": "RS256", "typ": "JWT", "kid": "kid1"}));
+    assert_eq!(claims["aud"], "https://t/token");
+    assert_eq!(claims["exp"], 4600);
+    assert_eq!(
+        claims["scope"],
+        "https://www.googleapis.com/auth/cloud-platform"
+    );
+    let key = ring::signature::UnparsedPublicKey::new(
+        &ring::signature::RSA_PKCS1_2048_8192_SHA256,
+        TEST_PUBLIC_KEY_DER,
+    );
+    let sig = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+    key.verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig)
+        .unwrap();
+}
+
+#[tokio::test]
+async fn api_key_requests_use_the_key_header() {
+    let _g = ENV.lock().await;
+    let _e = EnvGuard::new(&[]);
+    let server = serve(Canned::sse(reply())).await;
+    let opts = StreamOptions {
+        api_key: Some("vertex-key".into()),
+        ..Default::default()
+    };
+    let (_, msg) =
+        collect(GoogleVertexProvider::new().stream(&model(&server.base_url), &context(), &opts))
+            .await;
+    assert_eq!(msg.stop_reason, StopReason::Stop, "{:?}", msg.error_message);
+    assert!(matches!(&msg.content[0], Content::Text(t) if t.text == "Hello"));
+    let req = server.last();
+    assert_eq!(
+        req.path,
+        "/v1/publishers/google/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    );
+    assert_eq!(req.headers["x-goog-api-key"], "vertex-key");
+    assert_eq!(
+        req.body["systemInstruction"]["parts"][0]["text"],
+        "Be brief."
+    );
+}
+
+#[tokio::test]
+async fn service_account_and_user_credentials_get_bearer_tokens() {
+    let _g = ENV.lock().await;
+    let token_server = serve_fn(|r: &Recorded| {
+        let token = if r.raw_body.contains("jwt-bearer") {
+            "sa-token"
+        } else {
+            "user-token"
+        };
+        Canned::json(
+            200,
+            json!({"access_token": token, "expires_in": 3600}).to_string(),
+        )
+    })
+    .await;
+    let server = serve(Canned::sse(reply())).await;
+    let dir = std::env::temp_dir().join(format!("pi-vertex-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let token_uri = format!("{}/token", token_server.base_url);
+
+    let sa = dir.join("sa.json");
+    std::fs::write(
+        &sa,
+        json!({"type": "service_account", "client_email": "sa@p.iam", "private_key": TEST_KEY, "token_uri": token_uri})
+            .to_string(),
+    )
+    .unwrap();
+    let _e = EnvGuard::new(&[
+        ("GOOGLE_APPLICATION_CREDENTIALS", sa.to_str().unwrap()),
+        ("GOOGLE_CLOUD_PROJECT", "proj"),
+        ("GOOGLE_CLOUD_LOCATION", "us-east5"),
+    ]);
+    let (_, msg) = collect(GoogleVertexProvider::new().stream(
+        &model(&server.base_url),
+        &context(),
+        &StreamOptions::default(),
+    ))
+    .await;
+    assert_eq!(msg.stop_reason, StopReason::Stop, "{:?}", msg.error_message);
+    assert!(server.last().headers["authorization"] == "Bearer sa-token");
+    assert!(token_server
+        .last()
+        .raw_body
+        .contains("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer"));
+    // The token is cached: a second request makes no new token call.
+    let _ = collect(GoogleVertexProvider::new().stream(
+        &model(&server.base_url),
+        &context(),
+        &StreamOptions::default(),
+    ))
+    .await;
+    assert_eq!(token_server.requests.lock().unwrap().len(), 1);
+
+    let user = dir.join("user.json");
+    std::fs::write(
+        &user,
+        json!({"type": "authorized_user", "client_id": "c", "client_secret": "s", "refresh_token": "r", "token_uri": token_uri})
+            .to_string(),
+    )
+    .unwrap();
+    std::env::set_var("GOOGLE_APPLICATION_CREDENTIALS", &user);
+    let (_, msg) = collect(GoogleVertexProvider::new().stream(
+        &model(&server.base_url),
+        &context(),
+        &StreamOptions::default(),
+    ))
+    .await;
+    assert_eq!(msg.stop_reason, StopReason::Stop, "{:?}", msg.error_message);
+    assert!(server.last().headers["authorization"] == "Bearer user-token");
+    assert!(token_server.last().raw_body.contains("refresh_token=r"));
+
+    // Failures surface as stream errors with the service named.
+    std::fs::write(&user, r#"{"type": "external_account"}"#).unwrap();
+    clear_cache();
+    let (_, msg) = collect(GoogleVertexProvider::new().stream(
+        &model(&server.base_url),
+        &context(),
+        &StreamOptions::default(),
+    ))
+    .await;
+    assert_eq!(msg.stop_reason, StopReason::Error);
+    assert!(msg
+        .error_message
+        .unwrap()
+        .contains("\"external_account\" are not supported"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn metadata_server_is_the_last_resort() {
+    let _g = ENV.lock().await;
+    let md = serve(Canned::json(
+        200,
+        r#"{"access_token":"md-token","expires_in":100}"#,
+    ))
+    .await;
+    let server = serve(Canned::sse(reply())).await;
+    let sandbox = tempfile::tempdir().unwrap();
+    let home = sandbox.path();
+    let _e = EnvGuard::new(&[
+        ("HOME", home.to_str().unwrap()),
+        ("APPDATA", home.to_str().unwrap()),
+        ("GCE_METADATA_HOST", md.base_url.as_str()),
+        ("GOOGLE_CLOUD_PROJECT", "proj"),
+        ("GOOGLE_CLOUD_LOCATION", "global"),
+    ]);
+    let (_, msg) = collect(GoogleVertexProvider::new().stream(
+        &model(&server.base_url),
+        &context(),
+        &StreamOptions::default(),
+    ))
+    .await;
+    assert_eq!(msg.stop_reason, StopReason::Stop, "{:?}", msg.error_message);
+    assert!(server.last().headers["authorization"] == "Bearer md-token");
+    let req = md.last();
+    assert_eq!(
+        req.path,
+        "/computeMetadata/v1/instance/service-accounts/default/token"
+    );
+    assert_eq!(req.headers["metadata-flavor"], "Google");
+    let base = if cfg!(windows) {
+        home.to_owned()
+    } else {
+        home.join(".config")
+    };
+    let dir = base.join("gcloud");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("application_default_credentials.json"), "{}").unwrap();
+    assert!(
+        crate::env_keys::get_env_api_key("google-vertex").as_deref() == Some("<authenticated>")
+    );
+}

@@ -1,0 +1,2863 @@
+//! The interactive TUI (port of `modes/interactive/interactive-mode.ts`).
+//!
+//! # How the pieces talk
+//!
+//! The TUI (`pi_tui::Tui`) is single-threaded and owns `Rc<RefCell<..>>` components, while
+//! the agent runs on tokio worker threads. They are joined like this:
+//!
+//! ```text
+//!  terminal keys ──► Tui::tick ──► input listener (app keys) ──► actions queue ─┐
+//!                               └► focused Editor / Picker ──► take_events() ──┤
+//!  agent + session events ──► mpsc::Sender<UiMsg> (from any thread) ───────────┤
+//!  spawned tasks (prompt, compact, bash, tree) ──► same Sender ────────────────┤
+//!                                                                               ▼
+//!                                          InteractiveUi::step(): handle all, render
+//! ```
+//!
+//! `step` is called in a loop on the main thread (inside `block_in_place`), so the UI
+//! never blocks the agent and the agent never touches UI state directly.
+
+use super::components::{
+    AssistantMessageView, BashExecutionView, Expandable, Footer, SummaryView, ToolExecutionView,
+    UserMessageView,
+};
+use super::picker::{Picker, PickerResult};
+use super::theme::{set_theme_instance, theme, Theme};
+use crate::config::VERSION;
+use crate::keybindings::{label, load_and_install_keybindings};
+use crate::modes::runtime::SessionRuntime;
+use crate::session::{AgentSession, NavigateTreeOptions, SessionOptions};
+use crate::session_events::{CompactionReason, SessionEvent};
+use crate::session_manager::{session_entry_to_context_messages, SessionManager, SessionTreeNode};
+use pi_agent::types::{AgentEvent, AgentMessage};
+use pi_ai::types::{Content, StopReason};
+use pi_ai::ThinkingLevel;
+use pi_tui::tui::InputListenerResult;
+use pi_tui::{
+    shared, CombinedAutocompleteProvider, ComponentRef, Container, Editor, EditorOptions, Key,
+    Loader, SelectItem, SlashCommand, Spacer, Terminal, Text, Tui,
+};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Messages from other threads to the UI thread.
+#[allow(clippy::large_enum_variant)]
+pub enum UiMsg {
+    Agent(AgentEvent),
+    Session(SessionEvent),
+    /// Output of a running `!command`.
+    BashChunk(String),
+    BashDone(Result<crate::bash_executor::BashResult, String>),
+    /// A background task failed (prompt, compaction, navigation...).
+    Error(String),
+    /// A dim status line in the chat.
+    Status(String),
+    /// Tree navigation finished: rebuild the chat and maybe fill the editor.
+    Navigated(Option<String>),
+    /// A run that was started from the UI ended (prompt returned).
+    PromptDone,
+}
+
+/// App-level key actions (`app.*` keybindings), queued by the input listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Interrupt,
+    Clear,
+    Exit,
+    CycleThinking,
+    CycleModelForward,
+    CycleModelBackward,
+    ToggleTools,
+    ToggleThinking,
+    FollowUp,
+    SelectModel,
+    Dequeue,
+}
+
+/// What an open picker is choosing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PickerKind {
+    Model,
+    ScopedModels,
+    Thinking,
+    Session,
+    Tree,
+    /// Second step of /tree: summarize the branch that is left?
+    TreeSummary(String),
+    Fork,
+    Settings,
+    Theme,
+    Logout,
+}
+
+/// Built-in slash commands (`BUILTIN_SLASH_COMMANDS`).
+pub const BUILTIN_COMMANDS: &[(&str, &str)] = &[
+    ("settings", "Open settings menu"),
+    ("model", "Select model (opens selector UI)"),
+    ("tree", "Navigate session tree (switch branches)"),
+    ("thinking", "Set thinking level"),
+    ("scoped-models", "Enable/disable models for Ctrl+P cycling"),
+    (
+        "export",
+        "Export session (HTML default, or specify path: .html/.jsonl)",
+    ),
+    (
+        "import",
+        "Import a JSONL session, preserving its ID and working directory",
+    ),
+    ("share", "Share session as a secret GitHub gist"),
+    ("bug", "Report a bug to the Pi developers"),
+    ("copy", "Copy last agent message to clipboard"),
+    ("name", "Set session display name"),
+    ("session", "Show session info and stats"),
+    ("changelog", "Show changelog entries"),
+    ("hotkeys", "Show all keyboard shortcuts"),
+    ("fork", "Create a new fork from a previous user message"),
+    (
+        "clone",
+        "Duplicate the current session at the current position",
+    ),
+    ("trust", "Save project trust decision for future sessions"),
+    ("login", "Configure provider authentication"),
+    ("logout", "Remove provider authentication"),
+    ("new", "Start a new session"),
+    ("compact", "Manually compact the session context"),
+    ("resume", "Resume another session"),
+    (
+        "reload",
+        "Reload keybindings, extensions, skills, prompts, themes, and context files",
+    ),
+    ("quit", "Quit pi"),
+];
+
+/// Options for [`run_interactive_mode`].
+#[derive(Default)]
+pub struct InteractiveOptions {
+    pub initial_message: Option<String>,
+    pub initial_images: Vec<pi_ai::ImageContent>,
+    /// Extra prompts sent after the first (`pi "a" "b"`).
+    pub messages: Vec<String>,
+    /// Open the session picker first (`--resume`).
+    pub resume_picker: bool,
+}
+
+/// The whole interactive UI. Driven by [`InteractiveUi::step`].
+pub struct InteractiveUi {
+    tui: Tui,
+    rt: Arc<SessionRuntime>,
+    handle: tokio::runtime::Handle,
+    tx: Sender<UiMsg>,
+    rx: Receiver<UiMsg>,
+    theme: Arc<Theme>,
+    theme_setting: String,
+
+    header: Rc<RefCell<Text>>,
+    chat: Rc<RefCell<Container>>,
+    pending: Rc<RefCell<Container>>,
+    status: Rc<RefCell<Container>>,
+    editor_slot: Rc<RefCell<Container>>,
+    editor: Rc<RefCell<Editor>>,
+    footer: Rc<RefCell<Footer>>,
+
+    actions: Rc<RefCell<VecDeque<Action>>>,
+    picker_open: Rc<Cell<bool>>,
+    picker: Option<(PickerKind, Rc<RefCell<Picker>>)>,
+
+    streaming: Option<Rc<RefCell<AssistantMessageView>>>,
+    pending_tools: HashMap<String, Rc<RefCell<ToolExecutionView>>>,
+    expandables: Vec<Rc<RefCell<dyn Expandable>>>,
+    assistant_views: Vec<Rc<RefCell<AssistantMessageView>>>,
+    running_bash: Option<Rc<RefCell<BashExecutionView>>>,
+    loader: Option<Rc<RefCell<Loader>>>,
+    last_status: Option<ComponentRef>,
+    /// Steering/follow-up texts not yet delivered (shown above the editor).
+    queued: Vec<(String, &'static str)>,
+    /// Prompts typed while compacting; sent when it ends.
+    compaction_queue: Vec<String>,
+
+    tool_expanded: bool,
+    hide_thinking: bool,
+    border_key: &'static str,
+    last_escape: Option<Instant>,
+    last_ctrl_c: Option<Instant>,
+    exit: bool,
+}
+
+/// Subscribe a session's agent and session events into the UI channel.
+fn binder(tx: Sender<UiMsg>) -> impl Fn(&Arc<AgentSession>) -> (u64, u64) + Send + Sync {
+    let tx = std::sync::Mutex::new(tx);
+    move |s: &Arc<AgentSession>| {
+        let a_tx = tx.lock().unwrap().clone();
+        let b_tx = tx.lock().unwrap().clone();
+        let a = s.subscribe(move |e| {
+            let _ = a_tx.send(UiMsg::Agent(e.clone()));
+        });
+        let b = s.events.subscribe(move |e| {
+            let _ = b_tx.send(UiMsg::Session(e.clone()));
+        });
+        (a, b)
+    }
+}
+
+impl InteractiveUi {
+    pub fn new(
+        terminal: Box<dyn Terminal>,
+        template: SessionOptions,
+        session: AgentSession,
+        handle: tokio::runtime::Handle,
+    ) -> Self {
+        let (tx, rx) = channel();
+        let rt = SessionRuntime::new(template, session, binder(tx.clone()));
+        let theme = theme();
+        let s = rt.session();
+        let key_warning = load_and_install_keybindings(&s.agent_dir);
+        let hide_thinking = s.settings.read().hide_thinking_block();
+
+        let mut tui = Tui::new(terminal);
+        let header = shared(Text::new(header_text(&theme), 1, 1));
+        let chat = shared(Container::new());
+        let pending = shared(Container::new());
+        let status = shared(Container::new());
+        let editor_slot = shared(Container::new());
+        let mut ed = Editor::new(
+            theme.editor_theme(),
+            EditorOptions {
+                padding_x: 1,
+                autocomplete_max_visible: 8,
+            },
+        );
+        ed.set_size_handle(tui.size_handle());
+        let editor = shared(ed);
+        editor_slot.borrow_mut().add_child(editor.clone());
+        let footer = shared(Footer::new(&theme, s.clone()));
+
+        tui.add_child(header.clone());
+        tui.add_child(chat.clone());
+        tui.add_child(pending.clone());
+        tui.add_child(status.clone());
+        tui.add_child(editor_slot.clone());
+        tui.add_child(footer.clone());
+        tui.set_focus(Some(editor.clone()));
+
+        let actions = Rc::new(RefCell::new(VecDeque::new()));
+        let picker_open = Rc::new(Cell::new(false));
+        Self::install_key_listener(&mut tui, &actions, &picker_open, &editor);
+
+        let mut ui = InteractiveUi {
+            tui,
+            rt,
+            handle,
+            tx,
+            rx,
+            theme,
+            theme_setting: s
+                .settings
+                .read()
+                .theme()
+                .unwrap_or_else(|| super::theme::SYSTEM_THEME_NAME.into()),
+            header,
+            chat,
+            pending,
+            status,
+            editor_slot,
+            editor,
+            footer,
+            actions,
+            picker_open,
+            picker: None,
+            streaming: None,
+            pending_tools: HashMap::new(),
+            expandables: Vec::new(),
+            assistant_views: Vec::new(),
+            running_bash: None,
+            loader: None,
+            last_status: None,
+            queued: Vec::new(),
+            compaction_queue: Vec::new(),
+            tool_expanded: false,
+            hide_thinking,
+            border_key: "",
+            last_escape: None,
+            last_ctrl_c: None,
+            exit: false,
+        };
+        ui.setup_autocomplete();
+        ui.update_editor_border();
+        ui.render_session(true);
+        if let Some(warning) = key_warning {
+            ui.show_warning(&warning);
+        }
+        ui
+    }
+
+    /// App keys are caught before the focused component sees them (what `CustomEditor`
+    /// does in the original). Keys the editor needs (escape closing autocomplete) pass.
+    fn install_key_listener(
+        tui: &mut Tui,
+        actions: &Rc<RefCell<VecDeque<Action>>>,
+        picker_open: &Rc<Cell<bool>>,
+        editor: &Rc<RefCell<Editor>>,
+    ) {
+        let actions = actions.clone();
+        let picker_open = picker_open.clone();
+        let editor = editor.clone();
+        tui.add_input_listener(move |key: &Key| {
+            if picker_open.get() {
+                return InputListenerResult::Pass;
+            }
+            let kb = pi_tui::get_keybindings();
+            let bound = |id| kb.matches(key.raw(), id);
+            let action = if bound("app.interrupt") {
+                let ed = editor.borrow();
+                if ed.is_showing_autocomplete() || ed.is_in_jump_mode() {
+                    return InputListenerResult::Pass;
+                }
+                Action::Interrupt
+            } else if bound("app.clear") {
+                Action::Clear
+            } else if bound("app.exit") {
+                if !editor.borrow().text().is_empty() {
+                    return InputListenerResult::Pass;
+                }
+                Action::Exit
+            } else if bound("app.thinking.cycle") {
+                Action::CycleThinking
+            } else if bound("app.model.cycleBackward") {
+                Action::CycleModelBackward
+            } else if bound("app.model.cycleForward") {
+                Action::CycleModelForward
+            } else if bound("app.tools.expand") {
+                Action::ToggleTools
+            } else if bound("app.thinking.toggle") {
+                Action::ToggleThinking
+            } else if bound("app.message.followUp") {
+                Action::FollowUp
+            } else if bound("app.model.select") {
+                Action::SelectModel
+            } else if bound("app.message.dequeue") {
+                Action::Dequeue
+            } else {
+                return InputListenerResult::Pass;
+            };
+            actions.borrow_mut().push_back(action);
+            InputListenerResult::Consume
+        });
+    }
+
+    fn session(&self) -> Arc<AgentSession> {
+        self.rt.session()
+    }
+
+    /// Slash commands plus `/skill:name` for each loaded skill, and file path completion.
+    fn setup_autocomplete(&mut self) {
+        let s = self.session();
+        let mut commands: Vec<SlashCommand> = BUILTIN_COMMANDS
+            .iter()
+            .map(|(n, d)| SlashCommand::new(*n).with_description(*d))
+            .collect();
+        for (_, command) in s.extensions.commands() {
+            commands.push(
+                SlashCommand::new(command.name)
+                    .with_description(command.description.unwrap_or_default()),
+            );
+        }
+        for template in &s.templates {
+            let mut cmd = SlashCommand::new(&template.name).with_description(&template.description);
+            if let Some(hint) = &template.argument_hint {
+                cmd = cmd.with_argument_hint(hint);
+            }
+            commands.push(cmd);
+        }
+        if s.settings.read().enable_skill_commands() {
+            for sk in &s.skills {
+                commands.push(
+                    SlashCommand::new(format!("skill:{}", sk.name))
+                        .with_description(&sk.description),
+                );
+            }
+        }
+        let mut names = std::collections::HashSet::new();
+        commands.retain(|cmd| names.insert(cmd.name.clone()));
+        let cwd = s.session_manager.lock().unwrap().cwd().to_string();
+        self.editor
+            .borrow_mut()
+            .set_autocomplete_provider(Box::new(CombinedAutocompleteProvider::new(commands, cwd)));
+    }
+
+    /// The editor border shows the thinking level (or bash mode for `!` input).
+    fn update_editor_border(&mut self) {
+        let text = self.editor.borrow().text();
+        let key = if text.starts_with('!') {
+            "bashMode"
+        } else {
+            Theme::thinking_border_token(self.session().thinking_level())
+        };
+        if key != self.border_key {
+            self.border_key = key;
+            let mut et = self.theme.editor_theme();
+            et.border_color = self.theme.fg_fn(key);
+            self.editor.borrow_mut().set_theme(et);
+            self.tui.request_render();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Main loop
+    // -----------------------------------------------------------------------
+
+    /// Start the terminal, then process input and events until the user quits.
+    pub fn run(&mut self, opts: InteractiveOptions) -> std::io::Result<()> {
+        self.start(opts)?;
+        while self.step(Duration::from_millis(16)) {}
+        self.shutdown();
+        Ok(())
+    }
+
+    pub fn start(&mut self, opts: InteractiveOptions) -> std::io::Result<()> {
+        self.tui.start()?;
+        self.tui.request_full_render();
+        if opts.resume_picker {
+            self.open_session_picker();
+        }
+        if let Some(text) = opts.initial_message {
+            self.send_prompt(text, opts.initial_images);
+        }
+        if !opts.messages.is_empty() {
+            // Later messages queue as follow-ups.
+            let s = self.session();
+            let tx = self.tx.clone();
+            let msgs = opts.messages;
+            self.handle.spawn(async move {
+                s.wait_for_idle().await;
+                for m in msgs {
+                    if let Err(e) = s.prompt(&m, vec![]).await {
+                        let _ = tx.send(UiMsg::Error(e));
+                    }
+                }
+            });
+        }
+        Ok(())
+    }
+
+    // 必须在下一键派发前完成编辑器与选择器之间的焦点转换。
+    fn flush_ui_transitions(&mut self) {
+        while !self.exit {
+            let a = self.actions.borrow_mut().pop_front();
+            match a {
+                Some(a) => self.handle_action(a),
+                None => break,
+            }
+        }
+
+        if self.exit {
+            return;
+        }
+        // 编辑器提交。
+        let events = self.editor.borrow_mut().take_events();
+        for pi_tui::EditorEvent::Submit(text) in events {
+            self.handle_submit(text);
+            if self.exit {
+                return;
+            }
+        }
+
+        // 选择器结果。
+        if let Some((kind, p)) = self.picker.clone() {
+            let r = p.borrow_mut().take_result();
+            if let Some(r) = r {
+                if kind != PickerKind::ScopedModels || r == PickerResult::Cancelled {
+                    self.close_picker();
+                }
+                self.handle_picker_result(kind, r);
+            }
+        }
+    }
+
+    /// 每帧限制事件数量，避免连续输入使后台消息与重绘饥饿。
+    pub fn step(&mut self, timeout: Duration) -> bool {
+        const MAX_EVENTS_PER_STEP: usize = 256;
+        self.flush_ui_transitions();
+        for i in 0..MAX_EVENTS_PER_STEP {
+            if self.exit || !self.tui.poll_and_handle_one((i == 0).then_some(timeout)) {
+                break;
+            }
+            self.flush_ui_transitions();
+        }
+
+        // 后台任务消息。
+        while let Ok(msg) = self.rx.try_recv() {
+            self.handle_msg(msg);
+            self.tui.request_render();
+        }
+
+        // 刷新加载动画。
+        let mut tick = false;
+        if let Some(l) = &self.loader {
+            tick |= l.borrow_mut().tick();
+        }
+        if let Some(b) = &self.running_bash {
+            tick |= b.borrow_mut().tick();
+        }
+        if tick {
+            self.tui.request_render();
+        }
+        self.update_editor_border();
+        self.tui.render_if_needed();
+        !self.exit
+    }
+
+    pub fn shutdown(&mut self) {
+        let s = self.session();
+        s.abort();
+        self.tui.stop();
+    }
+
+    /// Whether the agent is idle (for tests).
+    pub fn is_idle(&self) -> bool {
+        let s = self.session();
+        !s.is_streaming() && !s.is_compacting() && self.running_bash.is_none()
+    }
+
+    // -----------------------------------------------------------------------
+    // Chat helpers
+    // -----------------------------------------------------------------------
+
+    fn add_chat(&mut self, c: ComponentRef) {
+        self.chat.borrow_mut().add_child(c);
+        self.last_status = None;
+    }
+
+    fn add_spacer_if_needed(&mut self) {
+        if !self.chat.borrow().is_empty() {
+            self.chat.borrow_mut().add_child(shared(Spacer::new(1)));
+        }
+    }
+
+    /// A dim status line; consecutive ones replace each other (`showStatus`).
+    fn show_status(&mut self, text: &str) {
+        let line: ComponentRef = shared(Text::new(self.theme.fg("dim", text), 1, 0));
+        let mut chat = self.chat.borrow_mut();
+        if let Some(prev) = &self.last_status {
+            let n = chat.len();
+            if n >= 1 && pi_tui::tui::same_component(&chat.children()[n - 1], prev) {
+                chat.remove_child(prev);
+            } else {
+                chat.add_child(shared(Spacer::new(1)));
+            }
+        } else {
+            chat.add_child(shared(Spacer::new(1)));
+        }
+        chat.add_child(line.clone());
+        drop(chat);
+        self.last_status = Some(line);
+        self.tui.request_render();
+    }
+
+    fn show_error(&mut self, text: &str) {
+        let t = self.theme.fg("error", &format!("Error: {text}"));
+        self.add_chat(shared(Spacer::new(1)));
+        self.add_chat(shared(Text::new(t, 1, 0)));
+        self.tui.request_render();
+    }
+
+    fn show_warning(&mut self, text: &str) {
+        let t = self.theme.fg("warning", text);
+        self.add_chat(shared(Spacer::new(1)));
+        self.add_chat(shared(Text::new(t, 1, 0)));
+        self.tui.request_render();
+    }
+
+    /// Multi-line info block (session info, hotkeys).
+    fn show_info(&mut self, lines: &[String]) {
+        self.add_chat(shared(Spacer::new(1)));
+        self.add_chat(shared(Text::new(lines.join("\n"), 1, 0)));
+        self.tui.request_render();
+    }
+
+    fn set_loader(&mut self, message: &str) {
+        self.clear_loader();
+        let mut l = Loader::new(
+            self.theme.fg_fn("accent"),
+            self.theme.fg_fn("muted"),
+            message,
+        );
+        l.start();
+        let l = shared(l);
+        self.status.borrow_mut().add_child(l.clone());
+        self.loader = Some(l);
+    }
+
+    fn clear_loader(&mut self) {
+        self.status.borrow_mut().clear();
+        self.loader = None;
+    }
+
+    fn refresh_pending(&mut self) {
+        let mut p = self.pending.borrow_mut();
+        p.clear();
+        for (text, kind) in &self.queued {
+            let line = format!(
+                "{} {}",
+                self.theme.fg("dim", &format!("{kind}:")),
+                self.theme.fg("muted", text)
+            );
+            p.add_child(shared(pi_tui::TruncatedText::new(line, 1, 0)));
+        }
+    }
+
+    fn add_tool_view(
+        &mut self,
+        name: &str,
+        id: &str,
+        args: serde_json::Value,
+    ) -> Rc<RefCell<ToolExecutionView>> {
+        let v = shared(ToolExecutionView::new(&self.theme, name, id, args));
+        v.borrow_mut().set_expanded(self.tool_expanded);
+        self.add_chat(v.clone());
+        self.expandables.push(v.clone());
+        self.pending_tools.insert(id.to_string(), v.clone());
+        v
+    }
+
+    fn add_message(&mut self, m: &AgentMessage, populate_history: bool) {
+        match m {
+            AgentMessage::User(u) => {
+                let text = u.content.text();
+                if text.is_empty() {
+                    return;
+                }
+                self.add_spacer_if_needed();
+                self.add_chat(shared(UserMessageView::new(&text, &self.theme)));
+                if populate_history {
+                    self.editor.borrow_mut().add_to_history(&text);
+                }
+            }
+            AgentMessage::Assistant(a) => {
+                let v = shared(AssistantMessageView::new(&self.theme, self.hide_thinking));
+                v.borrow_mut().update(a.clone());
+                self.add_chat(v.clone());
+                self.assistant_views.push(v);
+            }
+            AgentMessage::BashExecution(b) => {
+                let v = shared(BashExecutionView::new(
+                    &self.theme,
+                    &b.command,
+                    b.exclude_from_context.unwrap_or(false),
+                ));
+                {
+                    let mut vb = v.borrow_mut();
+                    vb.append_output(&b.output);
+                    vb.set_complete(
+                        b.exit_code,
+                        b.cancelled,
+                        b.truncated,
+                        b.full_output_path.clone(),
+                    );
+                    vb.set_expanded(self.tool_expanded);
+                }
+                self.add_chat(v.clone());
+                self.expandables.push(v);
+            }
+            AgentMessage::CompactionSummary(c) => {
+                self.add_chat(shared(Spacer::new(1)));
+                let v = shared(SummaryView::compaction(
+                    &self.theme,
+                    &c.summary,
+                    c.tokens_before,
+                ));
+                v.borrow_mut().set_expanded(self.tool_expanded);
+                self.add_chat(v.clone());
+                self.expandables.push(v);
+            }
+            AgentMessage::BranchSummary(b) => {
+                self.add_chat(shared(Spacer::new(1)));
+                let v = shared(SummaryView::branch(&self.theme, &b.summary));
+                v.borrow_mut().set_expanded(self.tool_expanded);
+                self.add_chat(v.clone());
+                self.expandables.push(v);
+            }
+            AgentMessage::Custom(c) if c.display => {
+                let label = self.theme.fg(
+                    "customMessageLabel",
+                    &format!("\x1b[1m[{}]\x1b[22m", c.custom_type),
+                );
+                let body = self.theme.fg("customMessageText", &c.content.text());
+                self.add_chat(shared(Spacer::new(1)));
+                let bg = self.theme.bg_fn("customMessageBg");
+                self.add_chat(shared(Text::with_bg(
+                    format!("{label}\n\n{body}"),
+                    1,
+                    1,
+                    bg,
+                )));
+            }
+            _ => {}
+        }
+    }
+
+    /// Rebuild the chat from the session's current branch (startup, after compaction,
+    /// resume, tree navigation).
+    fn render_session(&mut self, populate_history: bool) {
+        self.chat.borrow_mut().clear();
+        self.expandables.clear();
+        self.assistant_views.clear();
+        self.pending_tools.clear();
+        self.streaming = None;
+        self.last_status = None;
+        let s = self.session();
+        let messages: Vec<AgentMessage> = {
+            let sm = s.session_manager.lock().unwrap();
+            sm.build_context_entries()
+                .into_iter()
+                .flat_map(session_entry_to_context_messages)
+                .collect()
+        };
+        let mut tools: HashMap<String, Rc<RefCell<ToolExecutionView>>> = HashMap::new();
+        for m in &messages {
+            match m {
+                AgentMessage::Assistant(a) => {
+                    self.add_message(m, populate_history);
+                    for c in &a.content {
+                        if let Content::ToolCall(tc) = c {
+                            let v = self.add_tool_view(&tc.name, &tc.id, tc.arguments.clone());
+                            if matches!(a.stop_reason, StopReason::Aborted | StopReason::Error) {
+                                let msg = if a.stop_reason == StopReason::Aborted {
+                                    "Operation aborted".to_string()
+                                } else {
+                                    a.error_message.clone().unwrap_or_else(|| "Error".into())
+                                };
+                                v.borrow_mut().update_result(
+                                    pi_agent::types::AgentToolResult {
+                                        content: vec![Content::text(msg)],
+                                        ..Default::default()
+                                    },
+                                    true,
+                                    false,
+                                    None,
+                                );
+                            } else {
+                                tools.insert(tc.id.clone(), v);
+                            }
+                        }
+                    }
+                }
+                AgentMessage::ToolResult(r) => {
+                    if let Some(v) = tools.remove(&r.tool_call_id) {
+                        v.borrow_mut().update_result(
+                            pi_agent::types::AgentToolResult {
+                                content: r.content.clone(),
+                                details: r.details.clone().unwrap_or_default(),
+                                is_error: r.is_error,
+                                terminate: false,
+                            },
+                            r.is_error,
+                            false,
+                            r.duration_ms,
+                        );
+                    }
+                }
+                _ => self.add_message(m, populate_history),
+            }
+        }
+        self.pending_tools.clear();
+        self.footer.borrow_mut().set_session(s);
+        self.tui.request_full_render();
+    }
+
+    // -----------------------------------------------------------------------
+    // Agent and session events
+    // -----------------------------------------------------------------------
+
+    fn handle_msg(&mut self, msg: UiMsg) {
+        match msg {
+            UiMsg::Agent(e) => self.handle_agent_event(e),
+            UiMsg::Session(e) => self.handle_session_event(e),
+            UiMsg::BashChunk(c) => {
+                if let Some(b) = &self.running_bash {
+                    b.borrow_mut().append_output(&c);
+                }
+            }
+            UiMsg::BashDone(r) => {
+                if let Some(b) = self.running_bash.take() {
+                    match r {
+                        Ok(r) => b.borrow_mut().set_complete(
+                            r.exit_code,
+                            r.cancelled,
+                            r.truncated,
+                            r.full_output_path,
+                        ),
+                        Err(e) => {
+                            b.borrow_mut().set_complete(Some(1), false, false, None);
+                            self.show_error(&e);
+                        }
+                    }
+                }
+            }
+            UiMsg::Error(e) => {
+                self.clear_loader();
+                self.show_error(&e);
+            }
+            UiMsg::Status(s) => self.show_status(&s),
+            UiMsg::Navigated(text) => {
+                self.clear_loader();
+                self.render_session(false);
+                if let Some(t) = text {
+                    self.editor.borrow_mut().set_text(&t);
+                }
+                self.show_status("Navigated to selected point");
+            }
+            UiMsg::PromptDone => {}
+        }
+    }
+
+    fn handle_agent_event(&mut self, e: AgentEvent) {
+        match e {
+            AgentEvent::AgentStart => {
+                self.set_loader("Working... (escape to interrupt)");
+            }
+            AgentEvent::MessageStart { message } => match &message {
+                AgentMessage::User(u) => {
+                    // A queued steering/follow-up message was delivered.
+                    let text = u.content.text();
+                    if let Some(i) = self.queued.iter().position(|(q, _)| *q == text) {
+                        self.queued.remove(i);
+                        self.refresh_pending();
+                    }
+                    self.add_message(&message, false);
+                }
+                AgentMessage::Assistant(a) => {
+                    let v = shared(AssistantMessageView::new(&self.theme, self.hide_thinking));
+                    v.borrow_mut().update(a.clone());
+                    self.add_chat(v.clone());
+                    self.assistant_views.push(v.clone());
+                    self.streaming = Some(v);
+                }
+                AgentMessage::Custom(_) => self.add_message(&message, false),
+                _ => {}
+            },
+            AgentEvent::MessageUpdate { message, .. } => {
+                if let AgentMessage::Assistant(a) = message {
+                    if let Some(v) = &self.streaming {
+                        v.borrow_mut().update(a.clone());
+                    }
+                    // Tool calls appear as soon as the model starts streaming them.
+                    for c in &a.content {
+                        if let Content::ToolCall(tc) = c {
+                            match self.pending_tools.get(&tc.id) {
+                                Some(v) => v.borrow_mut().update_args(tc.arguments.clone()),
+                                None => {
+                                    self.add_tool_view(&tc.name, &tc.id, tc.arguments.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            AgentEvent::MessageEnd { message } => {
+                if let AgentMessage::Assistant(a) = message {
+                    if let Some(v) = self.streaming.take() {
+                        v.borrow_mut().update(a.clone());
+                    }
+                    for c in &a.content {
+                        if let Content::ToolCall(tc) = c {
+                            if !self.pending_tools.contains_key(&tc.id) {
+                                self.add_tool_view(&tc.name, &tc.id, tc.arguments.clone());
+                            }
+                        }
+                    }
+                    // A failed or aborted response never runs its tool calls.
+                    if matches!(a.stop_reason, StopReason::Aborted | StopReason::Error) {
+                        let msg = if a.stop_reason == StopReason::Aborted {
+                            "Operation aborted".to_string()
+                        } else {
+                            a.error_message.clone().unwrap_or_else(|| "Error".into())
+                        };
+                        for (_, v) in self.pending_tools.drain() {
+                            v.borrow_mut().update_result(
+                                pi_agent::types::AgentToolResult {
+                                    content: vec![Content::text(msg.clone())],
+                                    ..Default::default()
+                                },
+                                true,
+                                false,
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+            AgentEvent::ToolExecutionStart {
+                tool_call_id,
+                tool_name,
+                args,
+            } => {
+                if !self.pending_tools.contains_key(&tool_call_id) {
+                    self.add_tool_view(&tool_name, &tool_call_id, args);
+                }
+            }
+            AgentEvent::ToolExecutionUpdate {
+                tool_call_id,
+                partial_result,
+                ..
+            } => {
+                if let Some(v) = self.pending_tools.get(&tool_call_id) {
+                    v.borrow_mut()
+                        .update_result(partial_result, false, true, None);
+                }
+            }
+            AgentEvent::ToolExecutionEnd {
+                tool_call_id,
+                result,
+                is_error,
+                duration_ms,
+                ..
+            } => {
+                if let Some(v) = self.pending_tools.remove(&tool_call_id) {
+                    v.borrow_mut()
+                        .update_result(result, is_error, false, duration_ms);
+                }
+            }
+            AgentEvent::AgentEnd { .. } => {
+                self.clear_loader();
+                self.streaming = None;
+                self.pending_tools.clear();
+            }
+            AgentEvent::TurnStart | AgentEvent::TurnEnd { .. } => {}
+        }
+    }
+
+    fn handle_session_event(&mut self, e: SessionEvent) {
+        match e {
+            SessionEvent::CompactionStart { reason } => {
+                let label = match reason {
+                    CompactionReason::Manual => "Compacting context...",
+                    CompactionReason::Threshold => "Auto-compacting...",
+                    CompactionReason::Overflow => "Context overflow detected, compacting...",
+                };
+                self.set_loader(&format!("{label} (escape to cancel)"));
+            }
+            SessionEvent::CompactionEnd {
+                result,
+                aborted,
+                error_message,
+                ..
+            } => {
+                self.clear_loader();
+                if aborted {
+                    self.show_status("Compaction cancelled");
+                } else if let Some(e) = error_message {
+                    self.show_error(&e);
+                } else if result.is_some() {
+                    self.render_session(false);
+                }
+                // Prompts typed while compacting go out now.
+                for text in std::mem::take(&mut self.compaction_queue) {
+                    self.queued.retain(|(q, _)| *q != text);
+                    self.send_prompt(text, vec![]);
+                }
+                self.refresh_pending();
+            }
+            SessionEvent::AutoRetryStart {
+                attempt,
+                max_attempts,
+                delay_ms,
+                ..
+            } => {
+                self.set_loader(&format!(
+                    "Retrying ({attempt}/{max_attempts}) in {}s... (escape to cancel)",
+                    delay_ms.div_ceil(1000)
+                ));
+            }
+            SessionEvent::AutoRetryEnd {
+                success,
+                attempt,
+                final_error,
+            } => {
+                if !success {
+                    self.clear_loader();
+                    self.show_error(&format!(
+                        "Retry failed after {attempt} attempts: {}",
+                        final_error.unwrap_or_else(|| "Unknown error".into())
+                    ));
+                }
+            }
+            SessionEvent::SummarizationRetryScheduled {
+                attempt,
+                max_attempts,
+                ..
+            } => self.show_status(&format!(
+                "Summary request failed, retrying ({attempt}/{max_attempts})..."
+            )),
+            SessionEvent::SummarizationRetryFinished => {}
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Keys
+    // -----------------------------------------------------------------------
+
+    fn handle_action(&mut self, a: Action) {
+        // 全局快捷键绕过编辑器；不能把待跳转状态遗留给下一次输入。
+        self.editor.borrow_mut().cancel_jump_mode();
+        let s = self.session();
+        match a {
+            Action::Interrupt => {
+                if self.running_bash.is_some() {
+                    s.abort_bash();
+                } else if s.is_streaming() || s.is_compacting() || self.loader.is_some() {
+                    // Abort and put undelivered queued messages back into the editor.
+                    let (steer, follow) = s.clear_queue();
+                    s.abort();
+                    let restored: Vec<String> = steer.into_iter().chain(follow).collect();
+                    self.queued.clear();
+                    self.refresh_pending();
+                    if !restored.is_empty() {
+                        let cur = self.editor.borrow().text();
+                        let mut all = restored;
+                        if !cur.is_empty() {
+                            all.push(cur);
+                        }
+                        self.editor.borrow_mut().set_text(&all.join("\n\n"));
+                    }
+                } else if self.editor.borrow().text().is_empty() {
+                    let now = Instant::now();
+                    let double = self
+                        .last_escape
+                        .is_some_and(|t| now.duration_since(t) < Duration::from_millis(500));
+                    self.last_escape = Some(now);
+                    if double {
+                        self.last_escape = None;
+                        let action = s.settings.read().double_escape_action();
+                        match action.as_str() {
+                            "fork" => self.open_fork_picker(),
+                            "none" => {}
+                            _ => self.open_tree_picker(),
+                        }
+                    }
+                }
+            }
+            Action::Clear => {
+                let now = Instant::now();
+                if !self.editor.borrow().text().is_empty() {
+                    self.editor.borrow_mut().set_text("");
+                    self.last_ctrl_c = None;
+                } else if !self.is_idle() || self.loader.is_some() {
+                    self.last_ctrl_c = None;
+                    self.handle_action(Action::Interrupt);
+                    self.show_status("已请求中断当前任务");
+                } else if self
+                    .last_ctrl_c
+                    .is_some_and(|t| now.duration_since(t) < Duration::from_secs(1))
+                {
+                    self.exit = true;
+                } else {
+                    self.last_ctrl_c = Some(now);
+                    let key = label(&pi_tui::get_keybindings(), "app.clear");
+                    self.show_status(&format!("一秒内再次按 {key} 退出"));
+                }
+            }
+            Action::Exit => self.exit = true,
+            Action::CycleThinking => match s.cycle_thinking_level() {
+                Ok(Some(level)) => self.show_status(&format!("Thinking level: {}", level.as_str())),
+                Ok(None) => self.show_status("Current model does not support thinking"),
+                Err(e) => self.show_error(&e),
+            },
+            Action::CycleModelForward | Action::CycleModelBackward => {
+                let r = cycle_interactive_model(&s, a == Action::CycleModelBackward);
+                match r {
+                    Ok(Some((m, level))) => {
+                        let thinking = if m.reasoning {
+                            format!(" (thinking: {})", level.as_str())
+                        } else {
+                            String::new()
+                        };
+                        self.show_status(&format!("Switched to {}/{}{thinking}", m.provider, m.id));
+                    }
+                    Ok(None) => self.show_status("Only one model available"),
+                    Err(e) => self.show_error(&e),
+                }
+            }
+            Action::ToggleTools => {
+                self.tool_expanded = !self.tool_expanded;
+                for e in &self.expandables {
+                    e.borrow_mut().set_expanded(self.tool_expanded);
+                }
+                self.tui.request_full_render();
+            }
+            Action::ToggleThinking => {
+                self.hide_thinking = !self.hide_thinking;
+                for v in &self.assistant_views {
+                    v.borrow_mut().set_hide_thinking(self.hide_thinking);
+                }
+                let errors_before = s.settings.read().errors.len();
+                s.settings
+                    .write()
+                    .set_hide_thinking_block(self.hide_thinking);
+                self.show_status(if self.hide_thinking {
+                    "Thinking blocks hidden"
+                } else {
+                    "Thinking blocks visible"
+                });
+                self.report_setting_save("hideThinkingBlock", None, errors_before);
+                self.tui.request_full_render();
+            }
+            Action::FollowUp => {
+                let text = self.editor.borrow().text();
+                let text = text.trim().to_string();
+                if text.is_empty() {
+                    return;
+                }
+                self.editor.borrow_mut().set_text("");
+                if s.is_streaming() && text.split_whitespace().next() != Some("/login") {
+                    self.editor.borrow_mut().add_to_history(&text);
+                    s.follow_up(&text, vec![]);
+                    self.queued.push((text, "Follow-up"));
+                    self.refresh_pending();
+                } else {
+                    self.handle_submit(text);
+                }
+            }
+            Action::SelectModel => self.open_model_picker(""),
+            Action::Dequeue => {
+                let (steer, follow) = s.clear_queue();
+                let restored: Vec<String> = steer.into_iter().chain(follow).collect();
+                self.queued.clear();
+                self.refresh_pending();
+                if restored.is_empty() {
+                    self.show_status("No queued messages");
+                } else {
+                    self.editor.borrow_mut().set_text(&restored.join("\n\n"));
+                }
+            }
+        }
+        self.tui.request_render();
+    }
+
+    // -----------------------------------------------------------------------
+    // Submitting input
+    // -----------------------------------------------------------------------
+
+    fn handle_submit(&mut self, text: String) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if let Some(rest) = text.strip_prefix('/') {
+            let (name, arg) = match rest.split_once(char::is_whitespace) {
+                Some((n, a)) => (n, a.trim()),
+                None => (rest, ""),
+            };
+            if BUILTIN_COMMANDS.iter().any(|(n, _)| *n == name) {
+                if name != "login" {
+                    self.editor.borrow_mut().add_to_history(&text);
+                }
+                self.run_command(name, arg);
+                return;
+            }
+            // Anything else (`/skill:x`, unknown) goes to the model as text.
+        }
+        if let Some(cmd) = text.strip_prefix('!') {
+            let (cmd, exclude) = match cmd.strip_prefix('!') {
+                Some(c) => (c.trim(), true),
+                None => (cmd.trim(), false),
+            };
+            if !cmd.is_empty() {
+                self.editor.borrow_mut().add_to_history(&text);
+                self.run_bash(cmd.to_string(), exclude);
+                return;
+            }
+        }
+        let s = self.session();
+        self.editor.borrow_mut().add_to_history(&text);
+        if s.is_compacting() {
+            self.compaction_queue.push(text.clone());
+            self.queued.push((text, "Queued"));
+            self.refresh_pending();
+            return;
+        }
+        if s.is_streaming() {
+            s.steer(&text, vec![]);
+            self.queued.push((text, "Steering"));
+            self.refresh_pending();
+            return;
+        }
+        self.send_prompt(text, vec![]);
+    }
+
+    fn send_prompt(&mut self, text: String, images: Vec<pi_ai::ImageContent>) {
+        let s = self.session();
+        let tx = self.tx.clone();
+        self.handle.spawn(async move {
+            if let Err(e) = s.prompt(&text, images).await {
+                let _ = tx.send(UiMsg::Error(e));
+            }
+            let _ = tx.send(UiMsg::PromptDone);
+        });
+    }
+
+    fn run_bash(&mut self, command: String, exclude: bool) {
+        if self.running_bash.is_some() {
+            self.show_warning(
+                "A bash command is already running. Press escape to cancel it first.",
+            );
+            return;
+        }
+        let v = shared(BashExecutionView::new(&self.theme, &command, exclude));
+        v.borrow_mut().set_expanded(self.tool_expanded);
+        self.add_chat(v.clone());
+        self.expandables.push(v.clone());
+        self.running_bash = Some(v);
+        let s = self.session();
+        let tx = self.tx.clone();
+        self.handle.spawn(async move {
+            let chunk_tx = tx.clone();
+            let r = s
+                .execute_bash(&command, exclude, move |c| {
+                    let _ = chunk_tx.send(UiMsg::BashChunk(c.to_string()));
+                })
+                .await;
+            let _ = tx.send(UiMsg::BashDone(r));
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Slash commands
+    // -----------------------------------------------------------------------
+
+    fn run_command(&mut self, name: &str, arg: &str) {
+        let s = self.session();
+        match name {
+            "model" => {
+                if !arg.is_empty() {
+                    let models = s.available_models();
+                    let exact: Vec<_> = models
+                        .iter()
+                        .filter(|m| format!("{}/{}", m.provider, m.id) == arg || m.id == arg)
+                        .collect();
+                    if exact.len() == 1 {
+                        let m = exact[0].clone();
+                        self.select_model(m);
+                        return;
+                    }
+                }
+                self.open_model_picker(arg);
+            }
+            "thinking" => {
+                if !arg.is_empty() {
+                    match ThinkingLevel::parse(arg) {
+                        Some(l) => self.set_thinking(l),
+                        None => self.show_error(&format!("Unknown thinking level: {arg}")),
+                    }
+                } else {
+                    self.open_thinking_picker();
+                }
+            }
+            "settings" => self.open_settings_picker(),
+            "tree" => self.open_tree_picker(),
+            "fork" => self.open_fork_picker(),
+            "resume" => self.open_session_picker(),
+            "clone" => {
+                let leaf = s.session_manager.lock().unwrap().leaf_id().map(String::from);
+                match leaf {
+                    None => self.show_error("Nothing to clone yet"),
+                    Some(leaf) => match self.rt.fork(&leaf, true) {
+                        Ok(_) => {
+                            self.after_session_switch();
+                            self.show_status("Cloned session");
+                        }
+                        Err(e) => self.show_error(&e),
+                    },
+                }
+            }
+            "new" => {
+                let parent = s.session_file();
+                match self.rt.new_session(parent) {
+                    Ok(()) => {
+                        self.after_session_switch();
+                        self.show_status("New session started");
+                    }
+                    Err(e) => self.show_error(&e),
+                }
+            }
+            "compact" => {
+                let instructions = (!arg.is_empty()).then(|| arg.to_string());
+                let tx = self.tx.clone();
+                self.handle.spawn(async move {
+                    // Errors also arrive as a compaction_end event.
+                    let _ = s.compact(instructions.as_deref()).await;
+                    let _ = tx;
+                });
+            }
+            "name" => {
+                if arg.is_empty() {
+                    match s.session_name() {
+                        Some(n) => self.show_status(&format!("Session name: {n}")),
+                        None => self.show_status("Usage: /name <name>"),
+                    }
+                } else {
+                    match s.set_session_name(arg) {
+                        Ok(()) => self.show_status(&format!("Session name set: {arg}")),
+                        Err(e) => self.show_error(&e),
+                    }
+                }
+            }
+            "session" => self.show_session_info(),
+            "hotkeys" => {
+                let kb = pi_tui::get_keybindings();
+                let mut lines = vec![self.theme.bold("Keyboard shortcuts")];
+                for def in kb.definitions().iter().filter(|d| {
+                    d.id.starts_with("app.") || d.id.starts_with("tui.select.")
+                        || matches!(d.id.as_str(), "tui.input.submit" | "tui.input.newLine")
+                }) {
+                    let mut key = label(&kb, &def.id);
+                    if def.id == "tui.input.newLine" {
+                        key.push_str(" / \\+enter");
+                    }
+                    lines.push(format!("{} {}", self.theme.fg("accent", &format!("{key:<22}")), def.description));
+                }
+                lines.push("!cmd / !!cmd           运行命令（!! 不将输出加入上下文）".into());
+                self.show_info(&lines);
+            }
+            "copy" => match s.last_assistant_text() {
+                Some(t) => {
+                    copy_to_clipboard(&mut self.tui, &t);
+                    self.show_status("Copied last agent message to clipboard");
+                }
+                None => self.show_error("No agent messages to copy yet."),
+            },
+            "export" => self.export(arg),
+            "import" => self.import(arg),
+            "login" => self.login(arg),
+            "logout" => self.open_logout_picker(),
+            "reload" => {
+                if !self.is_idle() || self.loader.is_some() {
+                    self.show_warning("请等待当前任务结束后重载");
+                } else {
+                    let warning = load_and_install_keybindings(&s.agent_dir);
+                    match self.rt.reload() {
+                        Ok(()) => {
+                            self.after_session_switch();
+                            self.show_status("已重载设置、快捷键、技能、主题和上下文文件");
+                        }
+                        Err(e) => {
+                            self.header.borrow_mut().set_text(header_text(&self.theme));
+                            self.show_error(&e);
+                        }
+                    }
+                    if let Some(w) = warning { self.show_warning(&w); }
+                    for e in &s.settings.read().errors { self.show_warning(e); }
+                }
+            }
+            "trust" => match arg {
+                "yes" | "no" => match crate::trust::save(&s.agent_dir,&s.cwd,arg=="yes") {
+                    Ok(()) => self.show_status("Trust decision saved. Restart pi to apply it."),
+                    Err(e) => self.show_error(&e.to_string()),
+                },
+                _ => self.show_status(&format!("Project trust this session: {}. Save with /trust yes or /trust no.",s.project_trusted)),
+            },
+            "quit" => self.exit = true,
+            "changelog" => self.show_status(&format!("pi-agent-rust {VERSION}")),
+            "bug" => self.show_status("Report bugs at the project's issue tracker (no network calls are made from here)"),
+            "share" if arg == "confirm" => {
+                let tx = self.tx.clone();
+                self.handle.spawn(async move {
+                    let msg = match crate::share::share(&s).await {
+                        Ok(link) => UiMsg::Status(link),
+                        Err(e) => UiMsg::Error(format!("Share failed: {e}")),
+                    };
+                    let _ = tx.send(msg);
+                });
+            }
+            "share" => self.show_status("This uploads the complete session HTML, including all branches and tool output, to a secret GitHub gist. Anyone with the link can read it. Run /share confirm to upload."),
+            "scoped-models" => self.open_scoped_models(),
+            _ => {}
+        }
+        self.tui.request_render();
+    }
+
+    fn select_model(&mut self, m: pi_ai::Model) {
+        let s = self.session();
+        match s.set_model(m.clone()) {
+            Ok(()) => {
+                s.persist_default_model(&m);
+                self.footer.borrow_mut().set_session(s);
+                self.show_status(&format!("Model: {}/{}", m.provider, m.id));
+            }
+            Err(e) => self.show_error(&e),
+        }
+    }
+
+    fn set_thinking(&mut self, level: ThinkingLevel) {
+        let s = self.session();
+        match s.set_thinking_level(level) {
+            Ok(l) => {
+                s.persist_default_thinking_level(l);
+                self.show_status(&format!("Thinking level: {}", l.as_str()));
+            }
+            Err(e) => self.show_error(&e),
+        }
+    }
+
+    /// After new/resume/fork/clone: the chat, footer and completions follow the new session.
+    fn after_session_switch(&mut self) {
+        let s = self.session();
+        let settings = s.settings.read();
+        let mut warnings = Vec::new();
+        let resources = crate::packages::Resources::load_with_warnings(
+            &settings,
+            &s.agent_dir,
+            &s.cwd,
+            s.project_trusted,
+            |w| warnings.push(w),
+        );
+        super::theme::register_package_themes_with_warnings(resources.themes, |w| warnings.push(w));
+        self.theme_setting = settings
+            .theme()
+            .unwrap_or_else(|| super::theme::SYSTEM_THEME_NAME.into());
+        if let Some(w) = super::theme::init_theme(Some(&self.theme_setting)) {
+            self.theme_setting = theme().name.clone();
+            warnings.push(w);
+        }
+        self.hide_thinking = settings.hide_thinking_block();
+        drop(settings);
+        self.queued.clear();
+        self.compaction_queue.clear();
+        self.clear_loader();
+        self.editor.borrow_mut().set_text("");
+        self.setup_autocomplete();
+        self.apply_theme(theme(), true);
+        for warning in warnings {
+            self.show_warning(&warning);
+        }
+    }
+
+    fn apply_theme(&mut self, new_theme: Arc<Theme>, populate_history: bool) {
+        self.theme = new_theme;
+        self.header.borrow_mut().set_text(header_text(&self.theme));
+        self.footer.borrow_mut().set_theme(&self.theme);
+        self.border_key = "";
+        self.update_editor_border();
+        self.refresh_pending();
+        self.render_session(populate_history);
+    }
+
+    fn show_session_info(&mut self) {
+        let s = self.session();
+        let st = s.session_stats();
+        let t = &self.theme;
+        let mut lines = vec![t.bold("Session info")];
+        let row = |k: &str, v: String| format!("{} {v}", t.fg("dim", &format!("{k:<14}")));
+        lines.push(row(
+            "File",
+            st.session_file.clone().unwrap_or("(in memory)".into()),
+        ));
+        lines.push(row("ID", st.session_id.clone()));
+        if let Some(n) = s.session_name() {
+            lines.push(row("Name", n));
+        }
+        lines.push(row(
+            "Messages",
+            format!(
+                "{} user, {} assistant, {} tool calls",
+                st.user_messages, st.assistant_messages, st.tool_calls
+            ),
+        ));
+        lines.push(row(
+            "Tokens",
+            format!(
+                "{} in, {} out, {} cache read, {} cache write",
+                st.tokens.input, st.tokens.output, st.tokens.cache_read, st.tokens.cache_write
+            ),
+        ));
+        lines.push(row("Cost", format!("${:.4}", st.cost)));
+        if let Some(c) = &st.context_usage {
+            let pct = c.percent.map(|p| format!("{p:.1}%")).unwrap_or("?".into());
+            lines.push(row("Context", format!("{pct} of {}", c.context_window)));
+        }
+        self.show_info(&lines);
+    }
+
+    fn export(&mut self, arg: &str) {
+        let s = self.session();
+        let Some(file) = s.session_file() else {
+            self.show_error("Nothing to export: the session is not saved yet");
+            return;
+        };
+        if arg.ends_with(".jsonl") {
+            match std::fs::copy(&file, arg) {
+                Ok(_) => self.show_status(&format!("Exported session to {arg}")),
+                Err(e) => self.show_error(&format!("Export failed: {e}")),
+            }
+        } else {
+            match crate::share::export(&s, (!arg.is_empty()).then_some(arg)) {
+                Ok(path) => self.show_status(&format!("Exported to: {}", path.display())),
+                Err(e) => self.show_error(&e),
+            }
+        }
+    }
+
+    fn import(&mut self, arg: &str) {
+        if arg.is_empty() {
+            self.show_status("Usage: /import <path.jsonl>");
+            return;
+        }
+        let s = self.session();
+        let dir = s
+            .session_manager
+            .lock()
+            .unwrap()
+            .session_dir()
+            .to_path_buf();
+        let src = std::path::PathBuf::from(arg);
+        let Some(name) = src.file_name() else {
+            self.show_error("Invalid path");
+            return;
+        };
+        let dest = dir.join(name);
+        let r = std::fs::create_dir_all(&dir)
+            .and_then(|_| std::fs::copy(&src, &dest).map(|_| ()))
+            .map_err(|e| e.to_string())
+            .and_then(|_| self.rt.switch_session(&dest.to_string_lossy()));
+        match r {
+            Ok(()) => {
+                self.after_session_switch();
+                self.show_status(&format!("Imported {arg}"));
+            }
+            Err(e) => self.show_error(&e),
+        }
+    }
+
+    fn login(&mut self, arg: &str) {
+        let mut parts = arg.split_whitespace();
+        match (parts.next(), parts.next()) {
+            (Some(provider), Some(key)) => {
+                let s = self.session();
+                let r = s.registry.auth_storage().set(
+                    provider,
+                    crate::auth_storage::Credential::ApiKey {
+                        key: Some(key.to_string()),
+                        env: None,
+                    },
+                );
+                match r {
+                    Ok(()) => {
+                        s.registry.refresh();
+                        self.show_status(&format!("Saved API key for {provider}"));
+                    }
+                    Err(e) => self.show_error(&e.to_string()),
+                }
+            }
+            (Some(provider), None) => {
+                let provider = provider.to_owned();
+                let s = self.session();
+                let tx = self.tx.clone();
+                self.handle.spawn(async move {
+                    let result = crate::oauth::login(s.registry.auth_storage(), &provider, |msg| {
+                        let _ = tx.send(UiMsg::Status(msg));
+                    })
+                    .await;
+                    let _ = tx.send(match result {
+                        Ok(()) => UiMsg::Status(format!("Logged in to {provider}")),
+                        Err(e) => UiMsg::Error(format!("Login failed: {e}")),
+                    });
+                });
+            }
+            _ => self.show_status(&format!(
+                "Usage: /login <provider> [api-key]. OAuth: {}",
+                crate::oauth::PROVIDERS
+            )),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Pickers
+    // -----------------------------------------------------------------------
+
+    fn open_picker(&mut self, kind: PickerKind, mut picker: Picker) {
+        {
+            let mut editor = self.editor.borrow_mut();
+            editor.cancel_jump_mode();
+            editor.cancel_autocomplete();
+        }
+        picker.set_size_handle(self.tui.size_handle());
+        let p = shared(picker);
+        {
+            let mut slot = self.editor_slot.borrow_mut();
+            slot.clear();
+            slot.add_child(p.clone());
+        }
+        self.tui.set_focus(Some(p.clone()));
+        self.picker_open.set(true);
+        self.picker = Some((kind, p));
+        self.tui.request_render();
+    }
+
+    fn close_picker(&mut self) {
+        {
+            let mut slot = self.editor_slot.borrow_mut();
+            slot.clear();
+            slot.add_child(self.editor.clone());
+        }
+        self.tui.set_focus(Some(self.editor.clone()));
+        self.picker_open.set(false);
+        self.picker = None;
+        self.tui.request_render();
+    }
+
+    fn open_model_picker(&mut self, query: &str) {
+        let s = self.session();
+        let current = s.model().map(|m| format!("{}/{}", m.provider, m.id));
+        let items: Vec<SelectItem> = s
+            .available_models()
+            .into_iter()
+            .map(|m| {
+                let v = format!("{}/{}", m.provider, m.id);
+                let mark = if Some(&v) == current.as_ref() {
+                    " ✓"
+                } else {
+                    ""
+                };
+                SelectItem::new(v, format!("{}{mark}", m.id)).with_description(m.provider)
+            })
+            .collect();
+        if items.is_empty() {
+            self.show_error(
+                "No models available. Configure an API key with /login or an environment variable.",
+            );
+            return;
+        }
+        let mut p = Picker::new(&self.theme, "Select model", items).with_query(query);
+        if let Some(c) = &current {
+            p = p.with_selected(c);
+        }
+        self.open_picker(PickerKind::Model, p);
+    }
+
+    fn open_scoped_models(&mut self) {
+        let s = self.session();
+        let models = s.available_models();
+        if models.is_empty() {
+            return self.show_error("没有可用模型，请先配置模型凭据");
+        }
+        let patterns = s.settings.read().enabled_models().unwrap_or_default();
+        let picker = Picker::new(&self.theme, "模型循环范围", scope_items(&models, &patterns))
+            .with_hint("Enter 切换勾选，Esc 返回；未勾选时循环全部可用模型");
+        self.open_picker(PickerKind::ScopedModels, picker);
+    }
+
+    fn toggle_scoped_model(&mut self, value: &str) {
+        let s = self.session();
+        let models = s.available_models();
+        if !models.iter().any(|m| model_key(m) == value) {
+            return;
+        }
+        let mut settings = s.settings.write();
+        if settings.is_overridden_by_project("enabledModels", None) {
+            drop(settings);
+            return self.show_warning("项目设置已指定 enabledModels，请在项目配置中调整");
+        }
+        let patterns = settings.enabled_models().unwrap_or_default();
+        let mut catalog = s.registry.all();
+        for m in &models {
+            if !catalog
+                .iter()
+                .any(|x| x.provider == m.provider && x.id == m.id)
+            {
+                catalog.push(m.clone());
+            }
+        }
+        let updated = toggle_scope(&patterns, &catalog, value);
+        let errors_before = settings.errors.len();
+        settings.set_enabled_models((!updated.is_empty()).then_some(updated));
+        let effective = settings.enabled_models().unwrap_or_default();
+        drop(settings);
+        if let Some((PickerKind::ScopedModels, p)) = &self.picker {
+            p.borrow_mut()
+                .replace_items(scope_items(&models, &effective), value);
+        }
+        self.report_setting_save("enabledModels", None, errors_before);
+        self.tui.request_render();
+    }
+
+    fn open_thinking_picker(&mut self) {
+        let s = self.session();
+        let levels = s.available_thinking_levels();
+        if levels.len() <= 1 {
+            self.show_status("Current model does not support thinking");
+            return;
+        }
+        let items = levels
+            .iter()
+            .map(|l| SelectItem::new(l.as_str(), l.as_str()))
+            .collect();
+        let p = Picker::new(&self.theme, "Thinking level", items)
+            .without_search()
+            .with_selected(s.thinking_level().as_str());
+        self.open_picker(PickerKind::Thinking, p);
+    }
+
+    fn open_session_picker(&mut self) {
+        let s = self.session();
+        let (cwd, dir, current) = {
+            let sm = s.session_manager.lock().unwrap();
+            (
+                sm.cwd().to_string(),
+                sm.custom_session_dir().map(|p| p.to_path_buf()),
+                sm.session_file().map(|p| p.to_path_buf()),
+            )
+        };
+        let mut sessions = SessionManager::list(&cwd, dir.as_deref());
+        sessions.retain(|i| Some(&i.path) != current.as_ref() && i.message_count > 0);
+        if sessions.is_empty() {
+            self.show_status("No other sessions in this directory");
+            return;
+        }
+        let items = sessions
+            .into_iter()
+            .map(|i| {
+                let label = i
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| i.first_message.lines().next().unwrap_or("").to_string());
+                let when = chrono::DateTime::from_timestamp_millis(i.modified_ms)
+                    .map(|d| {
+                        d.with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                SelectItem::new(i.path.to_string_lossy(), label)
+                    .with_description(format!("{when} · {} messages", i.message_count))
+            })
+            .collect();
+        let p = Picker::new(&self.theme, "Resume session", items);
+        self.open_picker(PickerKind::Session, p);
+    }
+
+    fn open_tree_picker(&mut self) {
+        let s = self.session();
+        let (nodes, leaf) = {
+            let sm = s.session_manager.lock().unwrap();
+            (sm.tree(), sm.leaf_id().map(String::from))
+        };
+        let mut items = Vec::new();
+        flatten_tree(&self.theme, &nodes, 0, leaf.as_deref(), &mut items);
+        if items.is_empty() {
+            self.show_status("The session is empty");
+            return;
+        }
+        let mut p = Picker::new(&self.theme, "Session tree", items)
+            .with_hint("enter: go to entry · type to search")
+            .with_max_visible(15)
+            .without_value_search();
+        if let Some(l) = &leaf {
+            p = p.with_selected(l);
+        }
+        self.open_picker(PickerKind::Tree, p);
+    }
+
+    fn open_fork_picker(&mut self) {
+        let s = self.session();
+        let items: Vec<SelectItem> = s
+            .user_messages_for_forking()
+            .into_iter()
+            .map(|(id, text)| SelectItem::new(id, text.lines().next().unwrap_or("").to_string()))
+            .collect();
+        if items.is_empty() {
+            self.show_status("No user messages to fork from");
+            return;
+        }
+        let p = Picker::new(&self.theme, "Fork from message", items)
+            .without_value_search()
+            .with_hint("The new session starts before the chosen message");
+        self.open_picker(PickerKind::Fork, p);
+    }
+
+    fn open_settings_picker(&mut self) {
+        self.open_settings_picker_selected(None);
+    }
+
+    fn open_settings_picker_selected(&mut self, selected: Option<&str>) {
+        let s = self.session();
+        let on = |b: bool| if b { "on" } else { "off" };
+        let items = vec![
+            SelectItem::new("autoCompact", "Auto-compact")
+                .with_description(on(s.auto_compaction_enabled()).to_string()),
+            SelectItem::new("autoRetry", "Auto-retry")
+                .with_description(on(s.auto_retry_enabled()).to_string()),
+            SelectItem::new("hideThinking", "Hide thinking blocks")
+                .with_description(on(self.hide_thinking).to_string()),
+            SelectItem::new("steeringMode", "Steering mode")
+                .with_description(s.steering_mode().to_string()),
+            SelectItem::new("followUpMode", "Follow-up mode")
+                .with_description(s.follow_up_mode().to_string()),
+            SelectItem::new("theme", "Theme").with_description(self.theme_setting.clone()),
+            SelectItem::new("thinking", "Thinking level")
+                .with_description(s.thinking_level().as_str().to_string()),
+        ];
+        let p = Picker::new(&self.theme, "Settings", items)
+            .with_compact_value_column()
+            .without_search()
+            .with_hint("↑/↓: select · enter: change value · escape: close");
+        let mut p = p;
+        if let Some(key) = selected {
+            p.set_selected(key);
+        }
+        self.open_picker(PickerKind::Settings, p);
+    }
+
+    fn open_logout_picker(&mut self) {
+        let s = self.session();
+        let items: Vec<SelectItem> = s
+            .registry
+            .auth_storage()
+            .list()
+            .into_iter()
+            .map(|c| {
+                SelectItem::new(c.provider_id.clone(), c.provider_id)
+                    .with_description(c.r#type.to_string())
+            })
+            .collect();
+        if items.is_empty() {
+            self.show_status("No stored credentials");
+            return;
+        }
+        let p = Picker::new(&self.theme, "Remove credentials", items)
+            .with_compact_value_column()
+            .without_search();
+        self.open_picker(PickerKind::Logout, p);
+    }
+
+    fn handle_picker_result(&mut self, kind: PickerKind, r: PickerResult) {
+        let PickerResult::Selected(value) = r else {
+            if kind == PickerKind::Theme {
+                self.open_settings_picker_selected(Some("theme"));
+            }
+            return;
+        };
+        let s = self.session();
+        match kind {
+            PickerKind::ScopedModels => self.toggle_scoped_model(&value),
+            PickerKind::Model => {
+                if let Some(m) = s
+                    .available_models()
+                    .into_iter()
+                    .find(|m| format!("{}/{}", m.provider, m.id) == value)
+                {
+                    self.select_model(m);
+                }
+            }
+            PickerKind::Thinking => {
+                if let Some(l) = ThinkingLevel::parse(&value) {
+                    self.set_thinking(l);
+                }
+            }
+            PickerKind::Session => match self.rt.switch_session(&value) {
+                Ok(()) => {
+                    self.after_session_switch();
+                    self.show_status("Resumed session");
+                }
+                Err(e) => self.show_error(&e),
+            },
+            PickerKind::Fork => match self.rt.fork(&value, false) {
+                Ok(text) => {
+                    self.after_session_switch();
+                    if let Some(t) = text {
+                        self.editor.borrow_mut().set_text(&t);
+                    }
+                    self.show_status("Forked to new session");
+                }
+                Err(e) => self.show_error(&e),
+            },
+            PickerKind::Tree => {
+                let skip = s.settings.read().branch_summary_skip_prompt();
+                if skip {
+                    self.navigate(value, false);
+                } else {
+                    let items = vec![
+                        SelectItem::new("no", "No summary"),
+                        SelectItem::new("yes", "Summarize the branch I'm leaving"),
+                    ];
+                    let p = Picker::new(&self.theme, "Summarize branch?", items).without_search();
+                    self.open_picker(PickerKind::TreeSummary(value), p);
+                }
+            }
+            PickerKind::TreeSummary(target) => self.navigate(target, value == "yes"),
+            PickerKind::Settings => {
+                self.change_setting(&value);
+                // Stay in the menu so several values can be changed.
+                if value != "theme" {
+                    self.open_settings_picker_selected(Some(&value));
+                }
+            }
+            PickerKind::Theme => {
+                // 先验证再替换，主题损坏时保留当前配色与用户设置。
+                match super::theme::load_theme(&value) {
+                    Ok(selected) => set_theme_instance(selected),
+                    Err(e) => {
+                        self.show_error(&e);
+                        return self.open_settings_picker_selected(Some("theme"));
+                    }
+                }
+                self.theme_setting.clone_from(&value);
+                let errors_before = s.settings.read().errors.len();
+                s.settings.write().set_theme(&value);
+                self.apply_theme(theme(), false);
+                self.open_settings_picker_selected(Some("theme"));
+                self.show_status(&format!("主题：{value}"));
+                self.report_setting_save("theme", None, errors_before);
+            }
+            PickerKind::Logout => match s.registry.auth_storage().delete(&value) {
+                Ok(()) => {
+                    s.registry.refresh();
+                    self.show_status(&format!("Removed credentials for {value}"));
+                }
+                Err(e) => self.show_error(&e.to_string()),
+            },
+        }
+    }
+
+    fn change_setting(&mut self, key: &str) {
+        let s = self.session();
+        let errors_before = s.settings.read().errors.len();
+        let toggle = |mode: &str| {
+            if mode == "all" {
+                "one-at-a-time"
+            } else {
+                "all"
+            }
+        };
+        let (field, nested) = match key {
+            "autoCompact" => {
+                let enabled = !s.auto_compaction_enabled();
+                s.set_auto_compaction_enabled(enabled);
+                s.settings.write().set_compaction_enabled(enabled);
+                ("compaction", Some("enabled"))
+            }
+            "autoRetry" => {
+                let enabled = !s.auto_retry_enabled();
+                s.set_auto_retry_enabled(enabled);
+                s.settings.write().set_retry_enabled(enabled);
+                ("retry", Some("enabled"))
+            }
+            "hideThinking" => return self.handle_action(Action::ToggleThinking),
+            "steeringMode" => {
+                let mode = toggle(s.steering_mode());
+                s.set_steering_mode(mode);
+                s.settings.write().set_steering_mode(mode);
+                ("steeringMode", None)
+            }
+            "followUpMode" => {
+                let mode = toggle(s.follow_up_mode());
+                s.set_follow_up_mode(mode);
+                s.settings.write().set_follow_up_mode(mode);
+                ("followUpMode", None)
+            }
+            "thinking" => match s.cycle_thinking_level() {
+                Ok(Some(level)) => {
+                    s.persist_default_thinking_level(level);
+                    self.update_editor_border();
+                    ("defaultThinkingLevel", None)
+                }
+                Ok(None) => return self.show_status("Current model does not support thinking"),
+                Err(e) => return self.show_error(&e),
+            },
+            "theme" => {
+                let items = super::theme::available_themes()
+                    .into_iter()
+                    .map(|t| SelectItem::new(t.clone(), t))
+                    .collect();
+                let current = self.theme_setting.clone();
+                let p = Picker::new(&self.theme, "Theme", items)
+                    .without_search()
+                    .with_selected(&current);
+                return self.open_picker(PickerKind::Theme, p);
+            }
+            _ => return,
+        };
+        self.report_setting_save(field, nested, errors_before);
+    }
+
+    fn report_setting_save(&mut self, field: &str, nested: Option<&str>, errors_before: usize) {
+        let s = self.session();
+        let settings = s.settings.read();
+        if settings.global_load_failed() || settings.errors.len() > errors_before {
+            self.show_warning("设置仅在当前进程生效：无法保存全局设置，请检查 settings.json");
+        } else if settings.is_overridden_by_project(field, nested) {
+            self.show_warning("当前会话已更新；新会话将优先使用项目设置");
+        }
+    }
+
+    fn navigate(&mut self, target: String, summarize: bool) {
+        let s = self.session();
+        let tx = self.tx.clone();
+        if summarize {
+            self.set_loader("Summarizing branch... (escape to cancel)");
+        }
+        self.handle.spawn(async move {
+            let r = s
+                .navigate_tree(
+                    &target,
+                    NavigateTreeOptions {
+                        summarize,
+                        ..Default::default()
+                    },
+                )
+                .await;
+            let _ = match r {
+                Ok(r) if r.cancelled => tx.send(UiMsg::Status("Navigation cancelled".into())),
+                Ok(r) => tx.send(UiMsg::Navigated(r.editor_text)),
+                Err(e) => tx.send(UiMsg::Error(e)),
+            };
+        });
+    }
+
+    /// Lines currently in the terminal viewport, for tests.
+    pub fn render_text(&mut self, width: usize) -> Vec<String> {
+        self.tui.render_lines(width)
+    }
+}
+
+/// Backward model cycling: step back through the available models.
+fn model_key(m: &pi_ai::Model) -> String {
+    format!("{}/{}", m.provider, m.id)
+}
+
+fn scope_items(models: &[pi_ai::Model], patterns: &[String]) -> Vec<SelectItem> {
+    let (scope, _) = crate::model_resolver::resolve_model_scope(patterns, models);
+    models
+        .iter()
+        .map(|m| {
+            let enabled = scope
+                .iter()
+                .any(|x| x.model.provider == m.provider && x.model.id == m.id);
+            let mark = if enabled { "✓ " } else { "  " };
+            SelectItem::new(model_key(m), format!("{mark}{}", m.id))
+                .with_description(m.provider.clone())
+        })
+        .collect()
+}
+
+fn toggle_scope(patterns: &[String], catalog: &[pi_ai::Model], key: &str) -> Vec<String> {
+    // 仅展开命中待移除模型的通配符；保留其他模式、未配置凭据的模型和思考等级。
+    let mut removed = false;
+    let mut result = Vec::new();
+    for pattern in patterns {
+        let (matches, _) =
+            crate::model_resolver::resolve_model_scope(std::slice::from_ref(pattern), catalog);
+        if !matches.iter().any(|m| model_key(&m.model) == key) {
+            result.push(pattern.clone());
+            continue;
+        }
+        removed = true;
+        for item in matches {
+            let mut name = model_key(&item.model);
+            if name == key {
+                continue;
+            }
+            if let Some(level) = item.thinking_level {
+                name.push(':');
+                name.push_str(level.as_str());
+            }
+            if !result.contains(&name) {
+                result.push(name);
+            }
+        }
+    }
+    if !removed {
+        result.push(key.to_owned());
+    }
+    result
+}
+
+fn cycle_interactive_model(
+    s: &AgentSession,
+    backward: bool,
+) -> Result<Option<(pi_ai::Model, ThinkingLevel)>, String> {
+    let models = s.available_models();
+    let patterns = s.settings.read().enabled_models().unwrap_or_default();
+    let scope = if patterns.is_empty() {
+        models
+            .into_iter()
+            .map(|model| crate::model_resolver::ScopedModel {
+                model,
+                thinking_level: None,
+            })
+            .collect()
+    } else {
+        crate::model_resolver::resolve_model_scope(&patterns, &models).0
+    };
+    let n = scope.len();
+    if n == 0 {
+        return Err("循环范围内没有可用模型，请检查 /scoped-models".into());
+    }
+    let current = s.model().and_then(|m| {
+        scope
+            .iter()
+            .position(|item| item.model.provider == m.provider && item.model.id == m.id)
+    });
+    let idx = match current {
+        Some(_) if n == 1 => return Ok(None),
+        Some(i) if backward => (i + n - 1) % n,
+        Some(i) => (i + 1) % n,
+        None if backward => n - 1,
+        None => 0,
+    };
+    let next = &scope[idx];
+    s.set_model(next.model.clone())?;
+    if let Some(level) = next.thinking_level {
+        s.set_thinking_level(level)?;
+    }
+    Ok(Some((next.model.clone(), s.thinking_level())))
+}
+
+/// Tree entries as picker rows, indented by depth (only branch points add depth).
+fn flatten_tree(
+    t: &Theme,
+    nodes: &[SessionTreeNode],
+    depth: usize,
+    leaf: Option<&str>,
+    out: &mut Vec<SelectItem>,
+) {
+    for n in nodes {
+        let e = &n.entry;
+        let text = match e.message() {
+            Some(AgentMessage::User(u)) => Some(format!("user: {}", u.content.text())),
+            Some(AgentMessage::Assistant(a)) => {
+                let txt = a.text();
+                if txt.trim().is_empty() {
+                    let calls: Vec<String> =
+                        a.tool_calls().iter().map(|c| c.name.clone()).collect();
+                    Some(format!("assistant: [{}]", calls.join(", ")))
+                } else {
+                    Some(format!("assistant: {txt}"))
+                }
+            }
+            Some(AgentMessage::BranchSummary(b)) => Some(format!("[branch summary] {}", b.summary)),
+            Some(AgentMessage::CompactionSummary(_)) => Some("[compaction]".into()),
+            Some(AgentMessage::BashExecution(b)) => Some(format!("! {}", b.command)),
+            _ => None,
+        };
+        // Bookkeeping entries (model changes, labels, tool results) are not shown.
+        let shown = text.is_some();
+        if let Some(text) = text {
+            let first = text.lines().next().unwrap_or("").to_string();
+            let mut label = format!("{}{first}", "  ".repeat(depth));
+            if let Some(l) = &n.label {
+                label = format!("{label} {}", t.fg("accent", &format!("[{l}]")));
+            }
+            if Some(e.id.as_str()) == leaf {
+                label = format!("{label} {}", t.fg("success", "← current"));
+            }
+            out.push(SelectItem::new(e.id.clone(), label));
+        }
+        let child_depth = if n.children.len() > 1 {
+            depth + 1
+        } else {
+            depth
+        };
+        let child_depth = if shown || n.children.len() > 1 {
+            child_depth
+        } else {
+            depth
+        };
+        flatten_tree(t, &n.children, child_depth, leaf, out);
+    }
+}
+
+/// Logo line plus key hints (`quietStartup` hides nothing here; it is one line).
+fn header_text(t: &Theme) -> String {
+    let title = format!(
+        "{} {}",
+        t.bold(&t.fg("accent", "pi")),
+        t.fg("dim", &format!("v{VERSION}"))
+    );
+    let hint = |k: &str, d: &str| format!("{}{}", t.fg("dim", k), t.fg("muted", &format!(" {d}")));
+    let kb = pi_tui::get_keybindings();
+    let hints = [
+        hint(&label(&kb, "app.interrupt"), "interrupt"),
+        hint(&label(&kb, "app.clear"), "clear"),
+        hint(&label(&kb, "app.exit"), "exit"),
+        hint("/", "commands"),
+        hint("!", "bash"),
+        hint(&label(&kb, "app.thinking.cycle"), "thinking"),
+        hint(&label(&kb, "app.tools.expand"), "expand tools"),
+    ]
+    .join(t.fg("dim", " · ").as_str());
+    format!("{title}\n{hints}")
+}
+
+/// OSC 52 clipboard write (works over SSH in most terminals).
+fn copy_to_clipboard(tui: &mut Tui, text: &str) {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(text);
+    tui.terminal_mut().write(&format!("\x1b]52;c;{b64}\x07"));
+}
+
+/// Run interactive mode on the real terminal until the user quits.
+pub async fn run_interactive_mode(
+    template: SessionOptions,
+    session: AgentSession,
+    opts: InteractiveOptions,
+) -> i32 {
+    let handle = tokio::runtime::Handle::current();
+    // The TUI loop blocks; `block_in_place` lets tokio move other tasks off this worker.
+    tokio::task::block_in_place(move || {
+        let terminal = Box::new(pi_tui::ProcessTerminal::new());
+        let mut ui = InteractiveUi::new(terminal, template, session, handle);
+        tokio::runtime::Handle::current().block_on(ui.session().start_extensions("startup"));
+        match ui.run(opts) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                1
+            }
+        }
+    })
+}
+
+/// Make sure the global theme exists before building components.
+pub fn ensure_theme(t: Arc<Theme>) {
+    set_theme_instance((*t).clone());
+}
+
+#[cfg(test)]
+mod tests {
+    //! End-to-end tests: a real `InteractiveUi` on a `VirtualTerminal`, the faux provider
+    //! answering. Keys go in as raw terminal bytes, assertions read the virtual screen.
+    use super::*;
+    use crate::auth_storage::AuthStorage;
+    use crate::model_registry::ModelRegistry;
+    use crate::settings::{SettingsManager, SharedSettings};
+    use pi_tui::VirtualTerminal;
+
+    fn make_ui(term: &VirtualTerminal) -> (InteractiveUi, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Arc::new(SharedSettings::new(SettingsManager::in_memory(
+            serde_json::json!({}),
+        )));
+        let registry =
+            ModelRegistry::new(Arc::new(AuthStorage::in_memory(Default::default())), None);
+        let mut o = SessionOptions::new(
+            dir.path().to_path_buf(),
+            dir.path().join("agent"),
+            settings,
+            registry,
+        );
+        o.model = Some(pi_ai::providers::faux::FauxProvider::model());
+        o.no_context_files = true;
+        o.no_skills = true;
+        let template = o.template();
+        let session = AgentSession::new(o).unwrap();
+        let ui = InteractiveUi::new(
+            Box::new(term.clone()),
+            template,
+            session,
+            tokio::runtime::Handle::current(),
+        );
+        (ui, dir)
+    }
+
+    fn screen(term: &VirtualTerminal) -> String {
+        pi_tui::utils::strip_ansi(&term.viewport().join("\n"))
+    }
+
+    /// Step the UI until `pred(screen)` holds (or fail after a few seconds).
+    fn step_until(ui: &mut InteractiveUi, term: &VirtualTerminal, pred: impl Fn(&str) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            ui.step(Duration::from_millis(5));
+            if pred(&screen(term)) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out; screen:\n{}",
+                screen(term)
+            );
+        }
+    }
+
+    fn type_line(term: &VirtualTerminal, text: &str) {
+        term.send_input(text);
+        term.send_input("\r");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prompt_shows_user_and_assistant_messages() {
+        let term = VirtualTerminal::new(80, 30);
+        let (mut ui, _d) = make_ui(&term);
+        tokio::task::block_in_place(|| {
+            ui.start(InteractiveOptions::default()).unwrap();
+            step_until(&mut ui, &term, |s| {
+                s.contains("faux/faux-1") || s.contains("faux-1")
+            });
+            type_line(&term, "hello there");
+            step_until(&mut ui, &term, |s| s.contains("faux: hello there"));
+            let s = screen(&term);
+            assert!(s.contains("hello there"));
+            assert!(s.contains("escape"), "header hints missing:\n{s}");
+            // Run finished: no spinner left.
+            step_until(&mut ui, &term, |s| !s.contains("Working..."));
+            assert!(ui.is_idle());
+            ui.shutdown();
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reload_preserves_saved_branch_root_and_failed_session() {
+        let term = VirtualTerminal::new(100, 40);
+        let (mut ui, dir) = make_ui(&term);
+        tokio::task::block_in_place(|| {
+            ui.start(InteractiveOptions::default()).unwrap();
+            let mut sm = crate::session_manager::SessionManager::create(
+                &dir.path().to_string_lossy(),
+                Some(dir.path()),
+                Default::default(),
+            )
+            .unwrap();
+            let first = sm.append_message(AgentMessage::user("保留的节点")).unwrap();
+            sm.append_message(AgentMessage::user("离开的分支")).unwrap();
+            let file = sm.session_file().unwrap().to_owned();
+            sm.branch_from(&first).unwrap();
+            *ui.session().session_manager.lock().unwrap() = sm;
+            let reload = |ui: &mut InteractiveUi| {
+                type_line(&term, "/reload");
+                ui.step(Duration::ZERO);
+            };
+            let old = ui.session();
+            ui.set_loader("等待重试");
+            reload(&mut ui);
+            assert!(Arc::ptr_eq(&old, &ui.session()));
+            assert!(ui.loader.is_some());
+            ui.clear_loader();
+            reload(&mut ui);
+            assert!(!Arc::ptr_eq(&old, &ui.session()));
+            assert_eq!(
+                ui.session().session_manager.lock().unwrap().leaf_id(),
+                Some(first.as_str())
+            );
+            assert_eq!(ui.session().conversation_messages().len(), 1);
+            ui.session().session_manager.lock().unwrap().reset_leaf();
+            reload(&mut ui);
+            assert!(ui
+                .session()
+                .session_manager
+                .lock()
+                .unwrap()
+                .leaf_id()
+                .is_none());
+            assert!(ui.session().conversation_messages().is_empty());
+            let live = ui.session();
+            std::fs::write(&file, "not-json").unwrap();
+            reload(&mut ui);
+            assert!(Arc::ptr_eq(&live, &ui.session()));
+            assert_eq!(std::fs::read_to_string(file).unwrap(), "not-json");
+            assert!(screen(&term).contains("已保留原会话"));
+            ui.shutdown();
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settings_reload_and_persistence_in_isolated_ui() {
+        // 键绑定和主题为进程全局，避免与其他并发交互测试相互覆盖。
+        const CHILD: &str = "PI_TEST_ISOLATED_SETTINGS";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "modes::interactive::mode::tests::settings_reload_and_persistence_in_isolated_ui"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        tokio::task::block_in_place(|| {
+            let term = VirtualTerminal::new(100, 40);
+            let (mut ui, dir) = make_ui(&term);
+            let agent = dir.path().join("agent");
+            std::fs::create_dir_all(&agent).unwrap();
+            let load = || SettingsManager::create(dir.path(), Some(&agent));
+            *ui.session().settings.write() = load();
+            ui.start(InteractiveOptions::default()).unwrap();
+            let original_id = ui
+                .session()
+                .session_manager
+                .lock()
+                .unwrap()
+                .session_id()
+                .to_owned();
+            std::fs::write(
+                agent.join("settings.json"),
+                r#"{"theme":"dark","hideThinkingBlock":true,"retry":{"enabled":false}}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                agent.join("keybindings.json"),
+                r#"{"app.model.select":"ctrl+n","tui.select.down":"ctrl+k"}"#,
+            )
+            .unwrap();
+            let send = |ui: &mut InteractiveUi, input: &str| {
+                term.send_input(input);
+                assert!(ui.step(Duration::ZERO));
+            };
+            send(&mut ui, "/reload\r");
+            assert_eq!(
+                ui.session().session_manager.lock().unwrap().session_id(),
+                original_id
+            );
+            assert!(ui.hide_thinking);
+            assert!(!ui.session().auto_retry_enabled());
+            send(&mut ui, "/hotkeys\r");
+            assert!(screen(&term).contains("ctrl+n"));
+            assert!(screen(&term).contains("ctrl+k"));
+            assert!(screen(&term).contains("shift+enter / ctrl+j / \\+enter"));
+            send(&mut ui, "\x0e");
+            assert!(matches!(ui.picker, Some((PickerKind::Model, _))));
+            send(&mut ui, "\x1b");
+            send(&mut ui, "/settings\r\x0b");
+            assert_eq!(
+                ui.picker
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .borrow()
+                    .selected_value()
+                    .as_deref(),
+                Some("autoRetry")
+            );
+            send(&mut ui, "\r");
+            send(&mut ui, "\x1b");
+            for key in [
+                "autoCompact",
+                "hideThinking",
+                "steeringMode",
+                "followUpMode",
+                "thinking",
+            ] {
+                ui.change_setting(key);
+            }
+            let before = ui.header.borrow().text().to_owned();
+            ui.handle_picker_result(PickerKind::Theme, PickerResult::Selected("light".into()));
+            assert_ne!(ui.header.borrow().text(), before);
+            assert_eq!(ui.header.borrow().text(), header_text(&ui.theme));
+            assert_eq!(
+                ui.picker
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .borrow()
+                    .selected_value()
+                    .as_deref(),
+                Some("theme")
+            );
+            send(&mut ui, "\r");
+            assert!(matches!(ui.picker, Some((PickerKind::Theme, _))));
+            send(&mut ui, "\x1b");
+            assert_eq!(
+                ui.picker
+                    .as_ref()
+                    .unwrap()
+                    .1
+                    .borrow()
+                    .selected_value()
+                    .as_deref(),
+                Some("theme")
+            );
+            send(&mut ui, "\x1b");
+            let saved = load();
+            assert_eq!(saved.theme().as_deref(), Some("light"));
+            assert_eq!(
+                saved.compaction_enabled(),
+                ui.session().auto_compaction_enabled()
+            );
+            assert!(saved.retry_enabled());
+            assert!(!saved.hide_thinking_block());
+            assert_eq!(saved.steering_mode(), "all");
+            assert_eq!(saved.follow_up_mode(), "all");
+            assert_eq!(
+                saved.default_thinking_level(),
+                Some(ui.session().thinking_level())
+            );
+            send(&mut ui, "/new\r");
+            assert_ne!(
+                ui.session().session_manager.lock().unwrap().session_id(),
+                original_id
+            );
+            assert_eq!(
+                ui.session().auto_compaction_enabled(),
+                saved.compaction_enabled()
+            );
+            assert!(ui.session().auto_retry_enabled());
+            assert_eq!(ui.session().steering_mode(), "all");
+            assert_eq!(ui.session().follow_up_mode(), "all");
+            assert_eq!(
+                Some(ui.session().thinking_level()),
+                saved.default_thinking_level()
+            );
+            assert!(!ui.hide_thinking);
+            let mut model = pi_ai::providers::faux::FauxProvider::model();
+            model.reasoning = false;
+            ui.session().set_model(model).unwrap();
+            ui.change_setting("thinking");
+            ui.step(Duration::ZERO);
+            assert!(screen(&term).contains("Current model does not support thinking"));
+            assert_eq!(
+                load().default_thinking_level(),
+                saved.default_thinking_level()
+            );
+            let entry = ui
+                .session()
+                .session_manager
+                .lock()
+                .unwrap()
+                .append_custom_entry("reload-test", None)
+                .unwrap();
+            std::fs::write(agent.join("keybindings.json"), "{").unwrap();
+            send(&mut ui, "/reload\r");
+            assert_eq!(
+                ui.session().session_manager.lock().unwrap().leaf_id(),
+                Some(entry.as_str())
+            );
+            assert!(screen(&term).contains("keybindings.json"));
+            ui.handle_picker_result(PickerKind::Theme, PickerResult::Selected("system".into()));
+            assert_eq!(ui.theme_setting, "system");
+            send(&mut ui, "\x1b");
+            let project = dir.path().join(".pi");
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(
+                project.join("settings.json"),
+                r#"{"retry":{"enabled":false}}"#,
+            )
+            .unwrap();
+            send(&mut ui, "/reload\r");
+            ui.change_setting("autoRetry");
+            ui.step(Duration::ZERO);
+            assert!(screen(&term).contains("优先使用项目设置"));
+            std::fs::write(agent.join("settings.json"), "{").unwrap();
+            send(&mut ui, "/reload\r");
+            send(&mut ui, "\x14");
+            assert!(screen(&term).contains("无法保存全局设置"));
+            assert_eq!(
+                std::fs::read_to_string(agent.join("settings.json")).unwrap(),
+                "{"
+            );
+            send(&mut ui, "\x0c");
+            assert!(matches!(ui.picker, Some((PickerKind::Model, _))));
+            ui.shutdown();
+        });
+    }
+
+    fn seed_tree(ui: &InteractiveUi) {
+        let session = ui.session();
+        let mut sm = session.session_manager.lock().unwrap();
+        for i in 0..20 {
+            sm.append_message(AgentMessage::user(format!("节点{i}")))
+                .unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn single_step_batched_keys_route_across_focus_changes() {
+        let term = VirtualTerminal::new(100, 40);
+        let (mut ui, _dir) = make_ui(&term);
+        tokio::task::block_in_place(|| {
+            ui.start(InteractiveOptions::default()).unwrap();
+            let send = |ui: &mut InteractiveUi, keys: &str| {
+                term.send_input(keys);
+                assert!(ui.step(Duration::ZERO));
+            };
+            let selected =
+                |ui: &InteractiveUi| ui.picker.as_ref().unwrap().1.borrow().selected_value();
+            send(&mut ui, "/settings\r\x1b[B");
+            assert_eq!(selected(&ui).as_deref(), Some("autoRetry"));
+            let before = ui.session().auto_compaction_enabled();
+            send(&mut ui, "\x1b[A\r\x1b[B");
+            assert_ne!(ui.session().auto_compaction_enabled(), before);
+            assert_eq!(selected(&ui).as_deref(), Some("autoRetry"));
+            send(&mut ui, "\x1b");
+            send(&mut ui, "\x0cclaude");
+            assert!(
+                screen(&term).contains("Search: claude"),
+                "{}",
+                screen(&term)
+            );
+            assert!(ui.editor.borrow().text().is_empty());
+            send(&mut ui, "\x1b");
+            seed_tree(&ui);
+            send(&mut ui, "/tree\r");
+            assert!(matches!(ui.picker, Some((PickerKind::Tree, _))));
+            send(&mut ui, "\r");
+            assert!(matches!(ui.picker, Some((PickerKind::TreeSummary(_), _))));
+            send(&mut ui, "\x1b");
+            send(&mut ui, "/tree\r");
+            send(&mut ui, "\r\x1b");
+            assert!(ui.picker.is_none());
+            ui.shutdown();
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn short_terminal_clips_picker_without_full_redraw_storm() {
+        let term = VirtualTerminal::new(80, 12);
+        let (mut ui, _dir) = make_ui(&term);
+        tokio::task::block_in_place(|| {
+            ui.start(InteractiveOptions::default()).unwrap();
+            seed_tree(&ui);
+            for (cmd, title) in [("/settings", "Settings"), ("/tree", "Session tree")] {
+                type_line(&term, cmd);
+                ui.step(Duration::ZERO);
+                let redraws = ui.tui.full_redraws();
+                let mut last = String::new();
+                for i in 0..6 {
+                    if i > 0 {
+                        term.send_input("\x1b[B");
+                        ui.step(Duration::ZERO);
+                    }
+                    let text = screen(&term);
+                    assert!(text.contains(title), "{text}");
+                    let line = text
+                        .lines()
+                        .find(|s| s.contains('→'))
+                        .unwrap_or_else(|| panic!("{text}"));
+                    assert_ne!(line, last, "{text}");
+                    last = line.to_owned();
+                    assert_eq!(ui.tui.full_redraws(), redraws, "{text}");
+                }
+                term.resize(80, 9);
+                ui.step(Duration::ZERO);
+                assert!(screen(&term).contains('→'));
+                term.resize(80, 12);
+                term.send_input("\x1b");
+                ui.step(Duration::ZERO);
+            }
+            ui.shutdown();
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jump_and_completion_do_not_survive_picker_switches() {
+        let term = VirtualTerminal::new(90, 30);
+        let (mut ui, _dir) = make_ui(&term);
+        tokio::task::block_in_place(|| {
+            ui.start(InteractiveOptions::default()).unwrap();
+            let send = |ui: &mut InteractiveUi, input: &str| {
+                term.send_input(input);
+                ui.step(Duration::ZERO);
+            };
+            send(&mut ui, "\x1d");
+            assert!(ui.editor.borrow().is_in_jump_mode());
+            send(&mut ui, "\x1b");
+            send(&mut ui, "a");
+            assert_eq!(ui.editor.borrow().text(), "a");
+            send(&mut ui, "\x1d\x0fb");
+            assert_eq!(ui.editor.borrow().text(), "ab");
+            send(&mut ui, "\x1d");
+            ui.editor.borrow_mut().set_text("替换");
+            assert!(!ui.editor.borrow().is_in_jump_mode());
+            send(&mut ui, "\x1d\x0c");
+            assert!(!ui.editor.borrow().is_in_jump_mode());
+            send(&mut ui, "\x1b");
+            send(&mut ui, "\x03/se");
+            assert!(ui.editor.borrow().is_showing_autocomplete());
+            send(&mut ui, "\x0c");
+            assert!(ui.picker.is_some());
+            send(&mut ui, "\x1b");
+            assert!(!ui.editor.borrow().is_showing_autocomplete());
+            assert_eq!(ui.editor.borrow().text(), "/se");
+            ui.shutdown();
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settings_arrow_navigation() {
+        let term = VirtualTerminal::new(100, 40);
+        let (mut ui, _d) = make_ui(&term);
+        tokio::task::block_in_place(|| {
+            ui.start(InteractiveOptions::default()).unwrap();
+            type_line(&term, "/settings");
+            step_until(&mut ui, &term, |s| s.contains("Auto-compact"));
+            for (seq, key) in [
+                ("\x1b[B", "autoRetry"),
+                ("\x1b[B", "hideThinking"),
+                ("\x1b[A", "autoRetry"),
+            ] {
+                term.send_input(seq);
+                ui.step(Duration::from_millis(5));
+                assert_eq!(
+                    ui.picker
+                        .as_ref()
+                        .unwrap()
+                        .1
+                        .borrow()
+                        .selected_value()
+                        .as_deref(),
+                    Some(key)
+                );
+            }
+            ui.shutdown();
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn slash_commands_and_bash() {
+        let term = VirtualTerminal::new(100, 40);
+        let (mut ui, _d) = make_ui(&term);
+        tokio::task::block_in_place(|| {
+            ui.start(InteractiveOptions::default()).unwrap();
+            type_line(&term, "/hotkeys");
+            step_until(&mut ui, &term, |s| s.contains("Keyboard shortcuts"));
+            type_line(&term, "/share");
+            step_until(&mut ui, &term, |s| s.contains("/share confirm"));
+            type_line(&term, "/login");
+            step_until(&mut ui, &term, |s| s.contains("openai-codex"));
+            type_line(&term, "/session");
+            step_until(&mut ui, &term, |s| s.contains("Session info"));
+            type_line(&term, "/name demo");
+            step_until(&mut ui, &term, |s| s.contains("Session name set: demo"));
+            type_line(&term, "!echo from-bash");
+            step_until(&mut ui, &term, |s| {
+                s.contains("from-bash") && s.contains("$ echo")
+            });
+            step_until(&mut ui, &term, |_| ui_idle_hack());
+            ui.shutdown();
+        });
+    }
+
+    fn ui_idle_hack() -> bool {
+        true
+    }
+
+    #[test]
+    fn changing_model_scope_preserves_other_patterns_and_thinking() {
+        let first = pi_ai::providers::faux::FauxProvider::model();
+        let mut second = first.clone();
+        second.id = "faux-2".into();
+        let models = [first, second];
+        let patterns = vec!["faux/*:high".to_string(), "unavailable/model".to_string()];
+        let updated = toggle_scope(&patterns, &models, "faux/faux-1");
+        assert_eq!(updated, ["faux/faux-2:high", "unavailable/model"]);
+        let items = scope_items(&models, &updated);
+        assert!(!items[0].label.contains('✓'));
+        assert!(items[1].label.contains('✓'));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scoped_models_and_prompt_completion() {
+        let term = VirtualTerminal::new(100, 40);
+        let (mut ui, dir) = make_ui(&term);
+        tokio::task::block_in_place(|| {
+            let prompts = dir.path().join("agent/prompts");
+            std::fs::create_dir_all(&prompts).unwrap();
+            std::fs::write(prompts.join("custom-prompt.md"), "测试模板").unwrap();
+            ui.start(InteractiveOptions::default()).unwrap();
+            let send = |ui: &mut InteractiveUi, keys: &str| {
+                term.send_input(keys);
+                assert!(ui.step(Duration::ZERO));
+            };
+            send(&mut ui, "/reload\r");
+            send(&mut ui, "/custom-p");
+            assert!(screen(&term).contains("custom-prompt"), "{}", screen(&term));
+            send(&mut ui, "\x03");
+            send(&mut ui, "/scoped-models\rfaux-1\r");
+            assert!(matches!(ui.picker, Some((PickerKind::ScopedModels, _))));
+            assert!(screen(&term).contains("Search: faux-1"));
+            assert_eq!(
+                ui.session().settings.read().enabled_models().unwrap(),
+                ["faux/faux-1"]
+            );
+            send(&mut ui, "\r");
+            assert!(ui.session().settings.read().enabled_models().is_none());
+            send(&mut ui, "\x1b");
+            ui.shutdown();
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn model_picker_and_thinking_cycle() {
+        let term = VirtualTerminal::new(100, 40);
+        let (mut ui, _d) = make_ui(&term);
+        tokio::task::block_in_place(|| {
+            ui.start(InteractiveOptions::default()).unwrap();
+            // ctrl+l opens the model picker, escape closes it again.
+            term.send_input("\x0c");
+            step_until(&mut ui, &term, |s| s.contains("Select model"));
+            term.send_input("\x1b");
+            step_until(&mut ui, &term, |s| !s.contains("Select model"));
+            // /thinking with a value sets it (the faux model has no reasoning → error or status).
+            type_line(&term, "/thinking nonsense");
+            step_until(&mut ui, &term, |s| s.contains("Unknown thinking level"));
+            ui.shutdown();
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ctrl_c_twice_exits_and_ctrl_d_exits_on_empty() {
+        let term = VirtualTerminal::new(80, 24);
+        let (mut ui, _d) = make_ui(&term);
+        tokio::task::block_in_place(|| {
+            ui.start(InteractiveOptions::default()).unwrap();
+            term.send_input("abc");
+            ui.step(Duration::from_millis(5));
+            // 先清空编辑器，忙碌期只请求中断；空闲时才允许连续两次退出。
+            term.send_input("\x03");
+            assert!(ui.step(Duration::from_millis(5)));
+            ui.set_loader("等待任务");
+            term.send_input("\x03");
+            assert!(ui.step(Duration::ZERO));
+            assert!(ui.last_ctrl_c.is_none());
+            ui.clear_loader();
+            term.send_input("\x03");
+            assert!(ui.step(Duration::from_millis(5)));
+            assert!(screen(&term).contains("一秒内再次按"));
+            ui.last_ctrl_c = Some(Instant::now() - Duration::from_millis(600));
+            term.send_input("\x03");
+            assert!(!ui.step(Duration::from_millis(5)));
+            ui.shutdown();
+        });
+        let term = VirtualTerminal::new(80, 24);
+        let (mut ui, _d) = make_ui(&term);
+        tokio::task::block_in_place(|| {
+            ui.start(InteractiveOptions::default()).unwrap();
+            term.send_input("\x04");
+            assert!(!ui.step(Duration::from_millis(5)));
+            ui.shutdown();
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn new_session_and_tree_navigation() {
+        let term = VirtualTerminal::new(100, 40);
+        let (mut ui, _d) = make_ui(&term);
+        tokio::task::block_in_place(|| {
+            ui.start(InteractiveOptions::default()).unwrap();
+            type_line(&term, "first question");
+            step_until(&mut ui, &term, |s| s.contains("faux: first question"));
+            step_until(&mut ui, &term, |_| false || true);
+            while !ui.is_idle() {
+                ui.step(Duration::from_millis(5));
+            }
+            // /tree lists the entries; picking the user message puts its text back in the
+            // editor (summary choice: "No summary").
+            type_line(&term, "/tree");
+            step_until(&mut ui, &term, |s| s.contains("Session tree"));
+            step_until(&mut ui, &term, |s| s.contains("user: first question"));
+            term.send_input("first");
+            ui.step(Duration::from_millis(5));
+            term.send_input("\r");
+            step_until(&mut ui, &term, |s| s.contains("Summarize branch?"));
+            term.send_input("\r");
+            step_until(&mut ui, &term, |s| {
+                s.contains("Navigated to selected point")
+            });
+            assert!(!screen(&term).contains("faux: first question"));
+            assert_eq!(ui.editor.borrow().text(), "first question");
+            // /new clears the chat.
+            ui.editor.borrow_mut().set_text("");
+            type_line(&term, "/new");
+            step_until(&mut ui, &term, |s| s.contains("New session started"));
+            ui.shutdown();
+        });
+    }
+}

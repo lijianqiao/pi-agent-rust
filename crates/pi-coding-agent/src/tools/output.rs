@@ -1,0 +1,394 @@
+//! Streaming output accumulator for shell commands (port of `output-accumulator.ts`).
+//!
+//! Keeps a rolling tail of the decoded output for display, counts lines and bytes, and spills
+//! the full raw output to a temp file (`<prefix>-<hex>.log`, mode 0600) once limits are exceeded.
+
+use super::truncate::{
+    truncate_tail, TruncatedBy, TruncationOptions, TruncationResult, DEFAULT_MAX_BYTES,
+    DEFAULT_MAX_LINES,
+};
+use std::io::Write;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum OutputFileResult {
+    Saved(PathBuf),
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct OutputSnapshot {
+    pub content: String,
+    pub truncation: TruncationResult,
+    pub full_output_file: Option<OutputFileResult>,
+}
+
+pub struct OutputAccumulator {
+    max_lines: usize,
+    max_bytes: usize,
+    max_rolling_bytes: usize,
+    temp_prefix: String,
+    pending: Vec<u8>, // incomplete UTF-8 sequence carried between chunks
+    raw_chunks: Vec<Vec<u8>>,
+    tail_text: String,
+    tail_starts_at_line_boundary: bool,
+    total_raw_bytes: usize,
+    total_decoded_bytes: usize,
+    completed_lines: usize,
+    total_lines: usize,
+    current_line_bytes: usize,
+    has_open_line: bool,
+    finished: bool,
+    temp_file: Option<(std::fs::File, OutputFileResult)>,
+}
+
+/// Create a private temp file path `<tmp>/<prefix>-<16 hex>.<ext>`.
+pub fn create_output_file_path(prefix: &str, extension: &str) -> PathBuf {
+    let hex: String = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
+    std::env::temp_dir().join(format!("{prefix}-{hex}{extension}"))
+}
+
+fn open_private(path: &PathBuf) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Write `data` to a new private temp file and return its path.
+pub fn write_output_file(prefix: &str, extension: &str, data: &[u8]) -> std::io::Result<PathBuf> {
+    let path = create_output_file_path(prefix, extension);
+    let mut f = open_private(&path)?;
+    f.write_all(data)?;
+    Ok(path)
+}
+
+impl OutputAccumulator {
+    pub fn new(temp_prefix: &str) -> Self {
+        Self::with_limits(temp_prefix, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES)
+    }
+
+    pub fn with_limits(temp_prefix: &str, max_lines: usize, max_bytes: usize) -> Self {
+        OutputAccumulator {
+            max_lines,
+            max_bytes,
+            max_rolling_bytes: (max_bytes * 2).max(1),
+            temp_prefix: temp_prefix.to_string(),
+            pending: vec![],
+            raw_chunks: vec![],
+            tail_text: String::new(),
+            tail_starts_at_line_boundary: true,
+            total_raw_bytes: 0,
+            total_decoded_bytes: 0,
+            completed_lines: 0,
+            total_lines: 0,
+            current_line_bytes: 0,
+            has_open_line: false,
+            finished: false,
+            temp_file: None,
+        }
+    }
+
+    /// Decode a chunk, keeping an incomplete trailing UTF-8 sequence for the next one.
+    fn decode(&mut self, data: &[u8], flush: bool) -> String {
+        self.pending.extend_from_slice(data);
+        let buf = std::mem::take(&mut self.pending);
+        match std::str::from_utf8(&buf) {
+            Ok(s) => s.to_string(),
+            Err(e) => {
+                let valid = e.valid_up_to();
+                let mut out = String::from_utf8_lossy(&buf[..valid]).into_owned();
+                match e.error_len() {
+                    None if !flush => {
+                        self.pending = buf[valid..].to_vec();
+                    }
+                    _ => {
+                        // invalid bytes: decode lossily (U+FFFD) like TextDecoder
+                        out.push_str(&String::from_utf8_lossy(&buf[valid..]));
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    pub fn append(&mut self, data: &[u8]) {
+        assert!(
+            !self.finished,
+            "Cannot append to a finished output accumulator"
+        );
+        self.total_raw_bytes += data.len();
+        let text = self.decode(data, false);
+        self.append_decoded(&text);
+        if self.temp_file.is_some() || self.should_use_temp_file() {
+            self.ensure_temp_file();
+            if let Some((f, OutputFileResult::Saved(_))) = &mut self.temp_file {
+                let _ = f.write_all(data);
+            }
+        } else if !data.is_empty() {
+            self.raw_chunks.push(data.to_vec());
+        }
+    }
+
+    pub fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let text = self.decode(&[], true);
+        self.append_decoded(&text);
+        if self.should_use_temp_file() {
+            self.ensure_temp_file();
+        }
+    }
+
+    pub fn snapshot(&mut self, persist_if_truncated: bool) -> OutputSnapshot {
+        let retained = self.retained_text();
+        let tail = truncate_tail(
+            &retained,
+            TruncationOptions {
+                max_lines: Some(self.max_lines),
+                max_bytes: Some(self.max_bytes),
+            },
+        );
+        let truncated =
+            self.total_lines > self.max_lines || self.total_decoded_bytes > self.max_bytes;
+        let truncated_by = if truncated {
+            Some(
+                tail.truncated_by
+                    .unwrap_or(if self.total_decoded_bytes > self.max_bytes {
+                        TruncatedBy::Bytes
+                    } else {
+                        TruncatedBy::Lines
+                    }),
+            )
+        } else {
+            None
+        };
+        let truncation = TruncationResult {
+            truncated,
+            truncated_by,
+            total_lines: self.total_lines,
+            total_bytes: self.total_decoded_bytes,
+            max_lines: self.max_lines,
+            max_bytes: self.max_bytes,
+            ..tail
+        };
+        if persist_if_truncated && truncation.truncated {
+            self.ensure_temp_file();
+        }
+        OutputSnapshot {
+            content: truncation.content.clone(),
+            truncation,
+            full_output_file: self.temp_file.as_ref().map(|(_, r)| r.clone()),
+        }
+    }
+
+    pub fn close_temp_file(&mut self) {
+        if let Some((f, _)) = &mut self.temp_file {
+            let _ = f.flush();
+        }
+    }
+
+    pub fn last_line_bytes(&self) -> usize {
+        self.current_line_bytes
+    }
+
+    /// Full output up to `max_bytes` (head + tail with an omission marker beyond that).
+    pub fn read_full_output(&self, max_bytes: usize) -> (String, bool) {
+        match self.temp_file.as_ref().map(|(_, r)| r) {
+            None => (
+                String::from_utf8_lossy(&self.raw_chunks.concat()).into_owned(),
+                false,
+            ),
+            Some(OutputFileResult::Failed(_)) => {
+                let bytes = self.retained_text().into_bytes();
+                let mut start = bytes.len().saturating_sub(max_bytes);
+                while start < bytes.len() && (bytes[start] & 0xc0) == 0x80 {
+                    start += 1;
+                }
+                let tail = String::from_utf8_lossy(&bytes[start..]).into_owned();
+                let omitted = self.total_decoded_bytes - (bytes.len() - start);
+                if omitted == 0 {
+                    (tail, false)
+                } else {
+                    (format!("[... {omitted} bytes omitted ...]\n\n{tail}"), true)
+                }
+            }
+            Some(OutputFileResult::Saved(path)) => {
+                let data = std::fs::read(path).unwrap_or_default();
+                if data.len() <= max_bytes {
+                    return (String::from_utf8_lossy(&data).into_owned(), false);
+                }
+                let head_n = max_bytes / 2;
+                let tail_n = max_bytes - head_n;
+                let head = String::from_utf8_lossy(&data[..head_n]).into_owned();
+                let mut ts = data.len() - tail_n;
+                while ts < data.len() && (data[ts] & 0xc0) == 0x80 {
+                    ts += 1;
+                }
+                let tail = String::from_utf8_lossy(&data[ts..]).into_owned();
+                let omitted = data.len() - head_n - tail_n;
+                (
+                    format!("{head}\n\n[... {omitted} bytes omitted ...]\n\n{tail}"),
+                    true,
+                )
+            }
+        }
+    }
+
+    fn append_decoded(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let bytes = text.len();
+        self.total_decoded_bytes += bytes;
+        self.tail_text.push_str(text);
+        if self.tail_text.len() > self.max_rolling_bytes * 2 {
+            self.trim_tail();
+        }
+        let newlines = text.matches('\n').count();
+        if newlines == 0 {
+            self.current_line_bytes += bytes;
+            self.has_open_line = true;
+        } else {
+            self.completed_lines += newlines;
+            let tail = &text[text.rfind('\n').unwrap() + 1..];
+            self.current_line_bytes = tail.len();
+            self.has_open_line = !tail.is_empty();
+        }
+        self.total_lines = self.completed_lines + usize::from(self.has_open_line);
+    }
+
+    fn trim_tail(&mut self) {
+        let b = self.tail_text.as_bytes();
+        if b.len() <= self.max_rolling_bytes {
+            return;
+        }
+        let mut start = b.len() - self.max_rolling_bytes;
+        while start < b.len() && !self.tail_text.is_char_boundary(start) {
+            start += 1;
+        }
+        if start != 0 {
+            self.tail_starts_at_line_boundary = b[start - 1] == b'\n';
+        }
+        self.tail_text = self.tail_text[start..].to_string();
+    }
+
+    fn snapshot_text(&self) -> String {
+        if self.tail_starts_at_line_boundary {
+            return self.tail_text.clone();
+        }
+        match self.tail_text.find('\n') {
+            None => self.tail_text.clone(),
+            Some(i) => self.tail_text[i + 1..].to_string(),
+        }
+    }
+
+    fn retained_text(&self) -> String {
+        let clipped = self.snapshot_text();
+        if clipped.trim().is_empty() {
+            self.tail_text.clone()
+        } else {
+            clipped
+        }
+    }
+
+    fn should_use_temp_file(&self) -> bool {
+        self.total_raw_bytes > self.max_bytes
+            || self.total_decoded_bytes > self.max_bytes
+            || self.total_lines > self.max_lines
+    }
+
+    fn ensure_temp_file(&mut self) {
+        if self.temp_file.is_some() {
+            return;
+        }
+        let path = create_output_file_path(&self.temp_prefix, ".log");
+        match open_private(&path) {
+            Ok(mut f) => {
+                let mut result = OutputFileResult::Saved(path.clone());
+                for c in &self.raw_chunks {
+                    if let Err(e) = f.write_all(c) {
+                        result = OutputFileResult::Failed(e.to_string());
+                        let _ = std::fs::remove_file(&path);
+                        break;
+                    }
+                }
+                self.raw_chunks.clear();
+                self.temp_file = Some((f, result));
+            }
+            Err(e) => {
+                // keep a dummy handle-less state
+                self.temp_file = Some((tempfile_sink(), OutputFileResult::Failed(e.to_string())));
+            }
+        }
+    }
+}
+
+fn tempfile_sink() -> std::fs::File {
+    #[cfg(unix)]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .expect("open /dev/null")
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open("NUL")
+            .expect("open NUL")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_output_not_truncated() {
+        let mut a = OutputAccumulator::new("pi-test");
+        a.append(b"hello\nwor");
+        a.append(b"ld\n");
+        a.finish();
+        let s = a.snapshot(true);
+        assert_eq!(s.content, "hello\nworld\n");
+        assert!(!s.truncation.truncated);
+        assert_eq!(s.truncation.total_lines, 2);
+        assert!(s.full_output_file.is_none());
+    }
+
+    #[test]
+    fn large_output_spills_to_file() {
+        let mut a = OutputAccumulator::with_limits("pi-test", 3, 1000);
+        for i in 0..10 {
+            a.append(format!("line{i}\n").as_bytes());
+        }
+        a.finish();
+        let s = a.snapshot(true);
+        assert!(s.truncation.truncated);
+        assert_eq!(s.content, "line7\nline8\nline9");
+        let Some(OutputFileResult::Saved(p)) = s.full_output_file else {
+            panic!()
+        };
+        a.close_temp_file();
+        assert!(std::fs::read_to_string(&p).unwrap().starts_with("line0\n"));
+        std::fs::remove_file(p).unwrap();
+    }
+
+    #[test]
+    fn split_utf8_sequences_decode() {
+        let mut a = OutputAccumulator::new("pi-test");
+        let s = "é".as_bytes();
+        a.append(&s[..1]);
+        a.append(&s[1..]);
+        a.finish();
+        assert_eq!(a.snapshot(false).content, "é");
+    }
+}

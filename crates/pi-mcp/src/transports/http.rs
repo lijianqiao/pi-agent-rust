@@ -1,0 +1,698 @@
+//! The Streamable HTTP transport (port of `transports/streamable-http.ts`).
+//!
+//! Every client message is a POST. A request is answered with `application/json` (one message or a
+//! batch) or with a `text/event-stream` that carries the response and any requests or notifications the
+//! server sends meanwhile. Notifications and responses are acknowledged with 202.
+//!
+//! The server assigns a session (`Mcp-Session-Id`) when answering `initialize`; it is sent with every
+//! later message, and the transport ends it with DELETE on close. After `notifications/initialized`
+//! the transport opens the GET stream for server-initiated messages, reconnecting with backoff (and
+//! `Last-Event-ID`) when it drops; a server answering 405 has none.
+//!
+//! On the stateless revision (`2026-07-28`) there is no session, requests carry `Mcp-Method` and
+//! `Mcp-Name` headers, and a 4xx answer may carry a JSON-RPC error in its body.
+
+use super::{McpTransport, SendOptions, TransportEvent, TransportEventSender, TransportEvents};
+use crate::jsonrpc::{JsonRpcErrorObject, JsonRpcId, JsonRpcMessage, JsonRpcResponse, McpError};
+use crate::stateless::standard_request_headers;
+use crate::types::STATELESS_PROTOCOL_VERSION;
+use async_trait::async_trait;
+use futures::StreamExt;
+use serde_json::Value;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone)]
+pub struct StreamableHttpOptions {
+    pub url: String,
+    /// Sent with every request (resolved `headers` of the server's config, an `Authorization`).
+    pub headers: Vec<(String, String)>,
+    /// Open the server-to-client GET stream after initialization. Default: true.
+    pub open_get_stream: bool,
+    pub max_message_bytes: usize,
+    pub reconnect_initial_delay: Duration,
+    pub reconnect_max_delay: Duration,
+    pub reconnect_max_retries: u32,
+}
+
+impl StreamableHttpOptions {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            headers: Vec::new(),
+            open_get_stream: true,
+            max_message_bytes: super::DEFAULT_MAX_MESSAGE_BYTES,
+            reconnect_initial_delay: Duration::from_millis(1000),
+            reconnect_max_delay: Duration::from_secs(30),
+            reconnect_max_retries: 5,
+        }
+    }
+}
+
+/// One server-sent event.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SseEvent {
+    pub event: Option<String>,
+    pub data: String,
+    pub id: Option<String>,
+}
+
+/// An incremental SSE parser (lines end with CRLF, LF or a lone CR).
+#[derive(Debug, Default)]
+pub struct SseParser {
+    line: String,
+    skip_lf: bool,
+    event: Option<String>,
+    id: Option<String>,
+    data: Vec<String>,
+    data_bytes: usize,
+    max_event_bytes: usize,
+    /// The last `id` seen, also on events without data.
+    pub last_id: Option<String>,
+    /// The last valid `retry`, in milliseconds.
+    pub retry_ms: Option<u64>,
+}
+
+impl SseParser {
+    pub fn new(max_event_bytes: usize) -> Self {
+        Self {
+            max_event_bytes,
+            ..Default::default()
+        }
+    }
+
+    pub fn feed(&mut self, text: &str) -> Result<Vec<SseEvent>, McpError> {
+        let mut out = Vec::new();
+        for ch in text.chars() {
+            if self.skip_lf {
+                self.skip_lf = false;
+                if ch == '\n' {
+                    continue;
+                }
+            }
+            match ch {
+                '\r' | '\n' => {
+                    self.skip_lf = ch == '\r';
+                    let line = std::mem::take(&mut self.line);
+                    self.process(&line, &mut out)?;
+                }
+                c => self.line.push(c),
+            }
+        }
+        Ok(out)
+    }
+
+    fn process(&mut self, line: &str, out: &mut Vec<SseEvent>) -> Result<(), McpError> {
+        if line.is_empty() {
+            if !self.data.is_empty() {
+                out.push(SseEvent {
+                    event: self.event.take(),
+                    data: self.data.join("\n"),
+                    id: self.id.take(),
+                });
+            }
+            self.event = None;
+            self.id = None;
+            self.data.clear();
+            self.data_bytes = 0;
+            return Ok(());
+        }
+        if line.starts_with(':') {
+            return Ok(());
+        }
+        let (field, value) = match line.find(':') {
+            Some(i) => (
+                &line[..i],
+                line[i + 1..].strip_prefix(' ').unwrap_or(&line[i + 1..]),
+            ),
+            None => (line, ""),
+        };
+        match field {
+            "data" => {
+                self.data_bytes += value.len() + usize::from(!self.data.is_empty());
+                if self.data_bytes > self.max_event_bytes {
+                    return Err(McpError::other(format!(
+                        "MCP SSE event exceeds {} bytes",
+                        self.max_event_bytes
+                    )));
+                }
+                self.data.push(value.to_string());
+            }
+            "event" => self.event = Some(value.to_string()),
+            "id" if !value.contains('\0') => {
+                self.id = Some(value.to_string());
+                self.last_id = Some(value.to_string());
+            }
+            "retry" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {
+                self.retry_ms = value.parse().ok();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// The JSON-RPC error in an HTTP error body (servers on the stateless revision send them with 4xx).
+pub fn json_rpc_error_in(body: &str) -> Option<JsonRpcErrorObject> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    JsonRpcErrorObject::from_value(v.get("error")?)
+}
+
+fn describe_failure(status: u16, body: &str) -> String {
+    let snippet: String = body.trim().chars().take(200).collect();
+    if snippet.is_empty() {
+        format!("MCP HTTP request failed with status {status}")
+    } else {
+        format!("MCP HTTP request failed with status {status}: {snippet}")
+    }
+}
+
+fn content_type(resp: &reqwest::Response) -> Option<String> {
+    resp.headers()
+        .get(reqwest::header::CONTENT_TYPE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .next()
+        .map(|s| s.trim().to_ascii_lowercase())
+}
+
+fn needs_auth(resp: &reqwest::Response) -> bool {
+    match resp.status().as_u16() {
+        401 => true,
+        403 => resp
+            .headers()
+            .get(reqwest::header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("insufficient_scope")),
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+struct State {
+    started: bool,
+    closed: bool,
+    session_id: Option<String>,
+    protocol_version: Option<String>,
+    stateless: bool,
+}
+
+struct Inner {
+    options: StreamableHttpOptions,
+    client: reqwest::Client,
+    state: Mutex<State>,
+    events: Mutex<Option<TransportEventSender>>,
+    /// Cancelled on close: ends the GET stream and response streams.
+    shutdown: CancellationToken,
+}
+
+pub struct StreamableHttpTransport {
+    inner: Arc<Inner>,
+}
+
+impl StreamableHttpTransport {
+    pub fn new(options: StreamableHttpOptions) -> Self {
+        Self::with_client(options, reqwest::Client::new())
+    }
+
+    pub fn with_client(options: StreamableHttpOptions, client: reqwest::Client) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                options,
+                client,
+                state: Mutex::new(State::default()),
+                events: Mutex::new(None),
+                shutdown: CancellationToken::new(),
+            }),
+        }
+    }
+
+    pub fn session_id(&self) -> Option<String> {
+        self.inner.state.lock().unwrap().session_id.clone()
+    }
+}
+
+impl Inner {
+    fn emit(&self, event: TransportEvent) {
+        if let Some(tx) = self.events.lock().unwrap().as_ref() {
+            let _ = tx.send(event);
+        }
+    }
+
+    fn request(
+        &self,
+        method: reqwest::Method,
+        extra: &[(String, String)],
+    ) -> reqwest::RequestBuilder {
+        let mut req = self.client.request(method, &self.options.url);
+        for (k, v) in self.options.headers.iter().chain(extra) {
+            req = req.header(k, v);
+        }
+        let st = self.state.lock().unwrap();
+        if let Some(sid) = &st.session_id {
+            req = req.header("Mcp-Session-Id", sid);
+        }
+        if let Some(v) = &st.protocol_version {
+            req = req.header("MCP-Protocol-Version", v);
+        }
+        req
+    }
+
+    fn capture_session(&self, resp: &reqwest::Response) {
+        if let Some(sid) = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+        {
+            let mut st = self.state.lock().unwrap();
+            if !st.stateless {
+                st.session_id = Some(sid.to_string());
+            }
+        }
+    }
+
+    /// Turn an error status into the matching [`McpError`].
+    async fn check(&self, resp: reqwest::Response) -> Result<reqwest::Response, McpError> {
+        if resp.status().is_success() {
+            return Ok(resp);
+        }
+        let status = resp.status().as_u16();
+        let auth = needs_auth(&resp);
+        let www = resp
+            .headers()
+            .get(reqwest::header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let body = read_text(resp, MAX_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_default();
+        if auth {
+            return Err(McpError::AuthRequired {
+                www_authenticate: www,
+                body,
+            });
+        }
+        if status == 404 && self.state.lock().unwrap().session_id.is_some() {
+            return Err(McpError::SessionExpired { body });
+        }
+        Err(McpError::Http {
+            status,
+            message: describe_failure(status, &body),
+            body,
+        })
+    }
+
+    /// Read an SSE body, emitting each JSON-RPC message. Returns whether `response_to` was answered,
+    /// and the parser's resumption state.
+    async fn consume_sse(
+        &self,
+        resp: reqwest::Response,
+        response_to: Option<&JsonRpcId>,
+        cancel: &CancellationToken,
+        parser: &mut SseParser,
+    ) -> Result<bool, McpError> {
+        let mut stream = resp.bytes_stream();
+        let mut answered = false;
+        let mut carry: Vec<u8> = Vec::new();
+        loop {
+            let chunk = tokio::select! {
+                _ = cancel.cancelled() => return Ok(answered),
+                _ = self.shutdown.cancelled() => return Ok(answered),
+                c = stream.next() => c,
+            };
+            let Some(chunk) = chunk else {
+                return Ok(answered);
+            };
+            let chunk = chunk.map_err(|e| McpError::Network(e.to_string()))?;
+            carry.extend_from_slice(&chunk);
+            // Decode only complete UTF-8; keep a split character for the next chunk.
+            let valid = match std::str::from_utf8(&carry) {
+                Ok(_) => carry.len(),
+                Err(e) => e.valid_up_to(),
+            };
+            let text = String::from_utf8_lossy(&carry[..valid]).into_owned();
+            carry.drain(..valid);
+            for event in parser.feed(&text)? {
+                if event.event.as_deref().is_some_and(|e| e != "message") {
+                    continue;
+                }
+                match JsonRpcMessage::parse(&event.data) {
+                    Ok(m) => {
+                        if let (JsonRpcMessage::Response(r), Some(id)) = (&m, response_to) {
+                            if r.id.clone().normalize_own() == *id {
+                                answered = true;
+                            }
+                        }
+                        self.emit(TransportEvent::Message(m));
+                        if answered {
+                            return Ok(true);
+                        }
+                    }
+                    Err(e) => self.emit(TransportEvent::Error(e)),
+                }
+            }
+        }
+    }
+
+    fn delay(&self, attempt: u32, server_ms: Option<u64>) -> Duration {
+        if let Some(ms) = server_ms {
+            return Duration::from_millis(ms).min(self.options.reconnect_max_delay);
+        }
+        let base = self.options.reconnect_initial_delay.as_millis() as u64;
+        Duration::from_millis(base.saturating_mul(1u64 << attempt.min(16)))
+            .min(self.options.reconnect_max_delay)
+    }
+
+    async fn sleep(&self, d: Duration) -> bool {
+        tokio::select! {
+            _ = self.shutdown.cancelled() => false,
+            _ = tokio::time::sleep(d) => true,
+        }
+    }
+
+    /// Open a GET stream; `None` when the server answers 405 (no GET stream).
+    async fn open_get(
+        &self,
+        last_event_id: Option<&str>,
+    ) -> Result<Option<reqwest::Response>, McpError> {
+        let mut extra = vec![("Accept".to_string(), "text/event-stream".to_string())];
+        if let Some(id) = last_event_id {
+            extra.push(("Last-Event-ID".into(), id.into()));
+        }
+        let resp = self
+            .request(reqwest::Method::GET, &extra)
+            .send()
+            .await
+            .map_err(|e| McpError::Network(e.to_string()))?;
+        if resp.status().as_u16() == 405 {
+            return Ok(None);
+        }
+        let resp = self.check(resp).await?;
+        if content_type(&resp).as_deref() != Some("text/event-stream") {
+            return Err(McpError::Http {
+                status: resp.status().as_u16(),
+                message: "Unsupported MCP GET response content type".into(),
+                body: String::new(),
+            });
+        }
+        Ok(Some(resp))
+    }
+
+    /// Keep the server-to-client stream open, reconnecting with backoff when it drops.
+    async fn run_get_stream(self: Arc<Self>) {
+        let mut parser = SseParser::new(self.options.max_message_bytes);
+        let mut attempt = 0;
+        loop {
+            match self.open_get(parser.last_id.clone().as_deref()).await {
+                Ok(None) => return,
+                Ok(Some(resp)) => {
+                    attempt = 0;
+                    let never = CancellationToken::new();
+                    if let Err(e) = self.consume_sse(resp, None, &never, &mut parser).await {
+                        self.emit(TransportEvent::Error(e));
+                    }
+                }
+                Err(e) => {
+                    let retry = e.is_transient();
+                    self.emit(TransportEvent::Error(e));
+                    if !retry {
+                        return;
+                    }
+                }
+            }
+            if self.shutdown.is_cancelled() || attempt >= self.options.reconnect_max_retries {
+                return;
+            }
+            if !self.sleep(self.delay(attempt, parser.retry_ms)).await {
+                return;
+            }
+            attempt += 1;
+        }
+    }
+
+    /// A response stream that drops before its response: resume it with GET and `Last-Event-ID`, when
+    /// the server assigned event ids.
+    async fn run_response_stream(
+        self: Arc<Self>,
+        resp: reqwest::Response,
+        id: JsonRpcId,
+        cancel: CancellationToken,
+    ) {
+        let mut parser = SseParser::new(self.options.max_message_bytes);
+        let mut resp = Some(resp);
+        let mut attempt = 0;
+        loop {
+            if let Some(r) = resp.take() {
+                match self.consume_sse(r, Some(&id), &cancel, &mut parser).await {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(e) => self.emit(TransportEvent::Error(e)),
+                }
+            }
+            if cancel.is_cancelled() || self.shutdown.is_cancelled() {
+                return;
+            }
+            let Some(last) = parser.last_id.clone() else {
+                self.emit(TransportEvent::Error(McpError::other(
+                    "MCP response stream ended before the response",
+                )));
+                return;
+            };
+            if attempt >= self.options.reconnect_max_retries
+                || !self.sleep(self.delay(attempt, parser.retry_ms)).await
+            {
+                return;
+            }
+            attempt += 1;
+            match self.open_get(Some(&last)).await {
+                Ok(Some(r)) => resp = Some(r),
+                Ok(None) => return,
+                Err(e) => self.emit(TransportEvent::Error(e)),
+            }
+        }
+    }
+}
+
+async fn read_text(resp: reqwest::Response, max: usize) -> Result<String, McpError> {
+    let mut stream = resp.bytes_stream();
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| McpError::Network(e.to_string()))?;
+        out.extend_from_slice(&chunk);
+        if out.len() > max {
+            out.truncate(max);
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+#[async_trait]
+impl McpTransport for StreamableHttpTransport {
+    async fn start(&self) -> Result<TransportEvents, McpError> {
+        let mut st = self.inner.state.lock().unwrap();
+        if st.started {
+            return Err(McpError::other(
+                "MCP Streamable HTTP transport already started",
+            ));
+        }
+        if st.closed {
+            return Err(McpError::closed());
+        }
+        st.started = true;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        *self.inner.events.lock().unwrap() = Some(tx);
+        Ok(rx)
+    }
+
+    async fn send(&self, message: JsonRpcMessage, options: SendOptions) -> Result<(), McpError> {
+        let inner = &self.inner;
+        let stateless = {
+            let st = inner.state.lock().unwrap();
+            if !st.started || st.closed {
+                return Err(McpError::closed());
+            }
+            st.stateless
+        };
+        let is_request = matches!(message, JsonRpcMessage::Request(_));
+        // On the stateless revision, aborting the request's response stream already cancelled it.
+        if stateless && message.method() == Some("notifications/cancelled") {
+            return Ok(());
+        }
+        let stateless_request = stateless && is_request;
+        let mut extra = vec![
+            (
+                "Accept".to_string(),
+                "application/json, text/event-stream".to_string(),
+            ),
+            ("Content-Type".to_string(), "application/json".to_string()),
+        ];
+        if let (true, JsonRpcMessage::Request(r)) = (stateless_request, &message) {
+            extra.extend(options.headers.iter().cloned());
+            extra.extend(standard_request_headers(&r.method, r.params.as_ref()));
+        }
+        let cancel = options.cancel.clone().unwrap_or_default();
+        let fut = inner
+            .request(reqwest::Method::POST, &extra)
+            .body(message.to_json())
+            .send();
+        let resp = tokio::select! {
+            r = fut => r.map_err(|e| McpError::Network(e.to_string()))?,
+            _ = cancel.cancelled() => return Ok(()),
+            _ = inner.shutdown.cancelled() => return Err(McpError::closed()),
+        };
+        let status = resp.status().as_u16();
+        if stateless_request && (400..500).contains(&status) && status != 401 {
+            let body = read_text(resp, MAX_ERROR_BODY_BYTES)
+                .await
+                .unwrap_or_default();
+            let Some(error) = json_rpc_error_in(&body) else {
+                return Err(McpError::Http {
+                    status,
+                    message: describe_failure(status, &body),
+                    body,
+                });
+            };
+            if let JsonRpcMessage::Request(r) = &message {
+                inner.emit(TransportEvent::Message(JsonRpcMessage::Response(
+                    JsonRpcResponse {
+                        id: r.id.clone(),
+                        result: Err(error),
+                    },
+                )));
+            }
+            return Ok(());
+        }
+        let resp = inner.check(resp).await?;
+        inner.capture_session(&resp);
+
+        let JsonRpcMessage::Request(request) = &message else {
+            // Notifications and responses are acknowledged with 202 and carry no reply.
+            drop(resp);
+            // The server-to-client stream may only open once the session is initialized.
+            if message.method() == Some("notifications/initialized")
+                && inner.options.open_get_stream
+            {
+                tokio::spawn(inner.clone().run_get_stream());
+            }
+            return Ok(());
+        };
+        if status == 202 || status == 204 {
+            return Err(McpError::Http {
+                status,
+                message: format!(
+                    "MCP server accepted request {} without a response",
+                    request.method
+                ),
+                body: String::new(),
+            });
+        }
+        match content_type(&resp).as_deref() {
+            Some("application/json") => {
+                let text = read_text(resp, inner.options.max_message_bytes + 1).await?;
+                if text.len() > inner.options.max_message_bytes {
+                    return Err(McpError::other(format!(
+                        "MCP JSON response exceeds {} bytes",
+                        inner.options.max_message_bytes
+                    )));
+                }
+                let body: Value = serde_json::from_str(&text)
+                    .map_err(|e| McpError::invalid(format!("Invalid MCP JSON response: {e}")))?;
+                let items = match body {
+                    Value::Array(items) => items,
+                    other => vec![other],
+                };
+                for item in items {
+                    inner.emit(match JsonRpcMessage::from_value(item) {
+                        Ok(m) => TransportEvent::Message(m),
+                        Err(e) => TransportEvent::Error(e),
+                    });
+                }
+                Ok(())
+            }
+            Some("text/event-stream") => {
+                let id = request.id.clone().normalize_own();
+                tokio::spawn(inner.clone().run_response_stream(resp, id, cancel));
+                Ok(())
+            }
+            other => Err(McpError::Http {
+                status,
+                message: format!(
+                    "Unsupported MCP response content type: {}",
+                    other.unwrap_or("missing")
+                ),
+                body: String::new(),
+            }),
+        }
+    }
+
+    async fn close(&self) {
+        let session = {
+            let mut st = self.inner.state.lock().unwrap();
+            if st.closed {
+                return;
+            }
+            st.closed = true;
+            st.started.then(|| st.session_id.clone()).flatten()
+        };
+        self.inner.shutdown.cancel();
+        if session.is_some() {
+            // Best effort: the session expires on the server anyway.
+            let req = self.inner.request(reqwest::Method::DELETE, &[]);
+            let _ = tokio::time::timeout(Duration::from_secs(2), req.send()).await;
+        }
+        self.inner.emit(TransportEvent::Closed);
+    }
+
+    fn sends_headers(&self) -> bool {
+        true
+    }
+
+    fn set_protocol_version(&self, version: &str) {
+        let mut st = self.inner.state.lock().unwrap();
+        st.protocol_version = Some(version.to_string());
+        st.stateless = version == STATELESS_PROTOCOL_VERSION;
+        // A server that answered `initialize` with the stateless revision may have started a session.
+        if st.stateless {
+            st.session_id = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sse_parser_handles_fields_and_line_endings() {
+        let mut p = SseParser::new(1024);
+        let ev = p
+            .feed("id: 1\r\nevent: message\r\ndata: {\"a\":\r\ndata: 1}\r\n\r\n: comment\n")
+            .unwrap();
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].data, "{\"a\":\n1}");
+        assert_eq!(ev[0].id.as_deref(), Some("1"));
+        let ev = p.feed("retry: 250\rid: 2\r\rdata: x").unwrap();
+        assert!(ev.is_empty());
+        assert_eq!(p.retry_ms, Some(250));
+        assert_eq!(p.last_id.as_deref(), Some("2"));
+        let ev = p.feed("\n\n").unwrap();
+        assert_eq!(ev[0].data, "x");
+        let mut small = SseParser::new(4);
+        assert!(small.feed("data: 12345\n").is_err());
+    }
+
+    #[test]
+    fn finds_json_rpc_errors_in_bodies() {
+        let e = json_rpc_error_in(
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"bad"}}"#,
+        )
+        .unwrap();
+        assert_eq!(e.code, -32001);
+        assert!(json_rpc_error_in("oops").is_none());
+    }
+}

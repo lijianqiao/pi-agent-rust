@@ -1,0 +1,610 @@
+//! End-to-end tests of the `pi` binary. No network and no API key: the `faux` provider plays
+//! the model from a JSON script (`PI_FAUX_SCRIPT`).
+
+use serde_json::{json, Value};
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
+
+struct Sandbox {
+    dir: tempfile::TempDir,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("agent")).unwrap();
+        std::fs::create_dir_all(dir.path().join("work")).unwrap();
+        Sandbox { dir }
+    }
+    fn work(&self) -> std::path::PathBuf {
+        self.dir.path().join("work")
+    }
+    fn cmd(&self, script: Option<Value>) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pi"));
+        c.current_dir(self.work())
+            .env("HOME", self.dir.path())
+            .env("PI_CODING_AGENT_DIR", self.dir.path().join("agent"))
+            .env_remove("PI_FAUX_SCRIPT");
+        for k in [
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_OAUTH_TOKEN",
+            "GEMINI_API_KEY",
+        ] {
+            c.env_remove(k);
+        }
+        if let Some(s) = script {
+            let p = self.dir.path().join("script.json");
+            std::fs::write(&p, s.to_string()).unwrap();
+            c.env("PI_FAUX_SCRIPT", p);
+        }
+        c
+    }
+    fn run(&self, script: Option<Value>, args: &[&str], stdin: Option<&str>) -> Output {
+        let mut c = self.cmd(script);
+        c.args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        {
+            let mut i = child.stdin.take().unwrap();
+            if let Some(s) = stdin {
+                i.write_all(s.as_bytes()).unwrap();
+            }
+        }
+        child.wait_with_output().unwrap()
+    }
+}
+
+fn s(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).to_string()
+}
+
+#[test]
+fn version_and_help() {
+    let sb = Sandbox::new();
+    let o = sb.run(None, &["--version"], None);
+    assert!(o.status.success());
+    assert_eq!(s(&o.stdout).trim(), env!("CARGO_PKG_VERSION"));
+    let o = sb.run(None, &["--help"], None);
+    assert!(s(&o.stdout).contains("Usage:"));
+    let o = sb.run(None, &["-z"], None);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(s(&o.stderr).contains("Error: Unknown option: -z"));
+}
+
+#[test]
+fn print_mode_runs_tools_and_prints_answer() {
+    let sb = Sandbox::new();
+    let script = json!([
+        { "blocks": [{ "type": "toolCall", "name": "write",
+            "arguments": { "path": "hello.txt", "content": "hi from pi\n" } }],
+          "stopReason": "toolUse" },
+        { "blocks": [{ "type": "text", "text": "Wrote hello.txt" }] }
+    ]);
+    let o = sb.run(
+        Some(script),
+        &["--model", "faux/faux-1", "-p", "create hello.txt"],
+        None,
+    );
+    assert!(o.status.success(), "stderr: {}", s(&o.stderr));
+    assert_eq!(s(&o.stdout), "Wrote hello.txt\n");
+    assert_eq!(
+        std::fs::read_to_string(sb.work().join("hello.txt")).unwrap(),
+        "hi from pi\n"
+    );
+}
+
+#[test]
+fn json_mode_streams_events_without_partial() {
+    let sb = Sandbox::new();
+    let script = json!([
+        { "blocks": [{ "type": "toolCall", "id": "call_1", "name": "ls", "arguments": {} }],
+          "stopReason": "toolUse" },
+        { "blocks": [{ "type": "text", "text": "done" }] }
+    ]);
+    let o = sb.run(
+        Some(script),
+        &[
+            "--model",
+            "faux/faux-1",
+            "--tools",
+            "ls",
+            "--mode",
+            "json",
+            "list",
+        ],
+        None,
+    );
+    assert!(o.status.success(), "stderr: {}", s(&o.stderr));
+    let events: Vec<Value> = s(&o.stdout)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let types: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(types.first(), Some(&"agent_start"));
+    assert_eq!(types.last(), Some(&"agent_end"));
+    assert!(types.contains(&"tool_execution_end"));
+    for e in events.iter().filter(|e| e["type"] == "message_update") {
+        assert!(e["assistantMessageEvent"].get("partial").is_none());
+        assert!(e.get("usage").is_some());
+    }
+    let start = events
+        .iter()
+        .find(|e| e["assistantMessageEvent"]["type"] == "toolcall_start")
+        .unwrap();
+    assert_eq!(start["assistantMessageEvent"]["id"], "call_1");
+    assert_eq!(start["assistantMessageEvent"]["toolName"], "ls");
+}
+
+#[test]
+fn stdin_and_file_args_build_the_prompt() {
+    let sb = Sandbox::new();
+    std::fs::write(sb.work().join("notes.md"), "NOTES").unwrap();
+    // Empty script → the faux model echoes the last user message.
+    let o = sb.run(
+        Some(json!([])),
+        &["--model", "faux/faux-1", "@notes.md", "summarize"],
+        Some("PIPED\n"),
+    );
+    assert!(o.status.success(), "stderr: {}", s(&o.stderr));
+    let out = s(&o.stdout);
+    assert!(out.starts_with("faux: PIPED<file name=\""), "{out}");
+    assert!(
+        out.contains("notes.md\">\nNOTES\n</file>\nsummarize"),
+        "{out}"
+    );
+}
+
+#[test]
+fn errors_without_auth_or_model() {
+    let sb = Sandbox::new();
+    let o = sb.run(None, &["--model", "openai/gpt-4o", "-p", "hi"], None);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        s(&o.stderr).starts_with("No API key found for openai."),
+        "{}",
+        s(&o.stderr)
+    );
+
+    let o = sb.run(None, &["-p", "hi"], None);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        s(&o.stderr).starts_with("No model selected."),
+        "{}",
+        s(&o.stderr)
+    );
+
+    let o = sb.run(None, &["--list-models"], None);
+    assert!(s(&o.stdout).starts_with("No models available."));
+    let o = sb.run(Some(json!([])), &["--list-models", "faux"], None);
+    assert!(
+        s(&o.stdout).contains("faux      faux-1"),
+        "{}",
+        s(&o.stdout)
+    );
+}
+
+#[test]
+fn model_error_is_reported_with_exit_code() {
+    let sb = Sandbox::new();
+    let script = json!([{ "blocks": [], "stopReason": "error", "errorMessage": "boom" }]);
+    let o = sb.run(Some(script), &["--model", "faux/faux-1", "-p", "hi"], None);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(s(&o.stderr).trim(), "boom");
+}
+
+fn json_events(o: &Output) -> Vec<Value> {
+    s(&o.stdout)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect()
+}
+
+#[test]
+fn retries_transient_errors_and_compacts_full_context() {
+    let sb = Sandbox::new();
+    std::fs::write(
+        sb.dir.path().join("agent").join("settings.json"),
+        json!({ "retry": { "baseDelayMs": 1 }, "compaction": { "keepRecentTokens": 1 } })
+            .to_string(),
+    )
+    .unwrap();
+
+    // A 503 is retried; the failed attempt is omitted from the model's context.
+    let script = json!([
+        { "stopReason": "error", "errorMessage": "503 Service Unavailable: overloaded" },
+        { "blocks": [{ "type": "text", "text": "ok after retry" }] }
+    ]);
+    let o = sb.run(Some(script), &["--mode", "json", "hello"], None);
+    assert!(o.status.success(), "{}", s(&o.stderr));
+    let ev = json_events(&o);
+    let types: Vec<&str> = ev.iter().filter_map(|e| e["type"].as_str()).collect();
+    assert!(types.contains(&"auto_retry_start"), "{types:?}");
+    let end = ev.iter().find(|e| e["type"] == "auto_retry_end").unwrap();
+    assert_eq!(end["success"], true);
+    assert_eq!(end["attempt"], 1);
+    let file = &session_files(&sb)[0];
+    let text = std::fs::read_to_string(file).unwrap();
+    assert!(text.contains("\"type\":\"context_edit\""));
+
+    // A response that fills the window triggers threshold compaction; the next scripted
+    // response is the summary.
+    let sb = Sandbox::new();
+    std::fs::write(
+        sb.dir.path().join("agent").join("settings.json"),
+        json!({ "compaction": { "keepRecentTokens": 1 } }).to_string(),
+    )
+    .unwrap();
+    let script = json!([
+        { "blocks": [{ "type": "text", "text": "big answer" }], "usage": { "totalTokens": 120000 } },
+        { "blocks": [{ "type": "text", "text": "SUMMARY OF EARLIER WORK" }] }
+    ]);
+    let o = sb.run(Some(script), &["--mode", "json", "hello"], None);
+    assert!(o.status.success(), "{}", s(&o.stderr));
+    let ev = json_events(&o);
+    let start = ev.iter().find(|e| e["type"] == "compaction_start").unwrap();
+    assert_eq!(start["reason"], "threshold");
+    let end = ev.iter().find(|e| e["type"] == "compaction_end").unwrap();
+    assert_eq!(end["aborted"], false);
+    assert_eq!(end["willRetry"], false);
+    let summary = end["result"]["summary"].as_str().unwrap();
+    assert!(summary.contains("SUMMARY OF EARLIER WORK"), "{summary}");
+    let file = &session_files(&sb)[0];
+    let text = std::fs::read_to_string(file).unwrap();
+    assert!(text.contains("\"type\":\"compaction\""));
+}
+
+/// Drives `pi --mode rpc` over stdin/stdout like an embedding client would.
+struct RpcClient {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    lines: std::sync::mpsc::Receiver<Value>,
+    seen: Vec<Value>,
+}
+
+impl RpcClient {
+    fn start(sb: &Sandbox, script: Value, args: &[&str]) -> Self {
+        let mut c = sb.cmd(Some(script));
+        c.args(["--mode", "rpc", "--model", "faux/faux-1"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = c.spawn().unwrap();
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+            {
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    if tx.send(v).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        RpcClient {
+            child,
+            stdin,
+            lines: rx,
+            seen: vec![],
+        }
+    }
+
+    fn send(&mut self, v: Value) {
+        let i = self.stdin.as_mut().unwrap();
+        writeln!(i, "{v}").unwrap();
+        i.flush().unwrap();
+    }
+
+    /// Read lines until one matches; everything read is kept in `seen`.
+    fn wait_for(&mut self, pred: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let v = self
+                .lines
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("timed out waiting for RPC output");
+            self.seen.push(v.clone());
+            if pred(&v) {
+                return v;
+            }
+        }
+    }
+
+    /// Send a command with an id and return its response.
+    fn call(&mut self, id: &str, mut cmd: Value) -> Value {
+        cmd["id"] = json!(id);
+        self.send(cmd);
+        let id = id.to_string();
+        self.wait_for(move |v| v["type"] == "response" && v["id"] == json!(id))
+    }
+}
+
+#[test]
+fn rpc_settings_do_not_overwrite_global_defaults() {
+    let sb = Sandbox::new();
+    let file = sb.dir.path().join("agent/settings.json");
+    let original = r#"{"compaction":{"enabled":true},"steeringMode":"one-at-a-time"}"#;
+    std::fs::write(&file, original).unwrap();
+    let mut rpc = RpcClient::start(&sb, json!([]), &[]);
+    for (id, command) in [
+        ("1", json!({"type":"set_auto_compaction", "enabled":false})),
+        ("2", json!({"type":"set_steering_mode", "mode":"all"})),
+        ("3", json!({"type":"set_auto_retry", "enabled":false})),
+        ("4", json!({"type":"set_follow_up_mode", "mode":"all"})),
+        ("5", json!({"type":"set_thinking_level", "level":"low"})),
+        ("6", json!({"type":"cycle_thinking_level"})),
+    ] {
+        let result = rpc.call(id, command);
+        assert_eq!(result["success"], true, "{result}");
+    }
+    drop(rpc.stdin.take());
+    assert!(rpc.child.wait().unwrap().success());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), original);
+}
+
+#[test]
+fn rpc_mode_runs_prompts_and_session_commands() {
+    let sb = Sandbox::new();
+    let script = json!([
+        { "blocks": [{ "type": "text", "text": "first answer" }] },
+        { "blocks": [{ "type": "text", "text": "second answer" }] }
+    ]);
+    let mut rpc = RpcClient::start(&sb, script, &[]);
+
+    // Bad input and unknown commands get error responses, the process keeps going.
+    rpc.send(json!("not an object").to_string().replace('"', "").into());
+    let r = rpc.wait_for(|v| v["type"] == "response");
+    assert_eq!(r["command"], "parse");
+    assert_eq!(r["success"], false);
+    let r = rpc.call("u", json!({ "type": "nope" }));
+    assert_eq!(r["error"], "Unknown command: nope");
+
+    let st = rpc.call("1", json!({ "type": "get_state" }));
+    assert_eq!(st["success"], true);
+    assert_eq!(st["data"]["model"]["id"], "faux-1");
+    assert_eq!(st["data"]["isStreaming"], false);
+    assert_eq!(st["data"]["messageCount"], 0);
+
+    // prompt: an immediate response, then the run's events.
+    let r = rpc.call("2", json!({ "type": "prompt", "message": "hello" }));
+    assert_eq!(r["success"], true, "{r}");
+    assert_eq!(r["data"]["disposition"], "started");
+    rpc.wait_for(|v| v["type"] == "agent_end");
+    assert!(rpc.seen.iter().any(|v| v["type"] == "message_update"));
+
+    let r = rpc.call("3", json!({ "type": "get_last_assistant_text" }));
+    assert_eq!(r["data"]["text"], "first answer");
+    let r = rpc.call("4", json!({ "type": "get_messages" }));
+    assert_eq!(r["data"]["messages"].as_array().unwrap().len(), 2);
+
+    let r = rpc.call("5", json!({ "type": "set_session_name", "name": "  " }));
+    assert_eq!(r["error"], "Session name cannot be empty");
+    let r = rpc.call(
+        "6",
+        json!({ "type": "set_session_name", "name": "rpc test" }),
+    );
+    assert_eq!(r["success"], true);
+
+    let file = sb.work().join("rpc.html");
+    let r = rpc.call("export", json!({"type":"export_html","outputPath":file}));
+    assert_eq!(r["data"]["path"], json!(file), "{r}");
+    assert!(file.is_file());
+
+    // bash runs in the session's cwd and lands in context as a bashExecution message.
+    let r = rpc.call("7", json!({ "type": "bash", "command": "echo from-bash" }));
+    assert_eq!(r["data"]["exitCode"], 0, "{r}");
+    assert!(r["data"]["output"].as_str().unwrap().contains("from-bash"));
+
+    let r = rpc.call("8", json!({ "type": "get_session_stats" }));
+    assert_eq!(r["data"]["userMessages"], 1, "{r}");
+    assert_eq!(r["data"]["assistantMessages"], 1);
+
+    let entries = rpc.call("9", json!({ "type": "get_entries" }));
+    let list = entries["data"]["entries"].as_array().unwrap().clone();
+    assert!(list.iter().any(|e| e["type"] == "session_info"));
+    let r = rpc.call("10", json!({ "type": "get_entries", "since": "missing" }));
+    assert_eq!(r["error"], "Entry not found: missing");
+    let r = rpc.call("11", json!({ "type": "get_tree" }));
+    assert!(r["data"]["tree"].as_array().is_some_and(|t| !t.is_empty()));
+
+    // Fork before the first user message: back to an empty session, the text is returned.
+    let forks = rpc.call("12", json!({ "type": "get_fork_messages" }));
+    let first = forks["data"]["messages"][0].clone();
+    assert_eq!(first["text"], "hello");
+    let r = rpc.call("13", json!({ "type": "fork", "entryId": first["entryId"] }));
+    assert_eq!(r["data"]["text"], "hello", "{r}");
+    let r = rpc.call("14", json!({ "type": "get_messages" }));
+    assert_eq!(r["data"]["messages"].as_array().unwrap().len(), 0);
+
+    // A second prompt in the forked session, then a fresh session.
+    rpc.call("15", json!({ "type": "prompt", "message": "again" }));
+    rpc.wait_for(|v| v["type"] == "agent_end");
+    let r = rpc.call("16", json!({ "type": "get_last_assistant_text" }));
+    assert_eq!(r["data"]["text"], "second answer");
+    let r = rpc.call("17", json!({ "type": "new_session" }));
+    assert_eq!(r["data"]["cancelled"], false);
+    let r = rpc.call("18", json!({ "type": "get_state" }));
+    assert_eq!(r["data"]["messageCount"], 0);
+    assert_eq!(r["data"]["model"]["id"], "faux-1");
+
+    // Closing stdin ends the process.
+    drop(rpc.stdin.take());
+    let status = rpc.child.wait().unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn export_writes_html_and_prompt_templates_expand() {
+    let sb = Sandbox::new();
+    // A project prompt template: `/greet Ann` becomes "Say hello to Ann politely."
+    let prompts = sb.work().join(".pi/prompts");
+    std::fs::create_dir_all(&prompts).unwrap();
+    std::fs::write(prompts.join("greet.md"), "Say hello to $1 ${2:-politely}.").unwrap();
+    let o = sb.run(
+        None,
+        &["--approve", "--model", "faux/faux-1", "-p", "/greet Ann"],
+        None,
+    );
+    assert!(o.status.success(), "stderr: {}", s(&o.stderr));
+    // Without a script the faux model echoes the (expanded) user text.
+    assert_eq!(s(&o.stdout).trim(), "faux: Say hello to Ann politely.");
+
+    let file = session_files(&sb).pop().expect("session file");
+    let out = sb.work().join("out.html");
+    let o = sb.run(
+        None,
+        &["--export", file.to_str().unwrap(), out.to_str().unwrap()],
+        None,
+    );
+    assert!(o.status.success(), "stderr: {}", s(&o.stderr));
+    assert!(s(&o.stdout).contains("Exported to:"));
+    let html = std::fs::read_to_string(&out).unwrap();
+    assert!(html.starts_with("<!DOCTYPE html>"));
+    assert!(!html.contains("{{SESSION_DATA}}"));
+    let o = sb.run(None, &["--export", "missing.jsonl"], None);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(s(&o.stderr).contains("File not found"));
+}
+
+fn session_files(sb: &Sandbox) -> Vec<std::path::PathBuf> {
+    ignore::Walk::new(sb.dir.path().join("agent/sessions"))
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+        .map(|e| e.into_path())
+        .collect()
+}
+
+#[test]
+fn package_lifecycle_preserves_sources_and_respects_scope() {
+    let sb = Sandbox::new();
+    let dir = sb.work().join("bundle");
+    std::fs::create_dir_all(dir.join("custom")).unwrap();
+    std::fs::write(dir.join("package.json"), r#"{"pi":{"prompts":["custom"]}}"#).unwrap();
+    let prompt = dir.join("custom/welcome.md");
+    std::fs::write(&prompt, "Welcome $1").unwrap();
+    for cmd in ["install", "install", "update"] {
+        let o = sb.run(None, &[cmd, "--local", "./bundle"], None);
+        assert!(o.status.success(), "{}", s(&o.stderr));
+    }
+    assert_eq!(
+        s(&sb.run(None, &["list", "-l"], None).stdout)
+            .lines()
+            .count(),
+        1
+    );
+    assert!(sb.run(None, &["list"], None).stdout.is_empty());
+    let run = |project: bool| {
+        let mut args = vec!["--model", "faux/faux-1", "-p", "/welcome Ann"];
+        args.push(if project { "--approve" } else { "--no-project" });
+        s(&sb.run(None, &args, None).stdout).trim().to_string()
+    };
+    assert_eq!(run(true), "faux: Welcome Ann");
+    assert_eq!(run(false), "faux: /welcome Ann");
+    assert!(sb
+        .run(None, &["remove", "-l", "./bundle"], None)
+        .status
+        .success());
+    assert!(prompt.exists());
+    assert_eq!(run(true), "faux: /welcome Ann");
+    assert!(!sb
+        .run(None, &["install", "./missing"], None)
+        .status
+        .success());
+}
+
+#[test]
+fn codemode_uses_session_tools_and_exclusions() {
+    let sb = Sandbox::new();
+    let script = json!([
+        {"blocks":[{"type":"toolCall","name":"codemode","arguments":{
+            "code":"await tools.write({path:'note',content:typeof tools.bash})"
+        }}],"stopReason":"toolUse"},
+        {"blocks":[{"type":"text","text":"done"}]}
+    ]);
+    let o = sb.run(
+        Some(script),
+        &[
+            "--model",
+            "faux/faux-1",
+            "-p",
+            "--tools",
+            "write,codemode",
+            "do it",
+        ],
+        None,
+    );
+    assert!(o.status.success(), "{}", s(&o.stderr));
+    assert_eq!(
+        std::fs::read_to_string(sb.work().join("note")).unwrap(),
+        "undefined"
+    );
+}
+
+#[test]
+fn mcp_default_exposure_invokes_tools_only_through_codemode() {
+    if !Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    let sb = Sandbox::new();
+    let mock = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../pi-mcp/tests/fixtures/mock_server.py");
+    let config = json!({"mcpServers":{"mock":{"command":"python3","args":[mock],"toolExposure":{"add":"hidden"}}}});
+    std::fs::write(sb.dir.path().join("agent/mcp.json"), config.to_string()).unwrap();
+    let script = json!([
+        {"blocks":[{"type":"toolCall","name":"codemode","arguments":{
+            "code":"const value = await tools.mcp__mock__echo({text:'ok'}); await tools.write({path:'note',content:value + ':' + typeof tools.mcp__mock__add})"
+        }}],"stopReason":"toolUse"},
+        {"blocks":[{"type":"text","text":"done"}]}
+    ]);
+    let o = sb.run(
+        Some(script),
+        &["--model", "faux/faux-1", "-p", "echo"],
+        None,
+    );
+    assert!(o.status.success(), "{}", s(&o.stderr));
+    assert_eq!(
+        std::fs::read_to_string(sb.work().join("note")).unwrap(),
+        "ok:undefined"
+    );
+}
+
+#[test]
+fn project_trust_gates_settings_and_resources() {
+    let sb = Sandbox::new();
+    let dir = sb.work().join(".pi");
+    std::fs::create_dir_all(dir.join("prompts")).unwrap();
+    std::fs::write(dir.join("prompts/project.md"), "loaded").unwrap();
+    std::fs::write(
+        dir.join("settings.json"),
+        json!({"sessionDir":sb.work().join("redirect"),"defaultProjectTrust":"always"}).to_string(),
+    )
+    .unwrap();
+    let check = |extra: &[&str], expected: &str| {
+        let mut args = vec!["--model", "faux/faux-1", "-p", "/project"];
+        args.extend_from_slice(extra);
+        let o = sb.run(None, &args, None);
+        assert_eq!(s(&o.stdout).trim(), expected, "{}", s(&o.stderr));
+    };
+    check(&[], "faux: /project");
+    assert!(!sb.work().join("redirect").exists());
+    check(&["--approve"], "faux: loaded");
+    check(&[], "faux: /project");
+    std::fs::write(
+        sb.dir.path().join("agent/trust.json"),
+        json!({sb.work().to_str().unwrap():true}).to_string(),
+    )
+    .unwrap();
+    check(&[], "faux: loaded");
+    check(&["--no-project"], "faux: /project");
+}

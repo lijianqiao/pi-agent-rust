@@ -1,0 +1,147 @@
+# pi-agent-rust
+
+English | [简体中文](README_zh.md)
+
+A terminal coding agent written in Rust. Ask `pi` to explain a codebase, edit files, or run commands. Use the interactive editor for day-to-day work, or run the same agent from scripts over JSON or RPC.
+
+This project reimplements [pi](https://github.com/badlogic/pi-mono) by Mario Zechner and Earendil Inc. It aims to preserve the original session, settings, and credential formats, tool behavior, and event order.
+
+## Table of contents
+
+- [pi-agent-rust](#pi-agent-rust)
+  - [Table of contents](#table-of-contents)
+  - [Features](#features)
+  - [Installation](#installation)
+  - [Quick start](#quick-start)
+    - [Try it without an API key](#try-it-without-an-api-key)
+    - [Connect a model](#connect-a-model)
+  - [Usage](#usage)
+    - [Interactive commands](#interactive-commands)
+  - [Configuration](#configuration)
+  - [Development](#development)
+  - [Contributing](#contributing)
+  - [License and attribution](#license-and-attribution)
+
+## Features
+
+- **Work across providers.** Choose models from OpenAI, Anthropic, Google, Azure OpenAI, Mistral, Amazon Bedrock, and Google Vertex AI, or configure a custom endpoint.
+- **Explore a different approach.** Branch from an earlier message, switch branches, resume a saved session, or export a conversation to HTML.
+- **Choose the tools.** The default tools are `read`, `bash`, `edit`, and `write`. Built-in `grep`, `find`, and `ls` are also available. Search does not require `rg` or `fd`.
+- **Extend the agent.** Load skills, prompt templates, extensions, and Model Context Protocol (MCP) servers.
+
+## Installation
+
+From the repository root, use [Rust and Cargo](https://rustup.rs/) **1.89 or later** and a C toolchain to build QuickJS. On Windows, install [Git for Windows](https://gitforwindows.org/) for Git Bash and the Visual Studio C++ Build Tools for the MSVC toolchain.
+
+```sh
+cargo build --release --locked
+```
+
+The executable is `target/release/pi` on Linux and macOS, or `target\release\pi.exe` on Windows. To install the `pi` command on your Cargo path instead:
+
+```sh
+cargo install --locked --path crates/pi-coding-agent
+pi --help
+```
+
+If another `pi` is already installed, run the local executable explicitly. In PowerShell, use `.\target\release\pi.exe --help`.
+
+## Quick start
+
+### Try it without an API key
+
+The built-in `faux` provider echoes your prompt without contacting a model service. Run this from the repository root, even if you have not installed `pi` on your `PATH`:
+
+```sh
+cargo run --locked -q -p pi-coding-agent -- --model faux/faux-1 --no-project --no-extensions --no-mcp --no-session -p "hello"
+```
+
+Expected output: `faux: hello`.
+
+### Connect a model
+
+Sign in with a supported provider, or set its API key in your environment. For example, to use a ChatGPT account:
+
+```sh
+pi login openai-codex
+pi --list-models
+pi
+```
+
+In the editor, type `/model` to pick a model. Use **↑ / ↓** to move, **Enter** to confirm, and **Esc** to cancel. To select a model at startup, use `pi --model <provider>/<id>` with a pair from `--list-models`.
+
+## Usage
+
+| Task | Command |
+| --- | --- |
+| Start an interactive session | `pi` |
+| Ask a question about a file and exit | `pi -p "@Cargo.toml" "List the workspace members"` |
+| Continue the latest session | `pi --continue` |
+| Choose a saved session | `pi --resume` |
+| Stream events as JSON lines | `pi --mode json "Explain the project layout"` |
+| Serve RPC over standard input and output | `pi --mode rpc` |
+| Export a saved conversation | `pi --export session.jsonl session.html` |
+
+### Interactive commands
+
+| Command | Action |
+| --- | --- |
+| `/model`, `/thinking` | Select a model or its reasoning level. |
+| `/scoped-models` | Choose which models **Ctrl+P** and **Ctrl+Shift+P** cycle through. |
+| `/settings`, `/hotkeys` | Change preferences or inspect active keybindings. |
+| `/tree`, `/fork` | Navigate branches or start a new session from a previous message. |
+| `/compact` | Summarize older messages to free up context. |
+| `/reload` | Reload settings, keybindings, skills, templates, themes, and context files. |
+
+## Configuration
+
+The agent directory defaults to `~/.pi/agent`. Override it with `--agent-dir` or `PI_CODING_AGENT_DIR`. If you also use the original pi, choose a separate directory to keep the two installations' settings and sessions independent.
+
+| Path in the agent directory | Purpose |
+| --- | --- |
+| `settings.json` | Global preferences. Trusted project settings in `.pi/settings.json` take precedence. |
+| `keybindings.json` | Editor, menu, and application shortcuts. |
+| `models.json` | Custom providers and model overrides. |
+| `auth.json` | Stored credentials. Keep this file private. |
+| `sessions/` | Saved JSONL conversations. |
+
+Common API key variables include `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `GEMINI_API_KEY`. Never put credentials in source files or commit `auth.json`.
+
+**Before opening an unfamiliar repository**, review its project settings, extensions, and MCP servers. The agent can change files and execute commands with your permissions. To limit the built-in tools to inspection and skip project resources, extensions, and MCP, run:
+
+```sh
+pi --no-project --no-extensions --no-mcp --tools read,grep,find,ls
+```
+
+This limits available tools; it is not an operating-system sandbox. Review session exports before sharing them.
+
+## Development
+
+| Crate | Responsibility |
+| --- | --- |
+| [pi-ai](crates/pi-ai/) | Provider adapters, model catalog, and streaming events |
+| [pi-agent](crates/pi-agent/) | Agent loop, state, and tool validation |
+| [pi-tui](crates/pi-tui/) | Terminal rendering, editor, and input handling |
+| [pi-mcp](crates/pi-mcp/) | MCP client, JSON-RPC, and transports |
+| [pi-coding-agent](crates/pi-coding-agent/) | `pi` executable, sessions, configuration, and extensions |
+
+```sh
+cargo fmt --all -- --check
+cargo build --workspace --locked
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+```
+
+Provider tests use simulated responses and local fixtures. Put Bash, Python 3 (`python3`), and Node.js 22.7+ (`node`) on `PATH` for the process, extension, and MCP integration tests. Some tests skip when a runtime is unavailable.
+
+## Contributing
+
+For a bug report, include the operating system, terminal, `pi --version`, reproduction steps, and expected and actual results. Remove credentials and private session content. For code changes, add a regression test and run the checks above.
+
+## License and attribution
+
+The repository's [LICENSE](LICENSE) is **MIT + NO CLAUDE (MITNC-1.0)**, copyright © 2026 lijianqiao. It includes restrictions beyond the standard MIT license. Read the full terms before using or distributing this work.
+
+- Original [pi](https://github.com/badlogic/pi-mono): MIT, copyright © 2026 Earendil Inc.
+- The [built-in model catalog](crates/pi-ai/data/) comes from `@earendil-works/pi-ai@1.10.0` (MIT).
+- The [HTML export template](crates/pi-coding-agent/assets/export-html/) comes from pi (MIT). Its bundled libraries retain their own license notices: highlight.js (BSD-3-Clause), marked and marked-cjk-friendly (MIT).

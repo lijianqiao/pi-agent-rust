@@ -1,0 +1,235 @@
+//! Each invocation gets a fresh QuickJS runtime with a single validated tool bridge.
+use crate::extensions::ExtensionRunner;
+use crate::messages::CodingHooks;
+use anyhow::{anyhow, bail, ensure, Result};
+use async_trait::async_trait;
+use pi_agent::{
+    run_tool_call, AgentContext, AgentTool, AgentToolResult, ArcTool, RunToolCallOptions,
+    ToolUpdateFn,
+};
+use pi_ai::{AssistantMessage, Content, ToolCall};
+use rquickjs::{Context, Function, Promise, Runtime};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+pub struct Codemode {
+    pub extensions: Arc<ExtensionRunner>,
+}
+
+#[async_trait]
+impl AgentTool for Codemode {
+    fn name(&self) -> &str {
+        "codemode"
+    }
+    fn description(&self) -> &str {
+        "Run an async JavaScript function body in QuickJS. Use text(ALL_TOOLS) to discover tools, await tools.name(args) to call one, and return or text(value) to show results. No Node APIs. Default deadline 60 seconds."
+    }
+    fn parameters(&self) -> Value {
+        json!({"type":"object","properties":{"code":{"type":"string"}},"required":["code"]})
+    }
+    async fn execute(
+        &self,
+        _id: &str,
+        args: Value,
+        cancel: CancellationToken,
+        _: ToolUpdateFn,
+    ) -> Result<AgentToolResult> {
+        let code = args["code"]
+            .as_str()
+            .ok_or_else(|| anyhow!("Expected code"))?
+            .to_owned();
+        let session = self
+            .extensions
+            .session()
+            .ok_or_else(|| anyhow!("No active session"))?;
+        let mut tools = session.agent.tools();
+        let defs = self.extensions.tool_defs();
+        tools.extend(self.extensions.tools().into_iter().filter(|t| {
+            defs.iter()
+                .any(|d| d.name == t.name() && d.exposure() == "codemode")
+        }));
+        tools.retain(|t| t.name() != "codemode");
+        let hooks = CodingHooks {
+            extensions: self.extensions.clone(),
+            block_images: session.settings.read().block_images(),
+        };
+        let result = run(code, tools, hooks, cancel).await?;
+        Ok(AgentToolResult::text(result))
+    }
+}
+
+async fn run(
+    code: String,
+    tools: Vec<ArcTool>,
+    hooks: CodingHooks,
+    cancel: CancellationToken,
+) -> Result<String> {
+    let options: Value = match code
+        .lines()
+        .next()
+        .and_then(|l| l.strip_prefix("// @options:"))
+    {
+        Some(s) => serde_json::from_str(s)?,
+        None => Value::Null,
+    };
+    let ms = options["timeout_ms"]
+        .as_u64()
+        .unwrap_or(60_000)
+        .clamp(1, 300_000);
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    let child = cancel.child_token();
+    let _guard = child.clone().drop_guard();
+    let job = tokio::task::spawn_blocking(move || {
+        ensure!(
+            !child.is_cancelled() && Instant::now() < deadline,
+            "Codemode cancelled or timed out"
+        );
+        let declarations: Vec<_> = tools.iter().map(|t| t.to_tool()).collect();
+        let script = format!(
+            r#"
+            (async () => {{
+                const ALL_TOOLS = {};
+                const tools = Object.create(null);
+                for (const t of ALL_TOOLS) tools[t.name] = async (args={{}}) => {{
+                    const r = JSON.parse(__call(t.name, JSON.stringify(args)));
+                    if (r.error) throw Error(r.error);
+                    return r.value;
+                }};
+                const out = [];
+                const text = v => {{ out.push(typeof v === "string" ? v : JSON.stringify(v)); }};
+                const console = {{ log: (...xs) => xs.forEach(text) }};
+                try {{
+                    const v = await (async () => {{
+                        {code}
+                    }})();
+                    if (v !== undefined) text(v);
+                    return JSON.stringify({{value: out.join("\n")}});
+                }} catch (e) {{ return JSON.stringify({{error:String(e)}}); }}
+            }})()
+        "#,
+            serde_json::to_string(&declarations)?
+        );
+        let rt = Runtime::new()?;
+        rt.set_memory_limit(32 * 1024 * 1024);
+        let stop = child.clone();
+        rt.set_interrupt_handler(Some(Box::new(move || {
+            stop.is_cancelled() || Instant::now() >= deadline
+        })));
+        let cx = Context::full(&rt)?;
+        let context = AgentContext {
+            tools,
+            ..Default::default()
+        };
+        let handle = tokio::runtime::Handle::current();
+        let raw = cx.with(|ctx| -> rquickjs::Result<String> {
+            let bridge = Function::new(ctx.clone(), move |name: String, raw: String| -> String {
+                let Ok(arguments) = serde_json::from_str(&raw) else { return json!({"error":"Invalid arguments"}).to_string() };
+                let call = ToolCall { name, arguments, id:uuid::Uuid::now_v7().to_string(), namespace:None, thought_signature:None, arguments_error:None };
+                let token = child.child_token();
+                let _guard = token.clone().drop_guard();
+                handle.block_on(async {
+                    let assistant = AssistantMessage::default();
+                    let opts = RunToolCallOptions {
+                        tools:&context.tools, context:&context, assistant_message:&assistant, hooks:&hooks, cancel:token, on_update:None,
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = child.cancelled() => json!({"error":"Cancelled"}),
+                        _ = tokio::time::sleep_until(deadline) => json!({"error":"Timed out"}),
+                        res = run_tool_call(&call, opts) => {
+                            let msg = res.result.content.iter().filter_map(Content::as_text).collect::<Vec<_>>().join("\n");
+                            if let Some(value) = res.result.details.get("structuredContent").filter(|_| !res.is_error || call.name == "bash") {
+                                json!({"value":value})
+                            } else if res.is_error { json!({"error":msg}) }
+                            else if let Some(image) = res.result.content.iter().find(|c| matches!(c, Content::Image(_))) {
+                                json!({"value":image})
+                            }
+                            else { json!({"value":msg}) }
+                        }
+                    }
+                }).to_string()
+            })?;
+            ctx.globals().set("__call", bridge)?;
+            let promise: Promise = ctx.eval(script)?;
+            promise.finish()
+        });
+        ensure!(Instant::now() < deadline, "Codemode timed out");
+        let result: Value =
+            serde_json::from_str(&raw.map_err(|e| anyhow!("JavaScript error: {e}"))?)?;
+        if let Some(err) = result["error"].as_str() {
+            bail!("{err}");
+        }
+        let output = result["value"].as_str().unwrap_or("");
+        Ok(output.chars().take(50_000).collect())
+    });
+    tokio::select! {
+        _ = cancel.cancelled() => bail!("Codemode cancelled"),
+        _ = tokio::time::sleep_until(deadline) => bail!("Codemode timed out"),
+        result = job => result?,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hooks() -> CodingHooks {
+        CodingHooks {
+            extensions: ExtensionRunner::empty(),
+            block_images: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn calls_only_selected_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note"), "hello").unwrap();
+        let read = crate::tools::create_tool("read", dir.path(), &Default::default()).unwrap();
+        let code =
+            "text(typeof process); text(typeof tools.bash); return await tools.read({path:'note'})";
+        assert_eq!(
+            run(code.into(), vec![read], hooks(), CancellationToken::new())
+                .await
+                .unwrap(),
+            "undefined\nundefined\nhello"
+        );
+        let err = run(
+            "return await tools.write({})".into(),
+            vec![],
+            hooks(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("TypeError"));
+    }
+
+    #[tokio::test]
+    async fn bash_returns_structured_nonzero_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let bash = crate::tools::create_tool("bash", dir.path(), &Default::default()).unwrap();
+        let code = "const r = await tools.bash({command:'exit 7'}); return r.exit_code";
+        assert_eq!(
+            run(code.into(), vec![bash], hooks(), CancellationToken::new())
+                .await
+                .unwrap(),
+            "7"
+        );
+    }
+
+    #[tokio::test]
+    async fn interrupts_infinite_loop() {
+        let err = run(
+            "// @options: {\"timeout_ms\":25}\nwhile(true){}".into(),
+            vec![],
+            hooks(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+    }
+}

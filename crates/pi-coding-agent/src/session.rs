@@ -1,0 +1,488 @@
+//! A coding-agent session: an [`Agent`] wired with tools, system prompt, model and auth.
+//!
+mod ops;
+mod run;
+use crate::extensions::ExtensionRunner;
+use crate::prompt_templates::{load_prompt_templates, LoadPromptTemplatesOptions, PromptTemplate};
+use crate::session_events::SessionEventBus;
+use crate::session_manager::SessionManager;
+use crate::skills::Skill;
+use run::RunState;
+mod ext;
+mod tree;
+use crate::auth_guidance::{format_no_api_key_found_message, format_no_model_selected_message};
+use crate::messages::CodingHooks;
+use crate::model_registry::{ModelRegistry, RequestAuth};
+use crate::resource_loader::{
+    discover_append_system_prompt_file, discover_system_prompt_file, load_project_context_files,
+    resolve_prompt_input,
+};
+use crate::settings::{
+    apply_tool_modifiers, get_tool_list_error, is_tool_modifier, SharedSettings,
+};
+use crate::skills::{load_skills, LoadSkillsOptions, ResourceDiagnostic};
+use crate::system_prompt::{build_system_prompt, BuildSystemPromptOptions, SystemPromptModel};
+use crate::tools::{
+    create_tool, BashToolOptions, ToolsOptions, ALL_TOOL_NAMES, DEFAULT_TOOL_NAMES,
+};
+use globset::{GlobBuilder, GlobSetBuilder};
+pub use ops::*;
+use pi_agent::types::{AgentEvent, AgentMessage, QueueMode};
+use pi_agent::{Agent, AgentInitialState, AgentOptions, AgentState};
+use pi_ai::{ImageContent, Model, ThinkingLevel};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+pub use tree::*;
+
+/// Which tools `--no-tools` / `--no-builtin-tools` turn off by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoTools {
+    All,
+    Builtin,
+}
+
+/// Everything needed to build a session.
+pub struct SessionOptions {
+    pub session_manager: Option<SessionManager>,
+    pub extensions: Option<Arc<ExtensionRunner>>,
+    pub prompt_paths: Vec<String>,
+    pub no_prompts: bool,
+    pub cwd: PathBuf,
+    pub agent_dir: PathBuf,
+    pub settings: Arc<SharedSettings>,
+    pub registry: ModelRegistry,
+    pub model: Option<Model>,
+    pub thinking_level: ThinkingLevel,
+    /// `--tools` (names, patterns, or only `+name`/`-name` modifiers).
+    pub tools: Option<Vec<String>>,
+    pub exclude_tools: Option<Vec<String>>,
+    pub no_tools: Option<NoTools>,
+    /// `--system-prompt` (text or a file path).
+    pub system_prompt: Option<String>,
+    /// `--append-system-prompt` (texts or file paths).
+    pub append_system_prompt: Vec<String>,
+    pub no_context_files: bool,
+    pub no_skills: bool,
+    pub skill_paths: Vec<String>,
+    /// Project-local files (`.pi/SYSTEM.md`, `.pi/skills`) are used. Trust prompts come with M5.
+    pub project_trusted: bool,
+}
+
+impl SessionOptions {
+    pub fn template(&self) -> Self {
+        Self {
+            session_manager: None,
+            extensions: self.extensions.clone(),
+            prompt_paths: self.prompt_paths.clone(),
+            no_prompts: self.no_prompts,
+            cwd: self.cwd.clone(),
+            agent_dir: self.agent_dir.clone(),
+            settings: self.settings.clone(),
+            registry: self.registry.clone(),
+            model: self.model.clone(),
+            thinking_level: self.thinking_level,
+            tools: self.tools.clone(),
+            exclude_tools: self.exclude_tools.clone(),
+            no_tools: self.no_tools,
+            system_prompt: self.system_prompt.clone(),
+            append_system_prompt: self.append_system_prompt.clone(),
+            no_context_files: self.no_context_files,
+            no_skills: self.no_skills,
+            skill_paths: self.skill_paths.clone(),
+            project_trusted: self.project_trusted,
+        }
+    }
+
+    pub fn new(
+        cwd: PathBuf,
+        agent_dir: PathBuf,
+        settings: Arc<SharedSettings>,
+        registry: ModelRegistry,
+    ) -> Self {
+        SessionOptions {
+            session_manager: None,
+            extensions: None,
+            prompt_paths: vec![],
+            no_prompts: false,
+            cwd,
+            agent_dir,
+            settings,
+            registry,
+            model: None,
+            thinking_level: ThinkingLevel::Off,
+            tools: None,
+            exclude_tools: None,
+            no_tools: None,
+            system_prompt: None,
+            append_system_prompt: vec![],
+            no_context_files: false,
+            no_skills: false,
+            skill_paths: vec![],
+            project_trusted: false,
+        }
+    }
+}
+
+fn name_matcher(patterns: &[String]) -> impl Fn(&str) -> bool {
+    let mut b = GlobSetBuilder::new();
+    for p in patterns {
+        if let Ok(g) = GlobBuilder::new(p).literal_separator(false).build() {
+            b.add(g);
+        }
+    }
+    let set = b
+        .build()
+        .unwrap_or_else(|_| GlobSetBuilder::new().build().unwrap());
+    move |name: &str| set.is_match(name)
+}
+
+/// Names of the built-in tools active at start (port of the selection in `createAgentSession`).
+pub fn select_tool_names(
+    tools: Option<&[String]>,
+    exclude: Option<&[String]>,
+    no_tools: Option<NoTools>,
+    default_tools: Option<Vec<String>>,
+) -> Result<Vec<String>, String> {
+    if no_tools.is_some() {
+        return Ok(vec![]);
+    }
+    if let Some(t) = tools {
+        if let Some(e) = get_tool_list_error(t) {
+            return Err(format!("Invalid tools option: {e}"));
+        }
+    }
+    let defaults =
+        default_tools.unwrap_or_else(|| DEFAULT_TOOL_NAMES.iter().map(|s| s.to_string()).collect());
+    let selected: Vec<String> = match tools {
+        // Only `+name`/`-name`: change the defaults instead of replacing them.
+        Some(t) if t.iter().any(|e| is_tool_modifier(e)) => apply_tool_modifiers(&defaults, t),
+        // An allowlist of names or patterns, matched against the built-in tools.
+        Some(t) => {
+            let m = name_matcher(t);
+            ALL_TOOL_NAMES
+                .iter()
+                .chain(std::iter::once(&"codemode"))
+                .filter(|n| m(n))
+                .map(|s| s.to_string())
+                .collect()
+        }
+        None => defaults,
+    };
+    let excluded = exclude.map(name_matcher);
+    Ok(selected
+        .into_iter()
+        .filter(|n| n == "codemode" || ALL_TOOL_NAMES.contains(&n.as_str()))
+        .filter(|n| excluded.as_ref().is_none_or(|m| !m(n)))
+        .collect())
+}
+
+/// A running coding-agent session.
+pub struct AgentSession {
+    pub session_manager: Arc<Mutex<SessionManager>>,
+    pub extensions: Arc<ExtensionRunner>,
+    pub events: SessionEventBus,
+    pub skills: Vec<Skill>,
+    pub templates: Vec<PromptTemplate>,
+    builtin_tools: Vec<pi_agent::ArcTool>,
+    run: RunState,
+    pub agent: Agent,
+    pub registry: ModelRegistry,
+    pub settings: Arc<SharedSettings>,
+    pub cwd: PathBuf,
+    pub project_trusted: bool,
+    pub agent_dir: PathBuf,
+    pub tool_names: Vec<String>,
+    /// Problems found while loading resources (skills), for stderr.
+    pub diagnostics: Vec<ResourceDiagnostic>,
+    model: Mutex<Option<Model>>,
+}
+
+impl AgentSession {
+    pub fn new(o: SessionOptions) -> Result<Self, String> {
+        let settings = o.settings.read();
+        let extensions = o.extensions.unwrap_or_else(ExtensionRunner::empty);
+        let manager = o.session_manager.unwrap_or_else(|| {
+            SessionManager::in_memory(&o.cwd.to_string_lossy(), Default::default())
+        });
+        let session_id = manager.session_id().to_owned();
+        let messages = manager.build_session_context().messages;
+        let session_manager = Arc::new(Mutex::new(manager));
+        // Thinking level is clamped to what the model supports; no model → off.
+        let thinking = match &o.model {
+            Some(m) => m.clamp_thinking_level(o.thinking_level),
+            None => ThinkingLevel::Off,
+        };
+
+        // --- tools ---------------------------------------------------------------
+        let tool_names = select_tool_names(
+            o.tools.as_deref(),
+            o.exclude_tools.as_deref(),
+            o.no_tools,
+            settings.default_tools(),
+        )?;
+        let tools_options = ToolsOptions {
+            bash: BashToolOptions {
+                command_prefix: settings.shell_command_prefix(),
+                shell_path: settings.shell_path(),
+                session_env: None,
+                spawn_hook: None,
+            },
+            disable_image_resize: !settings.image_auto_resize(),
+            image_unsupported_model: o
+                .model
+                .as_ref()
+                .filter(|m| !m.input.iter().any(|i| i == "image"))
+                .map(|m| m.id.clone()),
+        };
+        let mut tools = tool_names
+            .iter()
+            .filter(|n| *n != "codemode")
+            .map(|n| create_tool(n, &o.cwd, &tools_options).map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        if tool_names.iter().any(|n| n == "codemode") {
+            tools.push(Arc::new(crate::codemode::Codemode {
+                extensions: extensions.clone(),
+            }));
+        }
+
+        // --- resources: context files, skills, SYSTEM.md -------------------------
+        let context_files = if o.no_context_files {
+            vec![]
+        } else if !o.project_trusted {
+            crate::resource_loader::load_context_file_from_dir(&o.agent_dir)
+                .into_iter()
+                .collect()
+        } else {
+            load_project_context_files(&o.cwd, &o.agent_dir)
+        };
+        let mut skill_paths = if o.no_skills {
+            vec![]
+        } else {
+            settings.skill_paths()
+        };
+        skill_paths.extend(o.skill_paths.iter().cloned());
+        let skills = load_skills(&LoadSkillsOptions {
+            cwd: o.cwd.clone(),
+            agent_dir: Some(o.agent_dir.clone()),
+            skill_paths,
+            include_defaults: !o.no_skills,
+            project_trusted: o.project_trusted,
+        });
+        let system_source = o
+            .system_prompt
+            .clone()
+            .or_else(|| discover_system_prompt_file(&o.cwd, &o.agent_dir, o.project_trusted));
+        let custom_prompt = resolve_prompt_input(system_source.as_deref(), "system prompt");
+        let append_sources = if o.append_system_prompt.is_empty() {
+            discover_append_system_prompt_file(&o.cwd, &o.agent_dir, o.project_trusted)
+                .into_iter()
+                .collect()
+        } else {
+            o.append_system_prompt.clone()
+        };
+        let append: Vec<String> = append_sources
+            .iter()
+            .filter_map(|s| resolve_prompt_input(Some(s), "append system prompt"))
+            .collect();
+
+        let mut prompt = BuildSystemPromptOptions::new(o.cwd.display().to_string());
+        prompt.custom_prompt = custom_prompt;
+        prompt.selected_tools = tool_names.clone();
+        prompt.append_system_prompt = append.join("\n\n");
+        prompt.context_files = context_files;
+        prompt.skills = skills.skills.clone();
+        let mut prompt_paths = if o.no_prompts {
+            vec![]
+        } else {
+            settings.prompt_template_paths()
+        };
+        prompt_paths.extend(o.prompt_paths);
+        let templates = load_prompt_templates(&LoadPromptTemplatesOptions {
+            cwd: o.cwd.clone(),
+            agent_dir: o.agent_dir.clone(),
+            prompt_paths,
+            include_defaults: !o.no_prompts,
+            project_trusted: o.project_trusted,
+        });
+        prompt.model = o.model.as_ref().map(|m| SystemPromptModel {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            provider: m.provider.clone(),
+        });
+        let prompt = prompt.with_builtin_tool_contributions(false);
+        let system_prompt = build_system_prompt(&prompt).map_err(|e| e.to_string())?;
+
+        // --- the agent ------------------------------------------------------------
+        let queue_mode = |s: String| {
+            if s == "all" {
+                QueueMode::All
+            } else {
+                QueueMode::OneAtATime
+            }
+        };
+        let stream_options = pi_ai::StreamOptions {
+            session_id: Some(session_id),
+            timeout: settings
+                .provider_timeout_ms()
+                .map(std::time::Duration::from_millis),
+            thinking_budgets: settings.thinking_budgets(),
+            ..Default::default()
+        };
+        let agent = Agent::new(AgentOptions {
+            initial_state: AgentInitialState {
+                system_prompt,
+                model: o.model.clone(),
+                thinking_level: thinking,
+                tools: tools.clone(),
+                messages,
+            },
+            hooks: Arc::new(CodingHooks {
+                extensions: extensions.clone(),
+                block_images: settings.block_images(),
+            }),
+            stream_options,
+            steering_mode: queue_mode(settings.steering_mode()),
+            follow_up_mode: queue_mode(settings.follow_up_mode()),
+            ..Default::default()
+        });
+
+        drop(settings);
+        let sm = session_manager.clone();
+        agent.subscribe(move |event| {
+            if let AgentEvent::MessageEnd { message } = event {
+                if let Err(e) = sm.lock().unwrap().append_message(message.clone()) {
+                    eprintln!("Warning: failed to write session: {e}");
+                }
+            }
+        });
+        let session = AgentSession {
+            agent,
+            registry: o.registry,
+            settings: o.settings,
+            extensions,
+            session_manager,
+            events: SessionEventBus::default(),
+            run: RunState::default(),
+            builtin_tools: tools,
+            skills: skills.skills,
+            templates: templates.templates,
+            cwd: o.cwd,
+            agent_dir: o.agent_dir,
+            project_trusted: o.project_trusted,
+            tool_names,
+            diagnostics: skills
+                .diagnostics
+                .into_iter()
+                .chain(templates.diagnostics)
+                .collect(),
+            model: Mutex::new(o.model),
+        };
+        if o.no_tools != Some(NoTools::All) {
+            session.refresh_extension_tools();
+        }
+        Ok(session)
+    }
+
+    pub fn model(&self) -> Option<Model> {
+        self.model.lock().unwrap().clone()
+    }
+
+    pub fn state(&self) -> AgentState {
+        self.agent.state()
+    }
+
+    pub fn messages(&self) -> Vec<AgentMessage> {
+        self.agent.messages()
+    }
+
+    pub fn subscribe(&self, listener: impl Fn(&AgentEvent) + Send + Sync + 'static) -> u64 {
+        self.agent.subscribe(listener)
+    }
+
+    /// Fail fast when no model is selected or its provider has no auth (`_validateModelAndAuth`).
+    fn validate_model_and_auth(&self) -> Result<Model, String> {
+        let model = self.model().ok_or_else(format_no_model_selected_message)?;
+        if !self.registry.has_configured_auth(&model.provider) {
+            if self.registry.is_using_oauth(&model.provider) {
+                return Err(format!(
+                    "Authentication failed for \"{p}\". Credentials may have expired or network is unavailable. Run '/login {p}' to re-authenticate.",
+                    p = model.provider
+                ));
+            }
+            return Err(format_no_api_key_found_message(Some(&model.provider)));
+        }
+        Ok(model)
+    }
+
+    /// Resolve the request auth for the current model and put it into the agent's stream
+    /// options (API key, headers, base URL override).
+    async fn apply_request_auth(&self, model: &Model) -> Result<(), String> {
+        self.registry.ensure_fresh(&model.provider).await?;
+        match self.registry.request_auth(model) {
+            RequestAuth::Err(e) => Err(e),
+            RequestAuth::Ok {
+                api_key,
+                headers,
+                base_url,
+            } => {
+                let mut m = model.clone();
+                if let Some(url) = base_url {
+                    m.base_url = url;
+                }
+                self.agent.set_model(m);
+                self.agent.update_stream_options(|o| {
+                    o.api_key = api_key;
+                    o.headers = headers.into_iter().map(|(k, v)| (k, Some(v))).collect();
+                });
+                Ok(())
+            }
+        }
+    }
+
+    pub fn abort(&self) {
+        self.abort_retry();
+        if let Some(c) = &*self.run.compaction_cancel.lock().unwrap() {
+            c.cancel();
+        }
+        self.agent.abort();
+    }
+
+    pub async fn wait_for_idle(&self) {
+        self.agent.wait_for_idle().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(s: &[&str]) -> Vec<String> {
+        s.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn tool_selection() {
+        assert_eq!(
+            select_tool_names(None, None, None, None).unwrap(),
+            v(&["read", "bash", "edit", "write"])
+        );
+        assert_eq!(
+            select_tool_names(Some(&v(&["+grep", "-bash"])), None, None, None).unwrap(),
+            v(&["read", "edit", "write", "grep"])
+        );
+        assert_eq!(
+            select_tool_names(Some(&v(&["read", "g*"])), Some(&v(&["grep"])), None, None).unwrap(),
+            v(&["read"])
+        );
+        assert!(select_tool_names(None, None, Some(NoTools::All), None)
+            .unwrap()
+            .is_empty());
+        assert!(
+            select_tool_names(Some(&v(&["+codemode"])), None, Some(NoTools::All), None)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

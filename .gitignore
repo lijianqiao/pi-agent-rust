@@ -1,0 +1,43 @@
+# 文档与流程文件（docs/ 全部本地；根目录只保留中英文 README）
+/docs/
+/*.md
+!/README.md
+!/README_zh.md
+/AGENTS.md
+/.agents/
+/.pi/
+/.t3/
+
+# 构建产物（Cargo.lock 要提交，不要忽略）
+/target/
+**/*.rs.bk
+*.pdb
+
+# 密钥与凭据（绝不入库）
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+auth.json
+credentials.json
+
+# 运行时产物
+*.log
+logs/
+sessions/
+exports/
+
+# 打包与依赖目录
+/dist/
+*.zip
+node_modules/
+
+# 编辑器和系统
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini

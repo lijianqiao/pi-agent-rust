@@ -1,0 +1,1735 @@
+//! Sessions as append-only trees in JSONL files (port of `core/session-manager.ts`, format v3).
+//!
+//! File layout: the first line is a `session` header, every following line one entry. Each
+//! entry has an `id` and a `parentId`; the *leaf* points at the current position. Appending
+//! adds a child of the leaf and moves the leaf to it. Branching moves the leaf back to an
+//! earlier entry, so new entries start a new branch without rewriting history.
+//!
+//! The context sent to the model is the path from the root to the leaf, with compaction
+//! applied: the newest compaction entry stands for everything before its `firstKeptEntryId`.
+
+use crate::config::{get_agent_dir, get_sessions_dir, APP_NAME};
+use crate::tools::path_utils::{normalize_path, resolve_path};
+use pi_agent::types::{
+    AgentMessage, BranchSummaryMessage, CompactionSummaryMessage, CustomMessage,
+};
+use pi_ai::{Content, MessageContent, SystemMessage, Usage};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+pub const CURRENT_SESSION_VERSION: u32 = 3;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionHeader {
+    #[serde(rename = "type")]
+    pub kind: String, // always "session"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+    pub id: String,
+    pub timestamp: String,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session: Option<String>,
+}
+
+/// Replacement content of a context edit: a string or blocks.
+pub type EditableContent = MessageContent;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextReplacement {
+    pub content: EditableContent,
+}
+
+/// The kind-specific part of an entry (`type` tag plus its fields).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EntryKind {
+    Message {
+        message: AgentMessage,
+    },
+    ThinkingLevelChange {
+        #[serde(rename = "thinkingLevel")]
+        thinking_level: String,
+    },
+    ModelChange {
+        provider: String,
+        #[serde(rename = "modelId")]
+        model_id: String,
+    },
+    Usage {
+        kind: String,
+        provider: String,
+        model: String,
+        usage: Usage,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    Compaction {
+        summary: String,
+        #[serde(rename = "firstKeptEntryId")]
+        first_kept_entry_id: String,
+        #[serde(rename = "tokensBefore", default)]
+        tokens_before: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
+        #[serde(rename = "fromHook", default, skip_serializing_if = "Option::is_none")]
+        from_hook: Option<bool>,
+        #[serde(
+            rename = "systemMessage",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        system_message: Option<SystemMessage>,
+    },
+    BranchSummary {
+        #[serde(rename = "fromId")]
+        from_id: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
+        #[serde(rename = "fromHook", default, skip_serializing_if = "Option::is_none")]
+        from_hook: Option<bool>,
+    },
+    Custom {
+        #[serde(rename = "customType")]
+        custom_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<Value>,
+    },
+    CustomMessage {
+        #[serde(rename = "customType")]
+        custom_type: String,
+        #[serde(default)]
+        content: MessageContent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<Value>,
+        #[serde(default)]
+        display: bool,
+    },
+    ContextEdit {
+        #[serde(rename = "targetId")]
+        target_id: String,
+        replacement: Option<ContextReplacement>,
+    },
+    Label {
+        #[serde(rename = "targetId")]
+        target_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    SessionInfo {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEntry {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub timestamp: String,
+    #[serde(flatten)]
+    pub kind: EntryKind,
+}
+
+impl SessionEntry {
+    pub fn type_name(&self) -> &'static str {
+        match &self.kind {
+            EntryKind::Message { .. } => "message",
+            EntryKind::ThinkingLevelChange { .. } => "thinking_level_change",
+            EntryKind::ModelChange { .. } => "model_change",
+            EntryKind::Usage { .. } => "usage",
+            EntryKind::Compaction { .. } => "compaction",
+            EntryKind::BranchSummary { .. } => "branch_summary",
+            EntryKind::Custom { .. } => "custom",
+            EntryKind::CustomMessage { .. } => "custom_message",
+            EntryKind::ContextEdit { .. } => "context_edit",
+            EntryKind::Label { .. } => "label",
+            EntryKind::SessionInfo { .. } => "session_info",
+        }
+    }
+    pub fn message(&self) -> Option<&AgentMessage> {
+        match &self.kind {
+            EntryKind::Message { message } => Some(message),
+            _ => None,
+        }
+    }
+    fn is_conversation(&self) -> bool {
+        matches!(
+            self.message(),
+            Some(AgentMessage::User(_)) | Some(AgentMessage::Assistant(_))
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelRef {
+    pub provider: String,
+    pub model_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionContext {
+    pub messages: Vec<AgentMessage>,
+    pub thinking_level: String,
+    pub model: Option<ModelRef>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionTreeNode {
+    pub entry: SessionEntry,
+    pub children: Vec<SessionTreeNode>,
+    pub label: Option<String>,
+    pub label_timestamp: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionInfo {
+    pub path: PathBuf,
+    pub id: String,
+    pub cwd: String,
+    pub name: Option<String>,
+    pub parent_session_path: Option<String>,
+    pub created: String,
+    /// Milliseconds since the epoch of the last user/assistant activity.
+    pub modified_ms: i64,
+    pub message_count: usize,
+    pub first_message: String,
+    pub all_messages_text: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NewSessionOptions {
+    pub id: Option<String>,
+    pub parent_session: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+pub fn now_iso() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+fn iso_to_ms(s: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(s)
+        .ok()
+        .map(|d| d.timestamp_millis())
+}
+
+fn create_session_id() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
+
+pub fn assert_valid_session_id(id: &str) -> Result<(), String> {
+    let re = regex::Regex::new(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$").unwrap();
+    if re.is_match(id) {
+        Ok(())
+    } else {
+        Err("Session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and end with an alphanumeric character".into())
+    }
+}
+
+/// Short unique id: 8 hex chars, collision-checked.
+fn generate_id(taken: &dyn Fn(&str) -> bool) -> String {
+    for _ in 0..100 {
+        let id = uuid::Uuid::new_v4().to_string()[..8].to_string();
+        if !taken(&id) {
+            return id;
+        }
+    }
+    uuid::Uuid::new_v4().to_string()
+}
+
+fn file_timestamp(ts: &str) -> String {
+    ts.replace([':', '.'], "-")
+}
+
+/// v1 → v2 (tree ids) and v2 → v3 (`hookMessage` → `custom`), on raw JSON lines.
+/// Returns true when anything changed.
+pub fn migrate_session_entries(entries: &mut [Value]) -> bool {
+    let version = entries
+        .iter()
+        .find(|e| e["type"] == "session")
+        .and_then(|h| h.get("version").and_then(Value::as_u64))
+        .unwrap_or(1);
+    if version >= CURRENT_SESSION_VERSION as u64 {
+        return false;
+    }
+    if version < 2 {
+        let mut ids: HashSet<String> = HashSet::new();
+        let mut prev: Option<String> = None;
+        let snapshot: Vec<Value> = entries.to_vec();
+        let mut new_ids: Vec<Option<String>> = vec![None; entries.len()];
+        for (i, e) in entries.iter_mut().enumerate() {
+            if e["type"] == "session" {
+                e["version"] = 2.into();
+                continue;
+            }
+            let id = generate_id(&|c| ids.contains(c));
+            ids.insert(id.clone());
+            e["id"] = id.clone().into();
+            e["parentId"] = prev.clone().map(Value::from).unwrap_or(Value::Null);
+            prev = Some(id.clone());
+            new_ids[i] = Some(id);
+        }
+        for e in entries.iter_mut() {
+            if e["type"] == "compaction" {
+                if let Some(idx) = e.get("firstKeptEntryIndex").and_then(Value::as_u64) {
+                    let idx = idx as usize;
+                    if snapshot.get(idx).is_some_and(|t| t["type"] != "session") {
+                        if let Some(Some(id)) = new_ids.get(idx) {
+                            e["firstKeptEntryId"] = id.clone().into();
+                        }
+                    }
+                    e.as_object_mut().unwrap().remove("firstKeptEntryIndex");
+                }
+            }
+        }
+    }
+    if version < 3 {
+        for e in entries.iter_mut() {
+            if e["type"] == "session" {
+                e["version"] = 3.into();
+            } else if e["type"] == "message" && e["message"]["role"] == "hookMessage" {
+                e["message"]["role"] = "custom".into();
+            }
+        }
+    }
+    true
+}
+
+/// Raw JSON lines of a session file; malformed lines are skipped. Returns `[]` when the
+/// first line is not a session header.
+pub fn load_raw_entries(path: &Path) -> Vec<Value> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return vec![];
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let entries: Vec<Value> = text
+        .split('\n')
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    match entries.first() {
+        Some(h) if h["type"] == "session" && h["id"].is_string() => {}
+        _ => return vec![],
+    }
+    // Repair a file whose last line has no newline, so the next append starts a new line.
+    if !text.is_empty() && !text.ends_with('\n') {
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(path) {
+            let _ = f.write_all(b"\n");
+        }
+    }
+    entries
+}
+
+/// First parsed entry of a file if it is a session header.
+pub fn read_session_header(path: &Path) -> Option<SessionHeader> {
+    use std::io::BufRead;
+    let f = std::fs::File::open(path).ok()?;
+    let mut scanned = 0usize;
+    for line in std::io::BufReader::new(f).split(b'\n') {
+        let line = line.ok()?;
+        scanned += line.len() + 1;
+        if scanned > 1024 * 1024 + 1 {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&line);
+        if s.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&s) else {
+            continue;
+        };
+        if v["type"] != "session" || !v["id"].is_string() {
+            return None;
+        }
+        return serde_json::from_value(v).ok();
+    }
+    None
+}
+
+fn paths_equal(a: &str, b: &str) -> bool {
+    let ca = std::fs::canonicalize(a).unwrap_or_else(|_| PathBuf::from(a));
+    let cb = std::fs::canonicalize(b).unwrap_or_else(|_| PathBuf::from(b));
+    ca == cb
+}
+
+fn resolve_abs(p: &str) -> String {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    resolve_path(&normalize_path(p), &cwd).display().to_string()
+}
+
+/// `~/.pi/agent/sessions/--<cwd with / replaced by ->--/`
+pub fn default_session_dir_path(cwd: &str, agent_dir: &Path) -> PathBuf {
+    let resolved = resolve_abs(cwd);
+    let trimmed = resolved.trim_start_matches(['/', '\\']);
+    let safe: String = trimmed
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':') {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    agent_dir.join("sessions").join(format!("--{safe}--"))
+}
+
+pub fn default_session_dir(cwd: &str) -> PathBuf {
+    let d = default_session_dir_path(cwd, &get_agent_dir());
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+fn session_cwd_matches(cwd: &str, resolved_cwd: &str) -> bool {
+    !cwd.is_empty() && paths_equal(&resolve_abs(cwd), resolved_cwd)
+}
+
+fn jsonl_files(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn mtime_ms(p: &Path) -> i64 {
+    std::fs::metadata(p)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Most recently modified session in `dir` (optionally only for `cwd`).
+pub fn find_most_recent_session(dir: &Path, cwd: Option<&str>) -> Option<PathBuf> {
+    let resolved = cwd.map(resolve_abs);
+    let mut files: Vec<(PathBuf, i64)> = jsonl_files(dir)
+        .into_iter()
+        .map(|p| {
+            let m = mtime_ms(&p);
+            (p, m)
+        })
+        .collect();
+    files.sort_by_key(|a| std::cmp::Reverse(a.1));
+    files.into_iter().map(|(p, _)| p).find(|p| {
+        read_session_header(p).is_some_and(|h| {
+            resolved
+                .as_deref()
+                .is_none_or(|rc| session_cwd_matches(&h.cwd, rc))
+        })
+    })
+}
+
+fn message_text(m: &AgentMessage) -> Option<String> {
+    let t = match m {
+        AgentMessage::User(u) => match &u.content {
+            MessageContent::Text(s) => s.clone(),
+            MessageContent::Blocks(b) => text_blocks(b),
+        },
+        AgentMessage::Assistant(a) => text_blocks(&a.content),
+        _ => return None,
+    };
+    Some(t)
+}
+
+fn text_blocks(b: &[Content]) -> String {
+    b.iter()
+        .filter_map(|c| c.as_text())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Summary of one session file for listings.
+pub fn build_session_info(path: &Path) -> Option<SessionInfo> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut header: Option<SessionHeader> = None;
+    let mut name = None;
+    let mut count = 0;
+    let mut first = String::new();
+    let mut all: Vec<String> = vec![];
+    let mut last_activity: Option<i64> = None;
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if header.is_none() {
+            if v["type"] != "session" {
+                return None;
+            }
+            header = serde_json::from_value(v).ok();
+            header.as_ref()?;
+            continue;
+        }
+        if v["type"] == "session_info" {
+            name = v["name"]
+                .as_str()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+        if v["type"] != "message" {
+            continue;
+        }
+        count += 1;
+        let Ok(entry) = serde_json::from_value::<SessionEntry>(v.clone()) else {
+            continue;
+        };
+        let Some(msg) = entry.message() else { continue };
+        if !matches!(msg, AgentMessage::User(_) | AgentMessage::Assistant(_)) {
+            continue;
+        }
+        let t = match msg.timestamp() {
+            0 => iso_to_ms(&entry.timestamp),
+            t => Some(t),
+        };
+        if let Some(t) = t {
+            last_activity = Some(last_activity.unwrap_or(0).max(t));
+        }
+        let Some(text) = message_text(msg).filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        if first.is_empty() && matches!(msg, AgentMessage::User(_)) {
+            first = text.clone();
+        }
+        all.push(text);
+    }
+    let h = header?;
+    let modified = last_activity
+        .filter(|t| *t > 0)
+        .or_else(|| iso_to_ms(&h.timestamp))
+        .unwrap_or_else(|| mtime_ms(path));
+    Some(SessionInfo {
+        path: path.to_path_buf(),
+        id: h.id,
+        cwd: h.cwd,
+        name,
+        parent_session_path: h.parent_session,
+        created: h.timestamp,
+        modified_ms: modified,
+        message_count: count,
+        first_message: if first.is_empty() {
+            "(no messages)".into()
+        } else {
+            first
+        },
+        all_messages_text: all.join(" "),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Context building (pure functions over entries)
+// ---------------------------------------------------------------------------
+
+/// Root → leaf path. `leaf_id = Some(None)` means "before any entry" (empty path).
+fn build_session_path<'a>(
+    entries: &'a [SessionEntry],
+    leaf_id: Option<Option<&str>>,
+    by_id: &HashMap<&'a str, &'a SessionEntry>,
+) -> Vec<&'a SessionEntry> {
+    let leaf = match leaf_id {
+        Some(None) => return vec![],
+        Some(Some(id)) => by_id.get(id).copied().or_else(|| entries.last()),
+        None => entries.last(),
+    };
+    let mut path = vec![];
+    let mut cur = leaf;
+    let mut guard = 0;
+    while let Some(e) = cur {
+        path.push(e);
+        cur = e.parent_id.as_deref().and_then(|p| by_id.get(p).copied());
+        guard += 1;
+        if guard > entries.len() {
+            break; // cycle protection
+        }
+    }
+    path.reverse();
+    path
+}
+
+fn index(entries: &[SessionEntry]) -> HashMap<&str, &SessionEntry> {
+    entries.iter().map(|e| (e.id.as_str(), e)).collect()
+}
+
+/// One entry as context messages.
+pub fn session_entry_to_context_messages(entry: &SessionEntry) -> Vec<AgentMessage> {
+    let ts = iso_to_ms(&entry.timestamp).unwrap_or(0);
+    match &entry.kind {
+        EntryKind::Message { message } => vec![message.clone()],
+        EntryKind::CustomMessage {
+            custom_type,
+            content,
+            details,
+            display,
+        } => vec![AgentMessage::Custom(CustomMessage {
+            custom_type: custom_type.clone(),
+            content: content.clone(),
+            display: *display,
+            details: details.clone(),
+            timestamp: ts,
+        })],
+        EntryKind::BranchSummary {
+            summary, from_id, ..
+        } if !summary.is_empty() => vec![AgentMessage::BranchSummary(BranchSummaryMessage {
+            summary: summary.clone(),
+            from_id: Some(from_id.clone()),
+            timestamp: ts,
+        })],
+        EntryKind::Compaction {
+            summary,
+            tokens_before,
+            system_message,
+            ..
+        } => {
+            let s = AgentMessage::CompactionSummary(CompactionSummaryMessage {
+                summary: summary.clone(),
+                tokens_before: *tokens_before,
+                timestamp: ts,
+            });
+            match system_message {
+                Some(sm) => vec![AgentMessage::System(sm.clone()), s],
+                None => vec![s],
+            }
+        }
+        _ => vec![],
+    }
+}
+
+/// The active, compaction-aware entry list along the leaf path.
+pub fn build_context_entries<'a>(
+    entries: &'a [SessionEntry],
+    leaf_id: Option<Option<&str>>,
+) -> Vec<&'a SessionEntry> {
+    let by_id = index(entries);
+    let path = build_session_path(entries, leaf_id, &by_id);
+    let Some(ci) = path
+        .iter()
+        .rposition(|e| matches!(e.kind, EntryKind::Compaction { .. }))
+    else {
+        return path;
+    };
+    let comp = path[ci];
+    let first_kept = match &comp.kind {
+        EntryKind::Compaction {
+            first_kept_entry_id,
+            ..
+        } => first_kept_entry_id.as_str(),
+        _ => unreachable!(),
+    };
+    let mut out = vec![comp];
+    let mut found = false;
+    for e in &path[..ci] {
+        if e.id == first_kept {
+            found = true;
+        }
+        if found && !matches!(e.message(), Some(AgentMessage::System(_))) {
+            out.push(e);
+        }
+    }
+    out.extend(path[ci + 1..].iter().copied());
+    out
+}
+
+pub(crate) fn apply_edit(
+    messages: Vec<AgentMessage>,
+    edit: Option<&Option<ContextReplacement>>,
+) -> Vec<AgentMessage> {
+    let Some(edit) = edit else { return messages };
+    let Some(rep) = edit else { return vec![] };
+    messages
+        .into_iter()
+        .map(|m| {
+            let blocks = || rep.content.blocks();
+            match m {
+                AgentMessage::User(mut u) => {
+                    u.content = rep.content.clone();
+                    AgentMessage::User(u)
+                }
+                AgentMessage::Assistant(mut a) => {
+                    a.content = blocks();
+                    AgentMessage::Assistant(a)
+                }
+                AgentMessage::ToolResult(mut t) => {
+                    t.content = blocks();
+                    AgentMessage::ToolResult(t)
+                }
+                AgentMessage::Custom(mut c) => {
+                    c.content = rep.content.clone();
+                    AgentMessage::Custom(c)
+                }
+                other => other,
+            }
+        })
+        .collect()
+}
+
+pub struct ProjectedEntry {
+    pub source: SessionEntry,
+    pub messages: Vec<AgentMessage>,
+}
+
+pub struct SessionProjection {
+    pub entries: Vec<ProjectedEntry>,
+    pub messages: Vec<AgentMessage>,
+}
+
+/// Keep the source entry even when a context edit omitted its messages.
+pub fn build_session_projection(
+    entries: &[SessionEntry],
+    leaf_id: Option<Option<&str>>,
+) -> SessionProjection {
+    let ctx_entries = build_context_entries(entries, leaf_id);
+    let mut edits: HashMap<&str, &Option<ContextReplacement>> = HashMap::new();
+    for e in &ctx_entries {
+        if let EntryKind::ContextEdit {
+            target_id,
+            replacement,
+        } = &e.kind
+        {
+            edits.insert(target_id, replacement);
+        }
+    }
+    let mut messages = vec![];
+    let mut projected = Vec::new();
+    for (i, e) in ctx_entries.into_iter().enumerate() {
+        let visible = if i > 0 && matches!(e.kind, EntryKind::Compaction { .. }) {
+            vec![]
+        } else {
+            apply_edit(
+                session_entry_to_context_messages(e),
+                edits.get(e.id.as_str()).copied(),
+            )
+        };
+        messages.extend_from_slice(&visible);
+        projected.push(ProjectedEntry {
+            source: e.clone(),
+            messages: visible,
+        });
+    }
+    SessionProjection {
+        entries: projected,
+        messages,
+    }
+}
+
+/// What the model sees: messages along the leaf path (compaction and edits applied), plus
+/// the thinking level and model in effect at the leaf.
+pub fn build_session_context(
+    entries: &[SessionEntry],
+    leaf_id: Option<Option<&str>>,
+) -> SessionContext {
+    let by_id = index(entries);
+    let path = build_session_path(entries, leaf_id, &by_id);
+    let mut thinking = "off".to_string();
+    let mut model = None;
+    for e in &path {
+        match &e.kind {
+            EntryKind::ThinkingLevelChange { thinking_level } => thinking = thinking_level.clone(),
+            EntryKind::ModelChange { provider, model_id } => {
+                model = Some(ModelRef {
+                    provider: provider.clone(),
+                    model_id: model_id.clone(),
+                })
+            }
+            EntryKind::Message {
+                message: AgentMessage::Assistant(a),
+            } => {
+                model = Some(ModelRef {
+                    provider: a.provider.clone(),
+                    model_id: a.model.clone(),
+                })
+            }
+            _ => {}
+        }
+    }
+    let messages = build_session_projection(entries, leaf_id).messages;
+    SessionContext {
+        messages,
+        thinking_level: thinking,
+        model,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SessionManager
+// ---------------------------------------------------------------------------
+
+/// Manages one session: its header, entries, leaf, and the JSONL file.
+pub struct SessionManager {
+    session_id: String,
+    session_file: Option<PathBuf>,
+    session_dir: PathBuf,
+    custom_session_dir: Option<PathBuf>,
+    cwd: String,
+    persist: bool,
+    flushed: bool,
+    header: SessionHeader,
+    entries: Vec<SessionEntry>,
+    ids: HashSet<String>,
+    labels: HashMap<String, (String, String)>,
+    leaf_id: Option<String>,
+}
+
+impl SessionManager {
+    /// 仅供重载时移交未落盘状态；不创建文件，也不切换当前分支。
+    pub(crate) fn reload_snapshot(&self) -> Self {
+        Self {
+            session_id: self.session_id.clone(),
+            session_file: self.session_file.clone(),
+            session_dir: self.session_dir.clone(),
+            custom_session_dir: self.custom_session_dir.clone(),
+            cwd: self.cwd.clone(),
+            persist: self.persist,
+            flushed: self.flushed,
+            header: self.header.clone(),
+            entries: self.entries.clone(),
+            ids: self.ids.clone(),
+            labels: self.labels.clone(),
+            leaf_id: self.leaf_id.clone(),
+        }
+    }
+
+    fn construct(
+        cwd: &str,
+        custom_session_dir: Option<&Path>,
+        session_file: Option<&Path>,
+        persist: bool,
+        options: NewSessionOptions,
+    ) -> Result<Self, String> {
+        let cwd = resolve_abs(cwd);
+        let default_dir = default_session_dir_path(&cwd, &get_agent_dir());
+        let custom = custom_session_dir
+            .map(|d| PathBuf::from(resolve_abs(&d.to_string_lossy())))
+            .filter(|d| !paths_equal(&d.to_string_lossy(), &default_dir.to_string_lossy()));
+        let session_dir = if persist {
+            custom.clone().unwrap_or(default_dir)
+        } else {
+            PathBuf::new()
+        };
+        let mut sm = SessionManager {
+            session_id: String::new(),
+            session_file: None,
+            session_dir,
+            custom_session_dir: custom,
+            cwd: cwd.clone(),
+            persist,
+            flushed: false,
+            header: SessionHeader {
+                kind: "session".into(),
+                version: Some(CURRENT_SESSION_VERSION),
+                id: String::new(),
+                timestamp: String::new(),
+                cwd,
+                parent_session: None,
+            },
+            entries: vec![],
+            ids: HashSet::new(),
+            labels: HashMap::new(),
+            leaf_id: None,
+        };
+        match session_file {
+            Some(f) => sm.set_session_file(f)?,
+            None => {
+                sm.new_session(options)?;
+            }
+        }
+        Ok(sm)
+    }
+
+    /// New persisted session in `session_dir` (default: the cwd's directory).
+    pub fn create(
+        cwd: &str,
+        session_dir: Option<&Path>,
+        options: NewSessionOptions,
+    ) -> Result<Self, String> {
+        Self::construct(cwd, session_dir, None, true, options)
+    }
+
+    /// Open a session file (created on first conversation if missing).
+    pub fn open(
+        path: &Path,
+        session_dir: Option<&Path>,
+        cwd_override: Option<&str>,
+    ) -> Result<Self, String> {
+        let resolved = PathBuf::from(resolve_abs(&path.to_string_lossy()));
+        let cwd = cwd_override
+            .map(String::from)
+            .or_else(|| {
+                if resolved.exists() {
+                    read_session_header(&resolved)
+                        .map(|h| h.cwd)
+                        .filter(|c| !c.is_empty())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                std::env::current_dir()
+                    .unwrap_or_default()
+                    .display()
+                    .to_string()
+            });
+        Self::construct(&cwd, session_dir, Some(&resolved), true, Default::default())
+    }
+
+    /// The most recent session of the cwd, or a new one.
+    pub fn continue_recent(cwd: &str, session_dir: Option<&Path>) -> Result<Self, String> {
+        let (dir, filter) = Self::lookup_dir(cwd, session_dir);
+        match find_most_recent_session(&dir, filter.then_some(cwd)) {
+            Some(p) => Self::construct(cwd, session_dir, Some(&p), true, Default::default()),
+            None => Self::construct(cwd, session_dir, None, true, Default::default()),
+        }
+    }
+
+    /// A session kept only in memory (`--no-session`).
+    pub fn in_memory(cwd: &str, options: NewSessionOptions) -> Self {
+        Self::construct(cwd, None, None, false, options).expect("in-memory session")
+    }
+
+    fn lookup_dir(cwd: &str, session_dir: Option<&Path>) -> (PathBuf, bool) {
+        match session_dir {
+            Some(d) => {
+                let d = PathBuf::from(resolve_abs(&d.to_string_lossy()));
+                let default = default_session_dir_path(cwd, &get_agent_dir());
+                let filter = !paths_equal(&d.to_string_lossy(), &default.to_string_lossy());
+                (d, filter)
+            }
+            None => (default_session_dir(cwd), false),
+        }
+    }
+
+    /// Copy another session (possibly from another project) into a new session for `target_cwd`.
+    pub fn fork_from(
+        source: &Path,
+        target_cwd: &str,
+        session_dir: Option<&Path>,
+        options: NewSessionOptions,
+    ) -> Result<Self, String> {
+        let src = PathBuf::from(resolve_abs(&source.to_string_lossy()));
+        let target = resolve_abs(target_cwd);
+        let entries = load_raw_entries(&src);
+        if entries.is_empty() {
+            return Err(format!(
+                "Cannot fork: source session file is empty or invalid: {}",
+                src.display()
+            ));
+        }
+        let dir = match session_dir {
+            Some(d) => PathBuf::from(resolve_abs(&d.to_string_lossy())),
+            None => default_session_dir(&target),
+        };
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        if let Some(id) = &options.id {
+            assert_valid_session_id(id)?;
+        }
+        let id = options.id.unwrap_or_else(create_session_id);
+        let ts = now_iso();
+        let file = dir.join(format!("{}_{id}.jsonl", file_timestamp(&ts)));
+        let header = SessionHeader {
+            kind: "session".into(),
+            version: Some(CURRENT_SESSION_VERSION),
+            id,
+            timestamp: ts,
+            cwd: target.clone(),
+            parent_session: Some(src.display().to_string()),
+        };
+        let mut out = serde_json::to_string(&header).unwrap() + "\n";
+        for e in entries.iter().filter(|e| e["type"] != "session") {
+            out.push_str(&e.to_string());
+            out.push('\n');
+        }
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file)
+            .map_err(|e| e.to_string())?;
+        f.write_all(out.as_bytes()).map_err(|e| e.to_string())?;
+        Self::construct(&target, session_dir, Some(&file), true, Default::default())
+    }
+
+    /// Exact session id lookup in the cwd's session directory.
+    pub fn find_by_id(cwd: &str, id: &str, session_dir: Option<&Path>) -> Option<PathBuf> {
+        let (dir, filter) = Self::lookup_dir(cwd, session_dir);
+        let rc = resolve_abs(cwd);
+        jsonl_files(&dir).into_iter().find(|p| {
+            read_session_header(p)
+                .is_some_and(|h| h.id == id && (!filter || session_cwd_matches(&h.cwd, &rc)))
+        })
+    }
+
+    /// Sessions of the cwd, most recently active first.
+    pub fn list(cwd: &str, session_dir: Option<&Path>) -> Vec<SessionInfo> {
+        let (dir, filter) = Self::lookup_dir(cwd, session_dir);
+        let rc = resolve_abs(cwd);
+        let mut v: Vec<SessionInfo> = jsonl_files(&dir)
+            .iter()
+            .filter_map(|p| build_session_info(p))
+            .filter(|s| !filter || session_cwd_matches(&s.cwd, &rc))
+            .collect();
+        v.sort_by_key(|a| std::cmp::Reverse(a.modified_ms));
+        v
+    }
+
+    /// Sessions of every project.
+    pub fn list_all(session_dir: Option<&Path>) -> Vec<SessionInfo> {
+        let files: Vec<PathBuf> = match session_dir {
+            Some(d) => jsonl_files(d),
+            None => std::fs::read_dir(get_sessions_dir())
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .map(|e| e.path())
+                        .filter(|p| p.is_dir())
+                        .flat_map(|d| jsonl_files(&d))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        let mut v: Vec<SessionInfo> = files.iter().filter_map(|p| build_session_info(p)).collect();
+        v.sort_by_key(|a| std::cmp::Reverse(a.modified_ms));
+        v
+    }
+
+    /// Switch to another session file (resume, branching).
+    pub fn set_session_file(&mut self, file: &Path) -> Result<(), String> {
+        let path = PathBuf::from(resolve_abs(&file.to_string_lossy()));
+        self.session_file = Some(path.clone());
+        if path.exists() {
+            let mut raw = load_raw_entries(&path);
+            if raw.is_empty() {
+                // An empty file becomes a fresh session; a non-empty non-session file is an error.
+                if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 0 {
+                    return Err(format!(
+                        "Session file is not a valid {APP_NAME} session: {}",
+                        path.display()
+                    ));
+                }
+                self.new_session(Default::default())?;
+                self.session_file = Some(path);
+                self.rewrite_file();
+                self.flushed = true;
+                return Ok(());
+            }
+            let migrated = migrate_session_entries(&mut raw);
+            self.load_raw(raw);
+            if migrated {
+                self.rewrite_file();
+            }
+            self.flushed = true;
+        } else {
+            self.new_session(Default::default())?;
+            self.session_file = Some(path);
+        }
+        Ok(())
+    }
+
+    fn load_raw(&mut self, raw: Vec<Value>) {
+        let mut it = raw.into_iter();
+        if let Some(h) = it.next().and_then(|h| serde_json::from_value(h).ok()) {
+            self.header = h;
+        }
+        self.session_id = self.header.id.clone();
+        self.entries = it.filter_map(|v| serde_json::from_value(v).ok()).collect();
+        self.build_index();
+    }
+
+    fn build_index(&mut self) {
+        self.ids.clear();
+        self.labels.clear();
+        self.leaf_id = None;
+        for e in &self.entries {
+            self.ids.insert(e.id.clone());
+            self.leaf_id = Some(e.id.clone());
+            if let EntryKind::Label { target_id, label } = &e.kind {
+                match label.as_deref().filter(|l| !l.is_empty()) {
+                    Some(l) => {
+                        self.labels
+                            .insert(target_id.clone(), (l.to_string(), e.timestamp.clone()));
+                    }
+                    None => {
+                        self.labels.remove(target_id);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Start a new, empty session (new id and file name).
+    pub fn new_session(&mut self, options: NewSessionOptions) -> Result<Option<PathBuf>, String> {
+        if let Some(id) = &options.id {
+            assert_valid_session_id(id)?;
+        }
+        self.session_id = options.id.unwrap_or_else(create_session_id);
+        let ts = now_iso();
+        self.header = SessionHeader {
+            kind: "session".into(),
+            version: Some(CURRENT_SESSION_VERSION),
+            id: self.session_id.clone(),
+            timestamp: ts.clone(),
+            cwd: self.cwd.clone(),
+            parent_session: options.parent_session,
+        };
+        self.entries.clear();
+        self.ids.clear();
+        self.labels.clear();
+        self.leaf_id = None;
+        self.flushed = false;
+        if self.persist {
+            self.session_file = Some(self.session_dir.join(format!(
+                "{}_{}.jsonl",
+                file_timestamp(&ts),
+                self.session_id
+            )));
+        }
+        Ok(self.session_file.clone())
+    }
+
+    fn file_text(&self) -> String {
+        let mut s = serde_json::to_string(&self.header).unwrap() + "\n";
+        for e in &self.entries {
+            s.push_str(&serde_json::to_string(e).unwrap());
+            s.push('\n');
+        }
+        s
+    }
+
+    fn rewrite_file(&self) {
+        let (true, Some(f)) = (self.persist, &self.session_file) else {
+            return;
+        };
+        if let Some(d) = f.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let _ = std::fs::write(f, self.file_text());
+    }
+
+    fn has_conversation(&self) -> bool {
+        self.entries.iter().any(|e| e.is_conversation())
+    }
+
+    /// Write an appended entry. The file is created only once the session holds a user or
+    /// assistant message, so opening and closing pi without chatting leaves no file.
+    fn persist_entry(&mut self, entry: &SessionEntry) -> std::io::Result<()> {
+        let (true, Some(f)) = (self.persist, self.session_file.clone()) else {
+            return Ok(());
+        };
+        if !self.flushed {
+            if !self.has_conversation() {
+                return Ok(());
+            }
+            if let Some(d) = f.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&f)?;
+            file.write_all(self.file_text().as_bytes())?;
+            self.flushed = true;
+        } else {
+            let mut file = std::fs::OpenOptions::new().append(true).open(&f)?;
+            file.write_all((serde_json::to_string(entry).unwrap() + "\n").as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn append_entry(&mut self, kind: EntryKind) -> Result<String, String> {
+        let ids = &self.ids;
+        let id = generate_id(&|c| ids.contains(c));
+        let entry = SessionEntry {
+            id: id.clone(),
+            parent_id: self.leaf_id.clone(),
+            timestamp: now_iso(),
+            kind,
+        };
+        let prev = self.leaf_id.clone();
+        self.entries.push(entry.clone());
+        self.ids.insert(id.clone());
+        self.leaf_id = Some(id.clone());
+        if let Err(e) = self.persist_entry(&entry) {
+            // Keep memory in line with the file: an unwritten entry must not become a parent.
+            self.entries.pop();
+            self.ids.remove(&id);
+            self.leaf_id = prev;
+            return Err(e.to_string());
+        }
+        Ok(id)
+    }
+
+    /// Append a message (LLM, custom or bash execution). Summaries have their own methods.
+    pub fn append_message(&mut self, message: AgentMessage) -> Result<String, String> {
+        self.append_entry(EntryKind::Message { message })
+    }
+
+    pub fn append_thinking_level_change(&mut self, level: &str) -> Result<String, String> {
+        self.append_entry(EntryKind::ThinkingLevelChange {
+            thinking_level: level.into(),
+        })
+    }
+
+    pub fn append_model_change(
+        &mut self,
+        provider: &str,
+        model_id: &str,
+    ) -> Result<String, String> {
+        self.append_entry(EntryKind::ModelChange {
+            provider: provider.into(),
+            model_id: model_id.into(),
+        })
+    }
+
+    pub fn append_usage(
+        &mut self,
+        kind: &str,
+        provider: &str,
+        model: &str,
+        usage: Usage,
+        note: Option<String>,
+    ) -> Result<String, String> {
+        self.append_entry(EntryKind::Usage {
+            kind: kind.into(),
+            provider: provider.into(),
+            model: model.into(),
+            usage,
+            note,
+        })
+    }
+
+    /// Append a compaction. `first_kept_entry_id = None` keeps nothing before it.
+    pub fn append_compaction(
+        &mut self,
+        summary: &str,
+        first_kept_entry_id: Option<&str>,
+        tokens_before: u64,
+        details: Option<Value>,
+        from_hook: Option<bool>,
+        usage: Option<Usage>,
+    ) -> Result<String, String> {
+        // The compaction keeps the complete system prompt and tools in effect at this point.
+        let ctx = self.build_session_context();
+        let systems: Vec<&SystemMessage> =
+            ctx.messages.iter().filter_map(|m| m.as_system()).collect();
+        let ts = now_iso();
+        let system_message = pi_ai::transcript::get_current_system_message(systems.iter().copied())
+            .map(|mut s| {
+                s.timestamp = iso_to_ms(&ts).unwrap_or(s.timestamp);
+                s
+            });
+        let ids = &self.ids;
+        let id = generate_id(&|c| ids.contains(c));
+        let entry = SessionEntry {
+            id: id.clone(),
+            parent_id: self.leaf_id.clone(),
+            timestamp: ts,
+            kind: EntryKind::Compaction {
+                summary: summary.into(),
+                first_kept_entry_id: first_kept_entry_id.map(String::from).unwrap_or(id.clone()),
+                tokens_before,
+                details,
+                usage,
+                from_hook,
+                system_message,
+            },
+        };
+        let prev = self.leaf_id.clone();
+        self.entries.push(entry.clone());
+        self.ids.insert(id.clone());
+        self.leaf_id = Some(id.clone());
+        if let Err(e) = self.persist_entry(&entry) {
+            self.entries.pop();
+            self.ids.remove(&id);
+            self.leaf_id = prev;
+            return Err(e.to_string());
+        }
+        Ok(id)
+    }
+
+    pub fn append_custom_entry(
+        &mut self,
+        custom_type: &str,
+        data: Option<Value>,
+    ) -> Result<String, String> {
+        self.append_entry(EntryKind::Custom {
+            custom_type: custom_type.into(),
+            data,
+        })
+    }
+
+    pub fn append_session_info(&mut self, name: &str) -> Result<String, String> {
+        let clean = regex::Regex::new(r"[\r\n]+")
+            .unwrap()
+            .replace_all(name, " ")
+            .trim()
+            .to_string();
+        self.append_entry(EntryKind::SessionInfo { name: Some(clean) })
+    }
+
+    pub fn session_name(&self) -> Option<String> {
+        self.entries.iter().rev().find_map(|e| match &e.kind {
+            EntryKind::SessionInfo { name } => Some(
+                name.as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
+            ),
+            _ => None,
+        })?
+    }
+
+    pub fn append_custom_message_entry(
+        &mut self,
+        custom_type: &str,
+        content: MessageContent,
+        display: bool,
+        details: Option<Value>,
+    ) -> Result<String, String> {
+        self.append_entry(EntryKind::CustomMessage {
+            custom_type: custom_type.into(),
+            content,
+            details,
+            display,
+        })
+    }
+
+    /// Branch-local edit of an earlier entry's model-visible content (`None` omits it).
+    pub fn append_context_edit(
+        &mut self,
+        target_id: &str,
+        replacement: Option<ContextReplacement>,
+    ) -> Result<String, String> {
+        let target = self
+            .entry(target_id)
+            .ok_or_else(|| format!("Entry {target_id} not found"))?
+            .clone();
+        if !self.branch(None).iter().any(|e| e.id == target_id) {
+            return Err(format!("Entry {target_id} is not on the active branch"));
+        }
+        let role = match &target.kind {
+            EntryKind::CustomMessage { .. } => "custom",
+            EntryKind::Message { message } => match message {
+                AgentMessage::User(_) => "user",
+                AgentMessage::Assistant(_) => "assistant",
+                AgentMessage::ToolResult(_) => "toolResult",
+                _ => "",
+            },
+            _ => "",
+        };
+        if role.is_empty() {
+            return Err(format!(
+                "Entry {target_id} does not contribute editable model content"
+            ));
+        }
+        let replacement = replacement.map(|r| match (&r.content, role) {
+            (MessageContent::Text(t), "assistant" | "toolResult") => ContextReplacement {
+                content: MessageContent::Blocks(vec![Content::text(t.clone())]),
+            },
+            _ => r,
+        });
+        self.append_entry(EntryKind::ContextEdit {
+            target_id: target_id.into(),
+            replacement,
+        })
+    }
+
+    // --- tree traversal ---------------------------------------------------------
+
+    pub fn leaf_id(&self) -> Option<&str> {
+        self.leaf_id.as_deref()
+    }
+    pub fn leaf_entry(&self) -> Option<&SessionEntry> {
+        self.leaf_id.as_deref().and_then(|id| self.entry(id))
+    }
+    pub fn entry(&self, id: &str) -> Option<&SessionEntry> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+    pub fn children(&self, parent_id: &str) -> Vec<&SessionEntry> {
+        self.entries
+            .iter()
+            .filter(|e| e.parent_id.as_deref() == Some(parent_id))
+            .collect()
+    }
+    pub fn label(&self, id: &str) -> Option<&str> {
+        self.labels.get(id).map(|(l, _)| l.as_str())
+    }
+
+    /// Set (or clear with `None`/empty) a bookmark label on an entry.
+    pub fn append_label_change(
+        &mut self,
+        target_id: &str,
+        label: Option<&str>,
+    ) -> Result<String, String> {
+        if !self.ids.contains(target_id) {
+            return Err(format!("Entry {target_id} not found"));
+        }
+        let id = self.append_entry(EntryKind::Label {
+            target_id: target_id.into(),
+            label: label.map(String::from),
+        })?;
+        let ts = self
+            .entry(&id)
+            .map(|e| e.timestamp.clone())
+            .unwrap_or_default();
+        match label.filter(|l| !l.is_empty()) {
+            Some(l) => {
+                self.labels.insert(target_id.into(), (l.into(), ts));
+            }
+            None => {
+                self.labels.remove(target_id);
+            }
+        }
+        Ok(id)
+    }
+
+    /// Root → `from_id` (default: leaf), every entry kind.
+    pub fn branch(&self, from_id: Option<&str>) -> Vec<&SessionEntry> {
+        let by_id = index(&self.entries);
+        let start = from_id.or(self.leaf_id.as_deref());
+        let mut path = vec![];
+        let mut cur = start.and_then(|s| by_id.get(s).copied());
+        while let Some(e) = cur {
+            path.push(e);
+            cur = e.parent_id.as_deref().and_then(|p| by_id.get(p).copied());
+            if path.len() > self.entries.len() {
+                break;
+            }
+        }
+        path.reverse();
+        path
+    }
+
+    fn leaf_arg(&self) -> Option<Option<&str>> {
+        Some(self.leaf_id.as_deref())
+    }
+
+    pub fn build_context_entries(&self) -> Vec<&SessionEntry> {
+        build_context_entries(&self.entries, self.leaf_arg())
+    }
+
+    pub fn build_session_projection(&self) -> SessionProjection {
+        build_session_projection(&self.entries, Some(self.leaf_id()))
+    }
+
+    pub fn build_session_context(&self) -> SessionContext {
+        build_session_context(&self.entries, self.leaf_arg())
+    }
+
+    pub fn header(&self) -> &SessionHeader {
+        &self.header
+    }
+    pub fn entries(&self) -> &[SessionEntry] {
+        &self.entries
+    }
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// The session as a tree (children sorted oldest first). Orphans become roots.
+    pub fn tree(&self) -> Vec<SessionTreeNode> {
+        let mut children: HashMap<&str, Vec<&SessionEntry>> = HashMap::new();
+        let mut roots: Vec<&SessionEntry> = vec![];
+        for e in &self.entries {
+            match e.parent_id.as_deref() {
+                Some(p) if p != e.id && self.ids.contains(p) => {
+                    children.entry(p).or_default().push(e)
+                }
+                _ => roots.push(e),
+            }
+        }
+        fn build(
+            e: &SessionEntry,
+            children: &HashMap<&str, Vec<&SessionEntry>>,
+            labels: &HashMap<String, (String, String)>,
+        ) -> SessionTreeNode {
+            let mut kids: Vec<&SessionEntry> =
+                children.get(e.id.as_str()).cloned().unwrap_or_default();
+            kids.sort_by_key(|k| iso_to_ms(&k.timestamp).unwrap_or(0));
+            let label = labels.get(&e.id);
+            SessionTreeNode {
+                entry: e.clone(),
+                children: kids
+                    .into_iter()
+                    .map(|k| build(k, children, labels))
+                    .collect(),
+                label: label.map(|l| l.0.clone()),
+                label_timestamp: label.map(|l| l.1.clone()),
+            }
+        }
+        roots
+            .into_iter()
+            .map(|r| build(r, &children, &self.labels))
+            .collect()
+    }
+
+    // --- branching ------------------------------------------------------------------
+
+    /// Move the leaf to an earlier entry; the next append starts a new branch there.
+    pub fn branch_from(&mut self, id: &str) -> Result<(), String> {
+        if !self.ids.contains(id) {
+            return Err(format!("Entry {id} not found"));
+        }
+        self.leaf_id = Some(id.into());
+        Ok(())
+    }
+
+    /// Leaf before any entry: the next append is a new root.
+    pub fn reset_leaf(&mut self) {
+        self.leaf_id = None;
+    }
+
+    /// Branch and record a summary of the abandoned path.
+    pub fn branch_with_summary(
+        &mut self,
+        branch_from_id: Option<&str>,
+        summary: &str,
+        details: Option<Value>,
+        from_hook: Option<bool>,
+        usage: Option<Usage>,
+    ) -> Result<String, String> {
+        if let Some(b) = branch_from_id {
+            if !self.ids.contains(b) {
+                return Err(format!("Entry {b} not found"));
+            }
+        }
+        let from_id = self.leaf_id.clone().unwrap_or_else(|| "root".into());
+        self.leaf_id = branch_from_id.map(String::from);
+        self.append_entry(EntryKind::BranchSummary {
+            from_id,
+            summary: summary.into(),
+            details,
+            usage,
+            from_hook,
+        })
+    }
+
+    /// Replace the session with a new one holding only root → `leaf_id` (labels re-added).
+    pub fn create_branched_session(&mut self, leaf_id: &str) -> Result<Option<PathBuf>, String> {
+        let previous = self.session_file.clone();
+        let path: Vec<SessionEntry> = self.branch(Some(leaf_id)).into_iter().cloned().collect();
+        if path.is_empty() {
+            return Err(format!("Entry {leaf_id} not found"));
+        }
+        // Labels are tree entries; drop them and re-chain the rest so nothing is orphaned.
+        let mut kept: Vec<SessionEntry> = vec![];
+        let mut replacement: HashMap<String, String> = HashMap::new();
+        let mut pending: Vec<String> = vec![];
+        let mut parent: Option<String> = None;
+        for mut e in path {
+            if matches!(e.kind, EntryKind::Label { .. }) {
+                pending.push(e.id.clone());
+                continue;
+            }
+            for l in pending.drain(..) {
+                replacement.insert(l, e.id.clone());
+            }
+            e.parent_id = parent.clone();
+            if let EntryKind::Compaction {
+                first_kept_entry_id,
+                ..
+            } = &mut e.kind
+            {
+                if *first_kept_entry_id != e.id {
+                    if let Some(r) = replacement.get(first_kept_entry_id) {
+                        *first_kept_entry_id = r.clone();
+                    }
+                }
+            }
+            parent = Some(e.id.clone());
+            kept.push(e);
+        }
+        let new_id = create_session_id();
+        let ts = now_iso();
+        let header = SessionHeader {
+            kind: "session".into(),
+            version: Some(CURRENT_SESSION_VERSION),
+            id: new_id.clone(),
+            timestamp: ts.clone(),
+            cwd: self.cwd.clone(),
+            parent_session: if self.persist {
+                previous.map(|p| p.display().to_string())
+            } else {
+                None
+            },
+        };
+        let mut taken: HashSet<String> = kept.iter().map(|e| e.id.clone()).collect();
+        let mut labels: Vec<(String, String, String)> = self
+            .labels
+            .iter()
+            .filter(|(t, _)| taken.contains(*t))
+            .map(|(t, (l, ts))| (t.clone(), l.clone(), ts.clone()))
+            .collect();
+        labels.sort_by(|a, b| a.2.cmp(&b.2));
+        let mut parent = kept.last().map(|e| e.id.clone());
+        for (target, label, lts) in labels {
+            let id = generate_id(&|c| taken.contains(c));
+            taken.insert(id.clone());
+            kept.push(SessionEntry {
+                id: id.clone(),
+                parent_id: parent.clone(),
+                timestamp: lts,
+                kind: EntryKind::Label {
+                    target_id: target,
+                    label: Some(label),
+                },
+            });
+            parent = Some(id);
+        }
+        self.header = header;
+        self.entries = kept;
+        self.session_id = new_id.clone();
+        self.build_index();
+        if self.persist {
+            let file = self
+                .session_dir
+                .join(format!("{}_{new_id}.jsonl", file_timestamp(&ts)));
+            self.session_file = Some(file.clone());
+            if self.has_conversation() {
+                self.rewrite_file();
+                self.flushed = true;
+            } else {
+                self.flushed = false;
+            }
+            return Ok(Some(file));
+        }
+        Ok(None)
+    }
+
+    // --- accessors ------------------------------------------------------------------
+
+    pub fn is_persisted(&self) -> bool {
+        self.persist
+    }
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+    pub fn session_dir(&self) -> &Path {
+        &self.session_dir
+    }
+    pub fn custom_session_dir(&self) -> Option<&Path> {
+        self.custom_session_dir.as_deref()
+    }
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+    pub fn session_file(&self) -> Option<&Path> {
+        self.session_file.as_deref()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pi_ai::{AssistantMessage, StopReason};
+
+    fn assistant(text: &str) -> AgentMessage {
+        AgentMessage::Assistant(AssistantMessage {
+            content: vec![Content::text(text)],
+            provider: "faux".into(),
+            model: "faux-1".into(),
+            stop_reason: StopReason::Stop,
+            ..Default::default()
+        })
+    }
+
+    fn texts(ctx: &SessionContext) -> Vec<String> {
+        ctx.messages
+            .iter()
+            .map(|m| match m {
+                AgentMessage::User(u) => u.content.text(),
+                AgentMessage::Assistant(a) => a.text(),
+                AgentMessage::CompactionSummary(c) => format!("[summary:{}]", c.summary),
+                AgentMessage::BranchSummary(c) => format!("[branch:{}]", c.summary),
+                other => other.role().to_string(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn persists_lazily_and_reloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = SessionManager::create("/tmp", Some(dir.path()), Default::default()).unwrap();
+        sm.append_model_change("faux", "faux-1").unwrap();
+        sm.append_thinking_level_change("high").unwrap();
+        let file = sm.session_file().unwrap().to_path_buf();
+        assert!(
+            !file.exists(),
+            "no file before the first conversation message"
+        );
+        sm.append_message(AgentMessage::user("hi")).unwrap();
+        sm.append_message(assistant("hello")).unwrap();
+        assert!(file.exists());
+        let lines = std::fs::read_to_string(&file).unwrap().lines().count();
+        assert_eq!(lines, 5);
+
+        let re = SessionManager::open(&file, Some(dir.path()), None).unwrap();
+        let ctx = re.build_session_context();
+        assert_eq!(texts(&ctx), vec!["hi", "hello"]);
+        assert_eq!(ctx.thinking_level, "high");
+        assert_eq!(ctx.model.unwrap().model_id, "faux-1");
+        assert_eq!(re.session_id(), sm.session_id());
+    }
+
+    #[test]
+    fn branches_compaction_and_edits() {
+        let mut sm = SessionManager::in_memory("/tmp", Default::default());
+        let u1 = sm.append_message(AgentMessage::user("q1")).unwrap();
+        let a1 = sm.append_message(assistant("a1")).unwrap();
+        let u2 = sm.append_message(AgentMessage::user("q2")).unwrap();
+        sm.append_message(assistant("a2")).unwrap();
+        // Branch back to a1 and continue there.
+        sm.branch_with_summary(Some(&a1), "tried q2", None, None, None)
+            .unwrap();
+        sm.append_message(AgentMessage::user("q3")).unwrap();
+        assert_eq!(
+            texts(&sm.build_session_context()),
+            vec!["q1", "a1", "[branch:tried q2]", "q3"]
+        );
+        // Compaction keeping from u2 on the old branch does not apply here; keep from u1.
+        sm.append_compaction("S", Some(&u1), 100, None, None, None)
+            .unwrap();
+        sm.append_message(assistant("a3")).unwrap();
+        assert_eq!(
+            texts(&sm.build_session_context()),
+            vec!["[summary:S]", "q1", "a1", "[branch:tried q2]", "q3", "a3"]
+        );
+        sm.append_context_edit(&u1, None).unwrap();
+        assert_eq!(texts(&sm.build_session_context())[1], "a1");
+        assert!(
+            sm.append_context_edit(&u2, None).is_err(),
+            "u2 is off-branch"
+        );
+        assert_eq!(sm.tree().len(), 1);
+    }
+
+    #[test]
+    fn migrates_v1() {
+        let mut raw = vec![
+            serde_json::json!({"type":"session","id":"x","timestamp":"2025-01-01T00:00:00.000Z","cwd":"/"}),
+            serde_json::json!({"type":"message","timestamp":"2025-01-01T00:00:00.000Z","message":{"role":"user","content":"a","timestamp":0}}),
+            serde_json::json!({"type":"compaction","timestamp":"2025-01-01T00:00:00.000Z","summary":"s","firstKeptEntryIndex":1,"tokensBefore":1}),
+        ];
+        assert!(migrate_session_entries(&mut raw));
+        assert_eq!(raw[0]["version"], 3);
+        assert_eq!(raw[2]["firstKeptEntryId"], raw[1]["id"]);
+        assert_eq!(raw[2]["parentId"], raw[1]["id"]);
+        let e: SessionEntry = serde_json::from_value(raw[2].clone()).unwrap();
+        assert_eq!(e.type_name(), "compaction");
+    }
+}

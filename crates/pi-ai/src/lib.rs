@@ -1,0 +1,25 @@
+//! pi-ai: unified LLM API for pi-agent-rust.
+//!
+//! Rust port of `@earendil-works/pi-ai` (MIT, Earendil Inc.).
+
+pub mod cost;
+pub mod env_keys;
+pub mod json_parse;
+pub mod models;
+pub mod overflow;
+pub mod provider;
+pub mod providers;
+pub mod sse;
+pub mod stream;
+pub mod transcript;
+pub mod types;
+
+pub use provider::{
+    complete_simple, get_provider, register_provider, stream_simple, ApiProvider, CacheRetention,
+    StreamOptions, ToolChoice,
+};
+pub use stream::{AssistantMessageEvent, AssistantStream, StreamWriter};
+pub use tokio_util::sync::CancellationToken;
+pub use types::*;
+pub mod retry;
+pub mod validation;

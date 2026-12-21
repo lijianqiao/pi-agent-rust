@@ -1,0 +1,318 @@
+//! Provider trait, global registry and shared HTTP helpers.
+
+use crate::stream::{AssistantStream, StreamWriter};
+use crate::types::*;
+use once_cell::sync::Lazy;
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+/// Prompt cache retention preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CacheRetention {
+    None,
+    #[default]
+    Short,
+    Long,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToolChoice {
+    #[default]
+    Auto,
+    None,
+}
+
+pub type PayloadHook = Arc<dyn Fn(&serde_json::Value) -> Option<serde_json::Value> + Send + Sync>;
+
+/// Options for one provider request (union of TS `StreamOptions` + `SimpleStreamOptions`).
+#[derive(Clone, Default)]
+pub struct StreamOptions {
+    pub api_key: Option<String>,
+    /// Requested reasoning level; `None` = off.
+    pub reasoning: Option<ThinkingLevel>,
+    pub thinking_budgets: Option<ThinkingBudgets>,
+    pub max_tokens: Option<u64>,
+    pub temperature: Option<f64>,
+    pub cancel: CancellationToken,
+    pub session_id: Option<String>,
+    /// Extra headers; a `None` value suppresses a default header.
+    pub headers: HashMap<String, Option<String>>,
+    pub cache_retention: CacheRetention,
+    pub tool_choice: ToolChoice,
+    /// Per-request HTTP timeout.
+    pub timeout: Option<Duration>,
+    /// Extra JSON merged into the request body (OpenAI-compatible adapters).
+    pub sampling_params: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Observe the JSON payload before sending (may replace it).
+    pub on_payload: Option<PayloadHook>,
+    pub metadata: Option<serde_json::Value>,
+}
+
+impl std::fmt::Debug for StreamOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamOptions")
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("reasoning", &self.reasoning)
+            .field("max_tokens", &self.max_tokens)
+            .field("session_id", &self.session_id)
+            .finish()
+    }
+}
+
+/// One API implementation ("anthropic-messages", "openai-completions", ...).
+pub trait ApiProvider: Send + Sync {
+    fn api(&self) -> &str;
+    /// Start a streaming request. Must not block; spawns its own task.
+    fn stream(&self, model: &Model, context: &Context, options: &StreamOptions) -> AssistantStream;
+}
+
+static REGISTRY: Lazy<RwLock<HashMap<String, Arc<dyn ApiProvider>>>> = Lazy::new(|| {
+    let mut m: HashMap<String, Arc<dyn ApiProvider>> = HashMap::new();
+    for p in crate::providers::builtin() {
+        m.insert(p.api().to_string(), p);
+    }
+    RwLock::new(m)
+});
+
+/// Register (or replace) an API implementation.
+pub fn register_provider(p: Arc<dyn ApiProvider>) {
+    REGISTRY.write().unwrap().insert(p.api().to_string(), p);
+}
+
+pub fn get_provider(api: &str) -> Option<Arc<dyn ApiProvider>> {
+    REGISTRY.read().unwrap().get(api).cloned()
+}
+
+pub fn registered_apis() -> Vec<String> {
+    let mut v: Vec<String> = REGISTRY.read().unwrap().keys().cloned().collect();
+    v.sort();
+    v
+}
+
+/// Stream a response from whichever provider implements `model.api`.
+/// Fills in the API key from the environment when not given.
+pub fn stream_simple(model: &Model, context: &Context, options: &StreamOptions) -> AssistantStream {
+    let Some(p) = get_provider(&model.api) else {
+        return AssistantStream::error(
+            model,
+            format!("No provider registered for API \"{}\"", model.api),
+        );
+    };
+    let mut opts = options.clone();
+    if opts.api_key.is_none() {
+        opts.api_key = crate::env_keys::get_env_api_key(&model.provider);
+    }
+    p.stream(model, context, &opts)
+}
+
+/// Convenience: run a request to completion.
+pub async fn complete_simple(
+    model: &Model,
+    context: &Context,
+    options: &StreamOptions,
+) -> AssistantMessage {
+    stream_simple(model, context, options).result().await
+}
+
+// ---------------------------------------------------------------------------
+// HTTP helpers for adapters
+// ---------------------------------------------------------------------------
+
+static HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .read_timeout(Duration::from_secs(120))
+        .connect_timeout(Duration::from_secs(30))
+        .user_agent(concat!("pi-agent-rust/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .expect("http client")
+});
+
+pub fn http_client() -> &'static reqwest::Client {
+    &HTTP
+}
+
+/// Merge model headers, adapter defaults and option headers (option headers win; `None` removes).
+pub fn merge_headers(
+    defaults: Vec<(String, String)>,
+    model: &Model,
+    options: &StreamOptions,
+) -> reqwest::header::HeaderMap {
+    let mut map: Vec<(String, String)> = defaults;
+    let mut set = |k: &str, v: Option<String>| {
+        map.retain(|(mk, _)| !mk.eq_ignore_ascii_case(k));
+        if let Some(v) = v {
+            map.push((k.to_string(), v));
+        }
+    };
+    if let Some(h) = &model.headers {
+        for (k, v) in h {
+            set(k, Some(v.clone()));
+        }
+    }
+    for (k, v) in &options.headers {
+        set(k, v.clone());
+    }
+    let mut out = reqwest::header::HeaderMap::new();
+    for (k, v) in map {
+        if let (Ok(name), Ok(val)) = (
+            reqwest::header::HeaderName::from_bytes(k.as_bytes()),
+            reqwest::header::HeaderValue::from_str(&v),
+        ) {
+            out.insert(name, val);
+        }
+    }
+    out
+}
+
+/// Apply `on_payload` and `sampling_params`.
+pub fn finalize_payload(mut body: serde_json::Value, options: &StreamOptions) -> serde_json::Value {
+    if let Some(cb) = &options.on_payload {
+        if let Some(replacement) = cb(&body) {
+            body = replacement;
+        }
+    }
+    body
+}
+
+/// Send a JSON POST and return the response if 2xx, else a formatted error string.
+pub async fn post_json(
+    url: &str,
+    headers: reqwest::header::HeaderMap,
+    body: &serde_json::Value,
+    options: &StreamOptions,
+) -> Result<reqwest::Response, String> {
+    let mut req = http_client().post(url).headers(headers).json(body);
+    if let Some(t) = options.timeout {
+        req = req.timeout(t);
+    }
+    let fut = req.send();
+    let resp = tokio::select! {
+        r = fut => r.map_err(|e| format!("Request failed: {e}"))?,
+        _ = options.cancel.cancelled() => return Err(ABORTED.into()),
+    };
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
+    let status = resp.status();
+    let text = crate::provider::bounded_body(resp, &options.cancel).await?;
+    Err(format_http_error(status.as_u16(), &text))
+}
+
+pub(crate) async fn bounded_body(
+    mut response: reqwest::Response,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<String, String> {
+    const LIMIT: usize = 64 * 1024;
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = tokio::select! {
+            _ = cancel.cancelled() => return Err(ABORTED.into()),
+            r = response.chunk() => r.map_err(|_| "Failed to read response body".to_owned())?,
+        };
+        let Some(chunk) = chunk else { break };
+        bytes.extend_from_slice(&chunk[..chunk.len().min(LIMIT - bytes.len())]);
+        if bytes.len() == LIMIT {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(crate) fn valid_host_label(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 63
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+#[test]
+fn service_host_labels() {
+    assert!(valid_host_label("us-east5"));
+    for invalid in ["", "bad.host", "host#", "abc/", "abc@other", "a:42"] {
+        assert!(!valid_host_label(invalid));
+    }
+}
+
+pub const ABORTED: &str = "__aborted__";
+
+/// "HTTP 400: <message>" using the provider's JSON error message when present.
+pub fn format_http_error(status: u16, body: &str) -> String {
+    let msg = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            let e = v.get("error").cloned().unwrap_or(v.clone());
+            let e = if e.is_array() {
+                e.get(0).cloned().unwrap_or(e)
+            } else {
+                e
+            };
+            let e = e.get("error").cloned().unwrap_or(e);
+            e.get("message")
+                .and_then(|m| m.as_str())
+                .map(String::from)
+                .or_else(|| e.as_str().map(String::from))
+        })
+        .unwrap_or_else(|| {
+            let t = body.trim();
+            if t.len() > 2000 {
+                format!(
+                    "{}…",
+                    &t[..t
+                        .char_indices()
+                        .nth(2000)
+                        .map(|(i, _)| i)
+                        .unwrap_or(t.len())]
+                )
+            } else {
+                t.to_string()
+            }
+        });
+    if msg.is_empty() {
+        format!("HTTP {status}")
+    } else {
+        format!("HTTP {status}: {msg}")
+    }
+}
+
+/// Finish a writer with an error string, mapping the abort sentinel to `aborted`.
+pub fn fail(writer: &mut StreamWriter, err: String) {
+    if err == ABORTED {
+        writer.aborted();
+    } else {
+        writer.error(err);
+    }
+}
+
+/// Strip a trailing slash from a base URL.
+pub fn base_url(model: &Model, default: &str) -> String {
+    let b = if model.base_url.is_empty() {
+        default
+    } else {
+        &model.base_url
+    };
+    b.trim_end_matches('/').to_string()
+}
+
+/// Default thinking token budgets (TS `getThinkingBudget` defaults).
+pub fn thinking_budget(level: ThinkingLevel, budgets: Option<&ThinkingBudgets>) -> u64 {
+    let custom = budgets.and_then(|b| match level {
+        ThinkingLevel::Minimal => b.minimal,
+        ThinkingLevel::Low => b.low,
+        ThinkingLevel::Medium => b.medium,
+        ThinkingLevel::High | ThinkingLevel::Xhigh | ThinkingLevel::Max => b.high,
+        ThinkingLevel::Off => None,
+    });
+    custom.unwrap_or(match level {
+        ThinkingLevel::Off => 0,
+        ThinkingLevel::Minimal => 1024,
+        ThinkingLevel::Low => 2048,
+        ThinkingLevel::Medium => 8192,
+        ThinkingLevel::High => 16384,
+        ThinkingLevel::Xhigh => 32768,
+        ThinkingLevel::Max => 63999,
+    })
+}

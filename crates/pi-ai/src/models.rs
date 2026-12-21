@@ -1,0 +1,159 @@
+//! Built-in model catalog.
+//!
+//! The data files are copied from the published `@earendil-works/pi-ai@1.10.0` npm
+//! package (`dist/providers/data/*.json`, MIT licensed) and embedded at compile time.
+
+use crate::types::Model;
+use once_cell::sync::Lazy;
+
+macro_rules! data {
+    ($($name:literal),* $(,)?) => {
+        &[$(($name, include_str!(concat!("../data/", $name, ".json")))),*]
+    };
+}
+
+static DATA: &[(&str, &str)] = data!(
+    "amazon-bedrock",
+    "ant-ling",
+    "anthropic",
+    "azure",
+    "baseten",
+    "cerebras",
+    "cloudflare-ai-gateway",
+    "cloudflare-workers-ai",
+    "deepseek",
+    "fireworks",
+    "github-copilot",
+    "google-ai-ultra",
+    "google-vertex",
+    "google",
+    "groq",
+    "huggingface",
+    "kimi-coding",
+    "meta",
+    "minimax-cn",
+    "minimax",
+    "mistral",
+    "moonshotai-cn",
+    "moonshotai",
+    "nvidia",
+    "openai-codex",
+    "openai",
+    "opencode-go",
+    "opencode",
+    "openrouter",
+    "qwen-token-plan-cn",
+    "qwen-token-plan-individual-cn",
+    "qwen-token-plan-individual",
+    "qwen-token-plan",
+    "radius",
+    "together",
+    "typesafe",
+    "vercel-ai-gateway",
+    "xai",
+    "xiaomi-token-plan-ams",
+    "xiaomi-token-plan-cn",
+    "xiaomi-token-plan-sgp",
+    "xiaomi",
+    "zai-coding-cn",
+    "zai",
+);
+
+static MODELS: Lazy<Vec<Model>> = Lazy::new(|| {
+    let mut out = vec![];
+    for (provider, json) in DATA {
+        let Ok(serde_json::Value::Object(apis)) = serde_json::from_str::<serde_json::Value>(json)
+        else {
+            continue;
+        };
+        for (_api, models) in apis {
+            let serde_json::Value::Object(models) = models else {
+                continue;
+            };
+            for (key, m) in models {
+                // Only chat models; image/classifier models are not used by the agent.
+                if !key.starts_with("chat:") {
+                    continue;
+                }
+                if m.get("enabled").and_then(|e| e.as_bool()) == Some(false) {
+                    continue;
+                }
+                if let Ok(mut model) = serde_json::from_value::<Model>(m) {
+                    if model.provider.is_empty() {
+                        model.provider = provider.to_string();
+                    }
+                    out.push(model);
+                }
+            }
+        }
+    }
+    out
+});
+
+/// Every built-in chat model.
+pub fn builtin_models() -> &'static [Model] {
+    &MODELS
+}
+
+/// Built-in providers, sorted.
+pub fn builtin_providers() -> Vec<String> {
+    let mut v: Vec<String> = MODELS.iter().map(|m| m.provider.clone()).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+pub fn get_model(provider: &str, id: &str) -> Option<Model> {
+    MODELS
+        .iter()
+        .find(|m| m.provider == provider && m.id == id)
+        .cloned()
+}
+
+pub fn models_for_provider(provider: &str) -> Vec<Model> {
+    MODELS
+        .iter()
+        .filter(|m| m.provider == provider)
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn m7_catalog_models_have_adapters() {
+        for provider in [
+            "azure",
+            "amazon-bedrock",
+            "google-vertex",
+            "openai-codex",
+            "mistral",
+        ] {
+            let models = models_for_provider(provider);
+            assert!(!models.is_empty(), "{provider} missing from catalog");
+            for model in models {
+                assert!(
+                    crate::provider::get_provider(&model.api).is_some(),
+                    "{provider}: {}",
+                    model.api
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn catalog_loads() {
+        assert!(
+            builtin_models().len() > 100,
+            "only {} models",
+            builtin_models().len()
+        );
+        let providers = builtin_providers();
+        for p in ["anthropic", "openai", "google", "openrouter", "groq", "xai"] {
+            assert!(providers.iter().any(|x| x == p), "missing {p}");
+        }
+        let any_anthropic = models_for_provider("anthropic");
+        assert!(any_anthropic.iter().all(|m| m.api == "anthropic-messages"));
+    }
+}
