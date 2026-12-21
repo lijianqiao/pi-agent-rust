@@ -1,0 +1,190 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-version:
+    name: Verify tag version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate tag matches Cargo.toml version
+        id: check
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$REF_TYPE" != "tag" ]]; then
+            echo "Expected tag ref, got: $REF_TYPE" >&2
+            exit 1
+          fi
+          if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: $REF_NAME" >&2
+            exit 1
+          fi
+          cargo_version="$(python3 - <<'PY'
+          import tomllib
+          with open("Cargo.toml", "rb") as f:
+              data = tomllib.load(f)
+          print(data["workspace"]["package"]["version"])
+          PY
+          )"
+          expected_tag="v${cargo_version}"
+          if [[ "$REF_NAME" != "$expected_tag" ]]; then
+            echo "Tag mismatch: ref is '$REF_NAME', Cargo.toml workspace version is '$cargo_version' (expected '$expected_tag')" >&2
+            exit 1
+          fi
+          echo "tag=$REF_NAME" >> "$GITHUB_OUTPUT"
+          echo "Verified release tag $REF_NAME matches Cargo.toml version $cargo_version"
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: verify-version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive_ext: tar.gz
+            bin_name: pi
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive_ext: zip
+            bin_name: pi.exe
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive_ext: tar.gz
+            bin_name: pi
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare Rust target
+        env:
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustc --version
+          cargo --version
+          rustup target add "$TARGET"
+
+      - name: Build release binary
+        env:
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target "$TARGET"
+
+      - name: Package archive (Unix)
+        if: runner.os != 'Windows'
+        env:
+          TAG: ${{ needs.verify-version.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg_name="pi-${TAG}-${TARGET}"
+          stage_dir="dist/${pkg_name}"
+          mkdir -p "$stage_dir"
+          cp "target/${TARGET}/release/${BIN_NAME}" "${stage_dir}/${BIN_NAME}"
+          chmod +x "${stage_dir}/${BIN_NAME}"
+          cp LICENSE README.md README_zh.md "$stage_dir/"
+          tar -C dist -czf "dist/${pkg_name}.${ARCHIVE_EXT}" "$pkg_name"
+          rm -rf "$stage_dir"
+
+      - name: Package archive (Windows)
+        if: runner.os == 'Windows'
+        env:
+          TAG: ${{ needs.verify-version.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkgName = "pi-$env:TAG-$env:TARGET"
+          $stageDir = Join-Path "dist" $pkgName
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item "target/$env:TARGET/release/$env:BIN_NAME" (Join-Path $stageDir $env:BIN_NAME)
+          Copy-Item "LICENSE", "README.md", "README_zh.md" $stageDir
+          $archivePath = Join-Path "dist" "$pkgName.$env:ARCHIVE_EXT"
+          Compress-Archive -Path $stageDir -DestinationPath $archivePath -Force
+          Remove-Item -Recurse -Force $stageDir
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/pi-*.${{ matrix.archive_ext }}
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Create GitHub Release
+    needs:
+      - verify-version
+      - build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          shopt -s nullglob
+          files=(pi-*.tar.gz pi-*.zip)
+          if [[ ${#files[@]} -eq 0 ]]; then
+            echo "No release archives found" >&2
+            exit 1
+          fi
+          LC_ALL=C printf '%s\n' "${files[@]}" | sort | xargs sha256sum > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.verify-version.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists" >&2
+            exit 1
+          fi
+          gh release create "$TAG" release-assets/* \
+            --title "$TAG" \
+            --generate-notes
