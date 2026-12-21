@@ -22,6 +22,7 @@
 *.pfx
 auth.json
 credentials.json
+crates/pi-ai/src/providers/google_vertex/test_key.pub.der
 
 # 运行时产物
 *.log

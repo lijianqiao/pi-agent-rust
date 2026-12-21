@@ -2,14 +2,41 @@ use super::auth::{clear_cache, service_account_jwt};
 use super::*;
 use crate::providers::test_server::*;
 use crate::transcript::normalize_context;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
+use ring::signature::KeyPair;
 use serde_json::{json, Value};
+use std::sync::OnceLock;
 use tokio::sync::Mutex;
 
-/// A throwaway RSA key generated for these tests only.
-const TEST_KEY: &str = include_str!("test_key.pem");
-const TEST_PUBLIC_KEY_DER: &[u8] = include_bytes!("test_key.pub.der");
+/// 运行时通过系统 OpenSSL 在内存中生成一次临时 RSA 2048 测试私钥（不落盘、不打印）。
+fn test_private_key() -> &'static str {
+    static KEY: OnceLock<String> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let output = std::process::Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ])
+            .output()
+            .expect(
+                "运行 google_vertex 测试需要系统 OpenSSL CLI（`openssl`）：请安装 OpenSSL 并将其加入 PATH",
+            );
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            panic!(
+                "openssl genpkey 生成测试密钥失败（退出码 {}）：{}",
+                output.status,
+                stderr.trim()
+            );
+        }
+        String::from_utf8(output.stdout)
+            .expect("openssl genpkey 输出了非 UTF-8 的 PEM 内容")
+    })
+}
 
 /// The tests below change process-wide env vars.
 static ENV: Mutex<()> = Mutex::const_new(());
@@ -147,9 +174,10 @@ fn markers_and_placeholders_mean_adc() {
 
 #[test]
 fn service_account_jwt_is_signed_with_the_key() {
+    let pem = test_private_key();
     let jwt = service_account_jwt(
         "sa@p.iam.gserviceaccount.com",
-        TEST_KEY,
+        pem,
         Some("kid1"),
         "https://t/token",
         1000,
@@ -166,9 +194,16 @@ fn service_account_jwt_is_signed_with_the_key() {
         claims["scope"],
         "https://www.googleapis.com/auth/cloud-platform"
     );
+    let b64: String = pem
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("-----"))
+        .collect();
+    let der = STANDARD.decode(b64).unwrap();
+    let key_pair = ring::signature::RsaKeyPair::from_pkcs8(&der).unwrap();
     let key = ring::signature::UnparsedPublicKey::new(
         &ring::signature::RSA_PKCS1_2048_8192_SHA256,
-        TEST_PUBLIC_KEY_DER,
+        key_pair.public_key().as_ref(),
     );
     let sig = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
     key.verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &sig)
@@ -224,7 +259,7 @@ async fn service_account_and_user_credentials_get_bearer_tokens() {
     let sa = dir.join("sa.json");
     std::fs::write(
         &sa,
-        json!({"type": "service_account", "client_email": "sa@p.iam", "private_key": TEST_KEY, "token_uri": token_uri})
+        json!({"type": "service_account", "client_email": "sa@p.iam", "private_key": test_private_key(), "token_uri": token_uri})
             .to_string(),
     )
     .unwrap();

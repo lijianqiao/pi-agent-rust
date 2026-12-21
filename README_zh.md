@@ -129,7 +129,7 @@ cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-提供商测试使用模拟响应和本地测试数据。要运行进程、扩展和 MCP 的集成测试，请将 Bash、Python 3（`python3`）和 Node.js 22.7+（`node`）加入 `PATH`。缺少相应运行时时，部分用例会跳过。
+提供商测试使用模拟响应和本地测试数据。请将 OpenSSL CLI（`openssl`）加入 `PATH`，用于 Google Vertex AI 服务账号 JWT 测试（运行时通过 `openssl genpkey` 在内存中生成临时 RSA 密钥）。要运行进程、扩展和 MCP 的集成测试，还请将 Bash、Python 3（`python3`）和 Node.js 22.7+（`node`）加入 `PATH`。缺少相应运行时时，部分集成测试会跳过。
 
 ## 参与贡献
 

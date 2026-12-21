@@ -132,7 +132,7 @@ cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
-Provider tests use simulated responses and local fixtures. Put Bash, Python 3 (`python3`), and Node.js 22.7+ (`node`) on `PATH` for the process, extension, and MCP integration tests. Some tests skip when a runtime is unavailable.
+Provider tests use simulated responses and local fixtures. Put OpenSSL CLI (`openssl`) on `PATH` for the Google Vertex AI service-account JWT tests (they generate an in-memory temporary RSA key via `openssl genpkey`), and put Bash, Python 3 (`python3`), and Node.js 22.7+ (`node`) on `PATH` for the process, extension, and MCP integration tests. Some runtime integration tests skip when a runtime is unavailable.
 
 ## Contributing
 
