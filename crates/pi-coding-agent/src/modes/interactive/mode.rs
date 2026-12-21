@@ -18,8 +18,8 @@
 //! never blocks the agent and the agent never touches UI state directly.
 
 use super::components::{
-    AssistantMessageView, BashExecutionView, Expandable, Footer, SummaryView, ToolExecutionView,
-    UserMessageView,
+    AssistantMessageView, BashExecutionView, CompactionNoticeView, Expandable, Footer, SummaryView,
+    ToolExecutionView, UserMessageView,
 };
 use super::picker::{Picker, PickerResult};
 use super::theme::{set_theme_instance, theme, Theme};
@@ -184,6 +184,7 @@ pub struct InteractiveUi {
     border_key: &'static str,
     last_escape: Option<Instant>,
     last_ctrl_c: Option<Instant>,
+    live_compaction_notice_tokens: Option<u64>,
     exit: bool,
 }
 
@@ -283,6 +284,7 @@ impl InteractiveUi {
             border_key: "",
             last_escape: None,
             last_ctrl_c: None,
+            live_compaction_notice_tokens: None,
             exit: false,
         };
         ui.setup_autocomplete();
@@ -702,7 +704,14 @@ impl InteractiveUi {
     /// Rebuild the chat from the session's current branch (startup, after compaction,
     /// resume, tree navigation).
     fn render_session(&mut self, populate_history: bool) {
+        if populate_history {
+            self.live_compaction_notice_tokens = None;
+        }
         self.chat.borrow_mut().clear();
+        if let Some(tokens) = self.live_compaction_notice_tokens {
+            self.add_chat(shared(Spacer::new(1)));
+            self.add_chat(shared(CompactionNoticeView::new(&self.theme, tokens)));
+        }
         self.expandables.clear();
         self.assistant_views.clear();
         self.pending_tools.clear();
@@ -803,6 +812,7 @@ impl InteractiveUi {
             }
             UiMsg::Status(s) => self.show_status(&s),
             UiMsg::Navigated(text) => {
+                self.live_compaction_notice_tokens = None;
                 self.clear_loader();
                 self.render_session(false);
                 if let Some(t) = text {
@@ -951,7 +961,8 @@ impl InteractiveUi {
                     self.show_status("Compaction cancelled");
                 } else if let Some(e) = error_message {
                     self.show_error(&e);
-                } else if result.is_some() {
+                } else if let Some(result) = result {
+                    self.live_compaction_notice_tokens = Some(result.tokens_before);
                     self.render_session(false);
                 }
                 // Prompts typed while compacting go out now.
@@ -1531,6 +1542,27 @@ impl InteractiveUi {
         }
     }
 
+    // 目录刷新会读取 models.json，不能阻塞登录任务所在的异步工作线程。
+    async fn finish_login(
+        registry: crate::model_registry::ModelRegistry,
+        provider: &str,
+        result: anyhow::Result<()>,
+    ) -> UiMsg {
+        if let Err(e) = result {
+            return UiMsg::Error(format!("登录失败：{e}"));
+        }
+        match tokio::task::spawn_blocking(move || {
+            registry.refresh();
+            registry.error().is_none()
+        })
+        .await
+        {
+            Ok(true) => UiMsg::Status(format!("已登录 {provider}")),
+            Ok(false) => UiMsg::Error("登录成功，但模型配置加载失败，请检查 models.json".into()),
+            Err(_) => UiMsg::Error("登录成功，但无法刷新模型目录".into()),
+        }
+    }
+
     fn login(&mut self, arg: &str) {
         let mut parts = arg.split_whitespace();
         match (parts.next(), parts.next()) {
@@ -1560,10 +1592,8 @@ impl InteractiveUi {
                         let _ = tx.send(UiMsg::Status(msg));
                     })
                     .await;
-                    let _ = tx.send(match result {
-                        Ok(()) => UiMsg::Status(format!("Logged in to {provider}")),
-                        Err(e) => UiMsg::Error(format!("Login failed: {e}")),
-                    });
+                    let _ =
+                        tx.send(Self::finish_login(s.registry.clone(), &provider, result).await);
                 });
             }
             _ => self.show_status(&format!(
@@ -2285,6 +2315,97 @@ mod tests {
     fn type_line(term: &VirtualTerminal, text: &str) {
         term.send_input(text);
         term.send_input("\r");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oauth_login_refreshes_catalog_only_on_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        let registry = ModelRegistry::new(
+            Arc::new(AuthStorage::in_memory(Default::default())),
+            Some(path.clone()),
+        );
+        std::fs::write(&path, r#"{"providers":{"local":{"api":"openai-completions","baseUrl":"http://localhost","models":[{"id":"new"}]}}}"#).unwrap();
+        let failed =
+            InteractiveUi::finish_login(registry.clone(), "local", Err(anyhow::anyhow!("已取消")))
+                .await;
+        assert!(matches!(failed, UiMsg::Error(_)));
+        assert!(registry.find("local", "new").is_none());
+        let ok = InteractiveUi::finish_login(registry.clone(), "local", Ok(())).await;
+        assert!(matches!(ok, UiMsg::Status(_)));
+        assert!(registry.find("local", "new").is_some());
+        std::fs::write(path, "{").unwrap();
+        let invalid = InteractiveUi::finish_login(registry, "local", Ok(())).await;
+        assert!(matches!(invalid, UiMsg::Error(msg) if msg.contains("models.json")));
+    }
+
+    fn compaction_end(tokens: u64, aborted: bool, error_message: Option<String>) -> SessionEvent {
+        SessionEvent::CompactionEnd {
+            reason: CompactionReason::Manual,
+            aborted,
+            error_message,
+            will_retry: false,
+            result: Some(crate::compaction::CompactionResult {
+                summary: "摘要".into(),
+                first_kept_entry_id: String::new(),
+                tokens_before: tokens,
+                estimated_tokens_after: None,
+                usage: None,
+                details: None,
+            }),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_compaction_shows_top_notice_without_mutating_session() {
+        let term = VirtualTerminal::new(100, 40);
+        let (mut ui, _dir) = make_ui(&term);
+        ui.start(InteractiveOptions::default()).unwrap();
+        let s = ui.session();
+        let count = {
+            let mut sm = s.session_manager.lock().unwrap();
+            sm.append_compaction("摘要", None, 42_000, None, None, None)
+                .unwrap();
+            sm.entries().len()
+        };
+        for tokens in [42_000, 55_000] {
+            ui.handle_session_event(compaction_end(tokens, false, None));
+            ui.step(Duration::ZERO);
+            let text = screen(&term);
+            let title = "[earlier messages compacted]";
+            assert_eq!(text.matches(title).count(), 1, "{text}");
+            let (notice, _) = text.split_once("[compaction]").unwrap();
+            assert!(notice.contains(title) && notice.contains("/tree"));
+            assert!(notice.contains(&super::super::components::format_thousands(tokens)));
+        }
+        ui.apply_theme(ui.theme.clone(), false);
+        ui.step(Duration::ZERO);
+        assert!(screen(&term).contains("[earlier messages compacted]"));
+        ui.handle_msg(UiMsg::Navigated(None));
+        ui.step(Duration::ZERO);
+        assert!(!screen(&term).contains("[earlier messages compacted]"));
+        ui.handle_session_event(compaction_end(42_000, false, None));
+        ui.render_session(true);
+        ui.step(Duration::ZERO);
+        assert!(!screen(&term).contains("[earlier messages compacted]"));
+        assert_eq!(s.session_manager.lock().unwrap().entries().len(), count);
+        ui.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn aborted_or_failed_compaction_shows_no_top_notice() {
+        let term = VirtualTerminal::new(100, 40);
+        let (mut ui, _dir) = make_ui(&term);
+        ui.start(InteractiveOptions::default()).unwrap();
+        for event in [
+            compaction_end(1, true, None),
+            compaction_end(2, false, Some("失败".into())),
+        ] {
+            ui.handle_session_event(event);
+            ui.step(Duration::ZERO);
+            assert!(!screen(&term).contains("[earlier messages compacted]"));
+        }
+        ui.shutdown();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

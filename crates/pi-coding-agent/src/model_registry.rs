@@ -194,6 +194,7 @@ pub struct ModelRegistry {
     inner: Arc<RwLock<Inner>>,
     auth: Arc<AuthStorage>,
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    catalog_lock: Arc<std::sync::Mutex<()>>,
     models_path: Option<PathBuf>,
 }
 
@@ -218,6 +219,7 @@ impl ModelRegistry {
             })),
             auth,
             refresh_lock: Default::default(),
+            catalog_lock: Default::default(),
             models_path,
         };
         r.refresh();
@@ -273,6 +275,8 @@ impl ModelRegistry {
 
     /// Rebuild the model list from the built-in catalog and models.json.
     pub fn refresh(&self) {
+        // 登录后台刷新和前台重载串行提交，避免旧配置覆盖新结果。独立于 OAuth 令牌锁。
+        let _guard = self.catalog_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (configs, error) = match &self.models_path {
             Some(p) => load_models_config(p),
             None => (vec![], None),

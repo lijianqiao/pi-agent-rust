@@ -490,6 +490,41 @@ impl Expandable for BashExecutionView {
 // Compaction and branch summaries
 // ---------------------------------------------------------------------------
 
+/// 仅在当前视图压缩成功后置顶，不进入会话或模型上下文。
+pub struct CompactionNoticeView {
+    theme: Arc<Theme>,
+    tokens_before: u64,
+}
+
+impl CompactionNoticeView {
+    pub fn new(theme: &Arc<Theme>, tokens_before: u64) -> Self {
+        Self {
+            theme: theme.clone(),
+            tokens_before,
+        }
+    }
+}
+
+impl Component for CompactionNoticeView {
+    fn render(&mut self, width: usize) -> Vec<String> {
+        let t = &self.theme;
+        let n = format_thousands(self.tokens_before);
+        let content = [
+            t.fg(
+                "customMessageLabel",
+                "\x1b[1m[earlier messages compacted]\x1b[22m",
+            ),
+            t.fg(
+                "customMessageText",
+                &format!(
+                    "{n} tokens compacted into the summary below. Use /tree to view full history."
+                ),
+            ),
+        ];
+        boxed(&content, width, 1, 1, Some(&|s| t.bg("customMessageBg", s)))
+    }
+}
+
 /// `[compaction]` / `[branch]` boxes: collapsed to one line, expanded to the summary.
 pub struct SummaryView {
     theme: Arc<Theme>,
