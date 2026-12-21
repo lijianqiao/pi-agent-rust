@@ -9,6 +9,8 @@ pub mod json_parse;
 pub mod models;
 pub mod overflow;
 pub mod provider;
+pub mod provider_defaults;
+pub use provider_defaults::ProviderDefaultModel;
 pub mod providers;
 pub mod sse;
 pub mod stream;

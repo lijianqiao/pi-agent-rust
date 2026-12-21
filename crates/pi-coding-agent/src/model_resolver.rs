@@ -750,8 +750,86 @@ pub struct InitialModelResult {
     pub thinking_level: ThinkingLevel,
 }
 
-/// Initial model: scoped models first, then the saved default (if authenticated), then the
-/// first available provider default, then the first available model.
+/// 只在本次可用快照内选择，按提供商顺序逐个尝试推荐和静态默认。
+fn provider_pick<'a>(
+    available: &[&'a Model],
+    registry: &ModelRegistry,
+    allow_static: bool,
+) -> Option<&'a Model> {
+    let mut seen = BTreeSet::new();
+    let providers = DEFAULT_MODEL_PER_PROVIDER
+        .iter()
+        .map(|(p, _)| *p)
+        .chain(available.iter().map(|m| m.provider.as_str()));
+    for provider in providers {
+        if !seen.insert(provider) || !available.iter().any(|m| m.provider == provider) {
+            continue;
+        }
+        let find = |id: &str| {
+            available
+                .iter()
+                .copied()
+                .find(|m| m.provider == provider && m.id == id)
+        };
+        if let Some(m) = registry
+            .recommended_default_model_id(provider)
+            .as_deref()
+            .and_then(find)
+        {
+            return Some(m);
+        }
+        if allow_static {
+            if let Some(m) = default_model_for(provider).and_then(find) {
+                return Some(m);
+            }
+        }
+    }
+    None
+}
+
+/// 保留作用域的顺序和思考等级，推荐不能引入作用域外的模型。
+pub(crate) fn pick_scoped_model<'a>(
+    scoped: &'a [ScopedModel],
+    provider: Option<&str>,
+    id: Option<&str>,
+    registry: &ModelRegistry,
+    inline_key: bool,
+) -> Option<&'a ScopedModel> {
+    let first = scoped.first()?;
+    let saved = scoped
+        .iter()
+        .find(|s| Some(s.model.provider.as_str()) == provider && Some(s.model.id.as_str()) == id);
+    // 临时密钥沿用原来的目标（作用域内偏好，否则首项），推荐不得把密钥转交其他提供商。
+    let target = inline_key.then(|| saved.unwrap_or(first).model.provider.as_str());
+    let snapshot = if inline_key {
+        vec![]
+    } else {
+        registry.available()
+    };
+    let available: BTreeSet<_> = snapshot.iter().map(|m| (&m.provider, &m.id)).collect();
+    let eligible = |m: &Model| match target {
+        Some(p) => m.provider == p,
+        None => available.contains(&(&m.provider, &m.id)),
+    };
+    if let Some(s) = saved.filter(|s| eligible(&s.model)) {
+        return Some(s);
+    }
+    let candidates: Vec<_> = scoped
+        .iter()
+        .map(|s| &s.model)
+        .filter(|m| eligible(m))
+        .collect();
+    provider_pick(&candidates, registry, false)
+        .and_then(|m| {
+            scoped
+                .iter()
+                .find(|s| s.model.provider == m.provider && s.model.id == m.id)
+        })
+        .or_else(|| scoped.iter().find(|s| eligible(&s.model)))
+        .or(Some(first))
+}
+
+/// 显式指定和恢复的模型由启动入口优先处理，此处不写入用户设置。
 pub fn find_initial_model(
     scoped: &[ScopedModel],
     is_continuing: bool,
@@ -761,7 +839,10 @@ pub fn find_initial_model(
     per_model_thinking: &dyn Fn(&str, &str) -> Option<ThinkingLevel>,
     registry: &ModelRegistry,
 ) -> InitialModelResult {
-    if let (Some(s), false) = (scoped.first(), is_continuing) {
+    if let Some(s) = (!is_continuing)
+        .then(|| pick_scoped_model(scoped, default_provider, default_model, registry, false))
+        .flatten()
+    {
         let t = s
             .thinking_level
             .or_else(|| per_model_thinking(&s.model.provider, &s.model.id))
@@ -772,37 +853,93 @@ pub fn find_initial_model(
             thinking_level: t,
         };
     }
-    if let (Some(p), Some(id)) = (default_provider, default_model) {
-        if let Some(m) = registry.find(p, id) {
-            if registry.has_configured_auth(&m.provider) {
-                let t = per_model_thinking(p, id)
-                    .or(default_thinking)
-                    .unwrap_or(DEFAULT_THINKING_LEVEL);
-                return InitialModelResult {
-                    model: Some(m),
-                    thinking_level: t,
-                };
-            }
-        }
-    }
     let available = registry.available();
-    for (p, id) in DEFAULT_MODEL_PER_PROVIDER {
-        if let Some(m) = available.iter().find(|m| m.provider == *p && m.id == *id) {
-            return InitialModelResult {
-                model: Some(m.clone()),
-                thinking_level: DEFAULT_THINKING_LEVEL,
-            };
-        }
-    }
+    let saved = available.iter().find(|m| {
+        Some(m.provider.as_str()) == default_provider && Some(m.id.as_str()) == default_model
+    });
+    let model = saved
+        .or_else(|| provider_pick(&available.iter().collect::<Vec<_>>(), registry, true))
+        .or_else(|| available.first());
+    let thinking_level = model
+        .and_then(|m| per_model_thinking(&m.provider, &m.id))
+        .or(default_thinking)
+        .unwrap_or(DEFAULT_THINKING_LEVEL);
     InitialModelResult {
-        model: available.first().cloned(),
-        thinking_level: DEFAULT_THINKING_LEVEL,
+        model: model.cloned(),
+        thinking_level,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recommended_default_precedence_and_no_persistence() {
+        use crate::auth_storage::AuthStorage;
+        use std::sync::Arc;
+        struct Source(&'static str, &'static str);
+        impl pi_ai::ProviderDefaultModel for Source {
+            fn provider_id(&self) -> &str {
+                self.0
+            }
+            fn default_model_id(&self) -> Option<String> {
+                Some(self.1.into())
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("models.json");
+        std::fs::write(&path, r#"{"providers":{"local-test":{"api":"openai-completions","baseUrl":"http://localhost","models":[{"id":"first"},{"id":"second"}]}}}"#).unwrap();
+        let r = ModelRegistry::new(
+            Arc::new(AuthStorage::in_memory(Default::default())),
+            Some(path),
+        );
+        let p = "local-test";
+        let scoped = ["first", "second"].map(|id| ScopedModel {
+            model: r.find(p, id).unwrap(),
+            thinking_level: Some(ThinkingLevel::High),
+        });
+        let pick = |saved| {
+            find_initial_model(&scoped, false, Some(p), saved, None, &|_, _| None, &r)
+                .model
+                .unwrap()
+                .id
+        };
+        r.set_provider_default_override(Arc::new(Source(p, "second")));
+        let inline = pick_scoped_model(&scoped, None, None, &r, true).unwrap();
+        assert_eq!(inline.model.id, "second");
+        assert!(!r.has_configured_auth(p));
+        assert_eq!(pick(Some("second")), "first");
+        r.set_runtime_api_key(p, "test");
+        let mut missing = scoped[0].clone();
+        missing.model.provider = "missing-auth".into();
+        let mixed = [missing, scoped[1].clone()];
+        let choose = |inline| {
+            pick_scoped_model(&mixed, Some("missing-auth"), Some("first"), &r, inline).unwrap()
+        };
+        assert_eq!(choose(false).model.provider, p);
+        assert_eq!(choose(true).model.provider, "missing-auth");
+        assert_eq!(pick(None), "second");
+        assert_eq!(pick(Some("first")), "first");
+        assert_eq!(
+            pick_scoped_model(&scoped[..1], None, None, &r, false)
+                .unwrap()
+                .model
+                .id,
+            "first"
+        );
+        r.set_provider_default_override(Arc::new(Source(p, "unknown")));
+        assert_eq!(pick(None), "first");
+        let a = m("anthropic", default_model_for("anthropic").unwrap());
+        let b = m("anthropic", "recommended");
+        let c = m("radius", "later");
+        r.set_provider_default_override(Arc::new(Source("radius", "later")));
+        assert_eq!(provider_pick(&[&c, &a], &r, true), Some(&a));
+        r.set_provider_default_override(Arc::new(Source("anthropic", "recommended")));
+        assert_eq!(provider_pick(&[&a, &b], &r, true), Some(&b));
+        assert_eq!(provider_pick(&[&a], &r, true), Some(&a));
+        assert!(!d.path().join("settings.json").exists());
+    }
 
     #[test]
     fn google_ai_ultra_defaults_to_helium() {

@@ -185,6 +185,7 @@ struct Inner {
     models: Vec<Model>,
     providers: HashMap<String, ProviderConfig>,
     runtime_keys: HashMap<String, String>,
+    recommended_overrides: HashMap<String, Arc<dyn pi_ai::ProviderDefaultModel>>,
     error: Option<String>,
 }
 
@@ -212,6 +213,7 @@ impl ModelRegistry {
                 models: vec![],
                 providers: HashMap::new(),
                 runtime_keys: HashMap::new(),
+                recommended_overrides: HashMap::new(),
                 error: None,
             })),
             auth,
@@ -225,6 +227,44 @@ impl ModelRegistry {
     /// Default: `~/.pi/agent/models.json`.
     pub fn create(auth: Arc<AuthStorage>) -> Self {
         Self::new(auth, Some(get_models_path()))
+    }
+
+    pub fn set_provider_default_override(&self, provider: Arc<dyn pi_ai::ProviderDefaultModel>) {
+        let Ok(id) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            provider.provider_id().to_owned()
+        })) else {
+            return;
+        };
+        let _old = self
+            .inner
+            .write()
+            .unwrap()
+            .recommended_overrides
+            .insert(id, provider);
+    }
+
+    pub fn clear_provider_default_override(&self, provider_id: &str) {
+        let _old = self
+            .inner
+            .write()
+            .unwrap()
+            .recommended_overrides
+            .remove(provider_id);
+    }
+
+    /// 不持锁调用扩展，避免回调重入造成死锁。
+    pub fn recommended_default_model_id(&self, provider: &str) -> Option<String> {
+        let source = self
+            .inner
+            .read()
+            .unwrap()
+            .recommended_overrides
+            .get(provider)
+            .cloned();
+        source
+            .as_deref()
+            .and_then(pi_ai::provider_defaults::read_recommendation)
+            .or_else(|| pi_ai::provider_defaults::recommended_default_model_id(provider))
     }
 
     pub fn auth_storage(&self) -> &Arc<AuthStorage> {
@@ -499,6 +539,38 @@ impl ModelRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn override_takes_precedence_and_falls_back_on_none_or_panic() {
+        struct Source(Option<&'static str>);
+        impl pi_ai::ProviderDefaultModel for Source {
+            fn provider_id(&self) -> &str {
+                "test-override"
+            }
+            fn default_model_id(&self) -> Option<String> {
+                assert_ne!(self.0, Some("panic"));
+                self.0.map(String::from)
+            }
+        }
+        let r = ModelRegistry::new(Arc::new(AuthStorage::in_memory(Default::default())), None);
+        pi_ai::provider_defaults::register_provider_default(Arc::new(Source(Some("base"))));
+        for (id, expected) in [
+            (Some(" ext "), "ext"),
+            (None, "base"),
+            (Some("panic"), "base"),
+        ] {
+            r.set_provider_default_override(Arc::new(Source(id)));
+            assert_eq!(
+                r.recommended_default_model_id("test-override").as_deref(),
+                Some(expected)
+            );
+        }
+        r.clear_provider_default_override("test-override");
+        assert_eq!(
+            r.recommended_default_model_id("test-override").as_deref(),
+            Some("base")
+        );
+    }
 
     #[test]
     fn provider_compat_merges_without_wiping_builtin_flags() {

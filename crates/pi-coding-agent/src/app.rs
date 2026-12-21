@@ -10,7 +10,8 @@ use crate::extensions::{loader, ExtensionRunner};
 use crate::mcp::{McpExtension, McpOptions};
 use crate::model_registry::ModelRegistry;
 use crate::model_resolver::{
-    find_initial_model, resolve_cli_model, resolve_model_scope, ScopedModel, DEFAULT_THINKING_LEVEL,
+    find_initial_model, pick_scoped_model, resolve_cli_model, resolve_model_scope, ScopedModel,
+    DEFAULT_THINKING_LEVEL,
 };
 use crate::modes::print_mode::{run_print_mode, PrintModeOptions, PrintOutput};
 use crate::session::{AgentSession, NoTools, SessionOptions};
@@ -278,21 +279,18 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
         }
         s
     };
-    if model.is_none() && !scoped.is_empty() {
-        let saved = match (settings.default_provider(), settings.default_model()) {
-            (Some(p), Some(id)) => registry.find(&p, &id),
-            _ => None,
-        };
-        let pick = saved
-            .and_then(|s| {
-                scoped
-                    .iter()
-                    .find(|sm| sm.model.provider == s.provider && sm.model.id == s.id)
-            })
-            .unwrap_or(&scoped[0]);
-        model = Some(pick.model.clone());
-        if parsed.thinking.is_none() {
-            thinking = pick.thinking_level.or(thinking);
+    if model.is_none() && parsed.model.is_none() {
+        if let Some(pick) = pick_scoped_model(
+            &scoped,
+            settings.default_provider().as_deref(),
+            settings.default_model().as_deref(),
+            &registry,
+            parsed.api_key.is_some(),
+        ) {
+            model = Some(pick.model.clone());
+            if parsed.thinking.is_none() {
+                thinking = pick.thinking_level.or(thinking);
+            }
         }
     }
     if let Some(key) = &parsed.api_key {

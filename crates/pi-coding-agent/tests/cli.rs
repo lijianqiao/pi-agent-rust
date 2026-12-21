@@ -158,9 +158,37 @@ fn stdin_and_file_args_build_the_prompt() {
 }
 
 #[test]
+fn explicit_and_restored_models_precede_scope_without_saving_defaults() {
+    let sb = Sandbox::new();
+    let session = sb.work().join("saved.jsonl");
+    let settings = sb.dir.path().join("agent/settings.json");
+    let other = pi_ai::models::models_for_provider("openai").remove(0).id;
+    let scope = format!("openai/{other}");
+    for (provider, model, explicit) in [("faux", "faux-1", false), ("openai", other.as_str(), true)]
+    {
+        let header = json!({"type":"session","version":3,"id":"saved","timestamp":"2026-12-21T00:00:00Z","cwd":sb.work()});
+        let change = json!({"type":"model_change","id":"change","parentId":null,"timestamp":"2026-12-21T00:00:00Z","provider":provider,"modelId":model});
+        std::fs::write(&session, format!("{header}\n{change}\n")).unwrap();
+        let mut args = vec!["--session", "saved.jsonl", "--models", &scope, "-p", "hi"];
+        if explicit {
+            args.extend(["--model", "faux/faux-1"]);
+        }
+        let out = sb.run(Some(json!([])), &args, None);
+        assert!(out.status.success(), "{}", s(&out.stderr));
+        assert_eq!(s(&out.stdout).trim(), "faux: hi");
+        assert!(!settings.exists());
+    }
+}
+
+#[test]
 fn errors_without_auth_or_model() {
     let sb = Sandbox::new();
-    let o = sb.run(None, &["--model", "openai/gpt-4o", "-p", "hi"], None);
+    let id = pi_ai::models::models_for_provider("openai").remove(0).id;
+    let o = sb.run(
+        None,
+        &["--model", &format!("openai/{id}"), "-p", "hi"],
+        None,
+    );
     assert_eq!(o.status.code(), Some(1));
     assert!(
         s(&o.stderr).starts_with("No API key found for openai."),
