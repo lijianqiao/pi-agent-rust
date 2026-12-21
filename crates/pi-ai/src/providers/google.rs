@@ -21,34 +21,12 @@ const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta
 /// Counter for generated tool call ids (`{name}_{ms}_{n}`).
 static TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-static GEMINI_MAJOR: Lazy<Regex> = Lazy::new(|| Regex::new(r"gemini(?:-live)?-(\d+)").unwrap());
-static GEMINI_3_PRO_FLASH: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"gemini-3(?:\.\d+)?-(?:pro|flash)").unwrap());
-static GEMMA_4: Lazy<Regex> = Lazy::new(|| Regex::new(r"gemma-?4").unwrap());
+use crate::google_compat::{self, gemini_major_version};
+pub use crate::google_compat::{
+    requires_tool_call_id_by_id as requires_tool_call_id, uses_google_thinking_level,
+};
 static BASE64_SIGNATURE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"^[A-Za-z0-9+/_-]+={0,2}$").unwrap());
-
-fn gemini_major_version(model_id: &str) -> Option<u64> {
-    let lower = model_id.to_lowercase();
-    GEMINI_MAJOR.captures(&lower)?.get(1)?.as_str().parse().ok()
-}
-
-/// Whether the model uses Gemini's discrete `thinkingLevel` instead of `thinkingBudget`.
-pub fn uses_google_thinking_level(model: &Model) -> bool {
-    let id = model.id.to_lowercase();
-    GEMINI_3_PRO_FLASH.is_match(&id)
-        || gemini_major_version(&id).unwrap_or(0) >= 4
-        || id == "gemini-flash-latest"
-        || id == "gemini-flash-lite-latest"
-        || GEMMA_4.is_match(&id)
-}
-
-/// Models that require explicit ids on function calls and responses.
-pub fn requires_tool_call_id(model_id: &str) -> bool {
-    model_id.starts_with("claude-")
-        || model_id.starts_with("gpt-oss-")
-        || gemini_major_version(model_id).is_some_and(|v| v >= 3)
-}
 
 fn supports_multimodal_function_response(model_id: &str) -> bool {
     gemini_major_version(model_id).is_none_or(|v| v >= 3)
@@ -153,7 +131,7 @@ fn inline_data(img: &ImageContent) -> Value {
 
 /// Convert the collapsed transcript to Gemini `contents`.
 fn convert_messages(model: &Model, messages: &[Message]) -> Vec<Value> {
-    let needs_id = requires_tool_call_id(&model.id);
+    let needs_id = google_compat::requires_tool_call_id(model);
     let normalize = |id: &str, _src: &AssistantMessage| -> String {
         if !needs_id {
             return id.to_string();
@@ -943,6 +921,34 @@ mod tests {
             req.body["toolConfig"],
             json!({"functionCallingConfig":{"mode":"NONE"}})
         );
+    }
+
+    #[test]
+    fn request_body_respects_compat_flags_for_unversioned_model() {
+        let mut m = model("gemini-helium");
+        m.compat = Some(json!({"thinkingConfig":"level","requiresToolCallId":true}));
+        let mut o = opts();
+        o.reasoning = Some(ThinkingLevel::High);
+        for api in [GOOGLE_GENERATIVE_AI_API, "google-vertex"] {
+            m.api = api.into();
+            let ctx = normalize_context("", &[tool()], history(&m));
+            let body = if api == GOOGLE_GENERATIVE_AI_API {
+                build_request(&m, &ctx, &o).unwrap().body
+            } else {
+                build_body(&m, &ctx, &o).unwrap()
+            };
+            let config = &body["generationConfig"]["thinkingConfig"];
+            assert_eq!(config["thinkingLevel"], "HIGH");
+            assert!(config.get("thinkingBudget").is_none());
+            assert_eq!(
+                body["contents"][1]["parts"][1]["functionCall"]["id"],
+                "call/1"
+            );
+            assert_eq!(
+                body["contents"][2]["parts"][0]["functionResponse"]["id"],
+                "call/1"
+            );
+        }
     }
 
     #[test]

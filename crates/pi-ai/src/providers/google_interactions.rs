@@ -8,7 +8,6 @@
 //! `step.delta`, `step.stop`) closed by `interaction.completed`.
 
 use super::common::*;
-use super::google::uses_google_thinking_level;
 use crate::cost::calculate_cost;
 use crate::provider::{
     finalize_payload, http_client, merge_headers, ApiProvider, StreamOptions, ToolChoice, ABORTED,
@@ -143,7 +142,6 @@ fn thinking_level(model: &Model, options: &StreamOptions) -> Option<String> {
     let level = clamped_reasoning(model, options)?;
     let mapped = model.map_thinking_level(level)?;
     // Levels map onto Google's LOW/MEDIUM/HIGH names the same way as the Gemini API.
-    let _ = uses_google_thinking_level(model);
     Some(match mapped.as_str() {
         "minimal" | "low" | "medium" | "high" => mapped,
         "xhigh" | "max" => "high".into(),

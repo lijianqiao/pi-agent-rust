@@ -256,7 +256,12 @@ impl ModelRegistry {
                     m.api = a.clone();
                 }
                 if let Some(c) = &cfg.compat {
-                    m.compat = Some(c.clone());
+                    match m.compat.as_mut() {
+                        Some(existing) if existing.is_object() && c.is_object() => {
+                            merge_json(existing, c)
+                        }
+                        _ => m.compat = Some(c.clone()),
+                    }
                 }
             }
             // Custom models replace built-ins with the same id.
@@ -494,6 +499,29 @@ impl ModelRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_compat_merges_without_wiping_builtin_flags() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("models.json");
+        std::fs::write(
+            &path,
+            r#"{"providers":{"google":{"compat":{"supportsStrictMode":false}},"openai":{"compat":{"testFlag":true}}}}"#,
+        )
+        .unwrap();
+        let registry = ModelRegistry::new(
+            Arc::new(AuthStorage::in_memory(Default::default())),
+            Some(path),
+        );
+        assert!(registry
+            .all()
+            .iter()
+            .any(|m| m.provider == "openai" && m.compat_bool("testFlag") == Some(true)));
+        let model = registry.find("google", "gemini-pro-latest").unwrap();
+        assert_eq!(model.compat_str("thinkingConfig"), Some("level"));
+        assert_eq!(model.compat_bool("requiresToolCallId"), Some(true));
+        assert_eq!(model.compat_bool("supportsStrictMode"), Some(false));
+    }
 
     #[test]
     fn models_json_custom_provider_and_auth_order() {

@@ -4,6 +4,7 @@
 
 pub mod cost;
 pub mod env_keys;
+pub mod google_compat;
 pub mod json_parse;
 pub mod models;
 pub mod overflow;

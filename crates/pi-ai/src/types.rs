@@ -585,6 +585,9 @@ impl Model {
     pub fn compat_bool(&self, key: &str) -> Option<bool> {
         self.compat.as_ref()?.get(key)?.as_bool()
     }
+    pub fn compat_str(&self, key: &str) -> Option<&str> {
+        self.compat_value(key)?.as_str()
+    }
     pub fn compat_value(&self, key: &str) -> Option<&Value> {
         self.compat.as_ref()?.get(key)
     }

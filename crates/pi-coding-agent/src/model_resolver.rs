@@ -20,7 +20,7 @@ pub const DEFAULT_MODEL_PER_PROVIDER: &[(&str, &str)] = &[
     ("deepseek", "deepseek-v4-pro"),
     ("google", "gemini-4-argon"),
     ("google-vertex", "gemini-4-argon"),
-    ("google-ai-ultra", "gemini-4-hydrogen"),
+    ("google-ai-ultra", "gemini-helium"),
     ("github-copilot", "gpt-6.1-sol"),
     ("openrouter", "moonshotai/kimi-k2.7-code"),
     ("vercel-ai-gateway", "zai/glm-5.3"),
@@ -803,6 +803,11 @@ pub fn find_initial_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn google_ai_ultra_defaults_to_helium() {
+        assert_eq!(default_model_for("google-ai-ultra"), Some("gemini-helium"));
+    }
 
     fn m(p: &str, id: &str) -> Model {
         let mut m = Model::new(id, "openai-completions", p, "http://x");

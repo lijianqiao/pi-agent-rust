@@ -143,6 +143,33 @@ mod tests {
     }
 
     #[test]
+    fn google_ai_ultra_contains_helium_and_clean_display_names() {
+        use crate::types::ThinkingLevel::*;
+        let m = get_model("google-ai-ultra", "gemini-helium").unwrap();
+        assert_eq!(
+            m.supported_thinking_levels(),
+            [Minimal, Low, Medium, High, Xhigh]
+        );
+        for id in ["gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-neon"] {
+            assert!(!get_model("google-ai-ultra", id)
+                .unwrap()
+                .name
+                .contains("4 "));
+        }
+        for m in builtin_models()
+            .iter()
+            .filter(|m| m.api.starts_with("google-"))
+        {
+            assert!(
+                matches!(m.compat_str("thinkingConfig"), Some("budget" | "level")),
+                "{}",
+                m.id
+            );
+            assert!(m.compat_bool("requiresToolCallId").is_some(), "{}", m.id);
+        }
+    }
+
+    #[test]
     fn catalog_loads() {
         assert!(
             builtin_models().len() > 100,
