@@ -2,6 +2,7 @@
 //!
 //! Rust port of `@earendil-works/pi-ai` (MIT, Earendil Inc.).
 
+pub mod constrained;
 pub mod cost;
 pub mod env_keys;
 pub mod google_compat;

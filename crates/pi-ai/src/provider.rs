@@ -223,6 +223,24 @@ pub async fn post_json(
     body: &serde_json::Value,
     options: &StreamOptions,
 ) -> Result<reqwest::Response, String> {
+    let resp = send_json(url, headers, body, options).await?;
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
+    let status = resp.status();
+    let text = bounded_body(resp, &options.cancel).await?;
+    Err(format_http_error(status.as_u16(), &text))
+}
+
+pub(crate) async fn send_json(
+    url: &str,
+    headers: reqwest::header::HeaderMap,
+    body: &serde_json::Value,
+    options: &StreamOptions,
+) -> Result<reqwest::Response, String> {
+    if options.cancel.is_cancelled() {
+        return Err(ABORTED.into());
+    }
     let mut req = provider_post(url).headers(headers).json(body);
     if let Some(t) = options.timeout {
         req = req.timeout(t);
@@ -232,12 +250,7 @@ pub async fn post_json(
         r = fut => r.map_err(|e| format!("Request failed: {e}"))?,
         _ = options.cancel.cancelled() => return Err(ABORTED.into()),
     };
-    if resp.status().is_success() {
-        return Ok(resp);
-    }
-    let status = resp.status();
-    let text = crate::provider::bounded_body(resp, &options.cancel).await?;
-    Err(format_http_error(status.as_u16(), &text))
+    Ok(resp)
 }
 
 pub(crate) async fn bounded_body(

@@ -198,6 +198,14 @@ pub struct AgentSession {
     model: Mutex<Option<Model>>,
 }
 
+impl Drop for AgentSession {
+    fn drop(&mut self) {
+        if let Ok(manager) = self.session_manager.lock() {
+            pi_ai::constrained::cleanup_session(Some(manager.session_id()));
+        }
+    }
+}
+
 impl AgentSession {
     pub fn new(o: SessionOptions) -> Result<Self, String> {
         let settings = o.settings.read();

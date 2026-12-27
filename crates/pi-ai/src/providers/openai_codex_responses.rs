@@ -493,6 +493,7 @@ pub(crate) mod tests {
         let mut m = model("https://chatgpt.com/backend-api");
         m.headers = Some(HashMap::from([("X-Model".to_string(), "1".to_string())]));
         let tool = Tool {
+            constrained_sampling: None,
             name: "bash".into(),
             description: "Run".into(),
             parameters: json!({"type":"object"}),

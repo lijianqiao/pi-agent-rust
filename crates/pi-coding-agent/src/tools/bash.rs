@@ -313,6 +313,9 @@ impl AgentTool for BashTool {
     fn description(&self) -> &str {
         &self.description
     }
+    fn constrained_sampling(&self) -> Option<pi_ai::constrained::ConstrainedSampling> {
+        Some(pi_ai::constrained::PREFER_STRICT)
+    }
     fn parameters(&self) -> Value {
         json!({
             "type": "object",

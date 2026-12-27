@@ -4,6 +4,7 @@
 //! Port of `packages/ai/src/api/anthropic-messages.ts`.
 
 use super::common::*;
+use crate::constrained::{self, StrictFallback, SCHEMA_FAILURE};
 use crate::cost::calculate_cost;
 use crate::provider::{
     base_url, finalize_payload, ApiProvider, CacheRetention, StreamOptions, ToolChoice,
@@ -200,6 +201,7 @@ pub struct AnthropicRequest {
     pub tools: Vec<Tool>,
     /// Effort recorded on the reply for later mid-conversation effort markers.
     pub provider_thinking_level: Option<String>,
+    fallback: StrictFallback,
 }
 
 /// Normalize tool call ids to Anthropic's pattern `^[a-zA-Z0-9_-]{1,64}$`.
@@ -409,6 +411,31 @@ fn insert_thinking_level_messages(
     out
 }
 
+fn unsupported_strict_keyword(key: &str, value: &Value) -> bool {
+    match key {
+        "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf"
+        | "maxItems" | "uniqueItems" | "minContains" | "maxContains" | "minProperties"
+        | "maxProperties" => true,
+        "minItems" => !matches!(value.as_u64(), Some(0 | 1)),
+        "format" => !matches!(
+            value.as_str(),
+            Some(
+                "date-time"
+                    | "time"
+                    | "date"
+                    | "duration"
+                    | "email"
+                    | "hostname"
+                    | "uri"
+                    | "ipv4"
+                    | "ipv6"
+                    | "uuid"
+            )
+        ),
+        _ => false,
+    }
+}
+
 fn convert_tools(
     tools: &[Tool],
     cc_names: bool,
@@ -558,21 +585,27 @@ pub fn build_request(
         }
     }
 
+    let mut fallback = StrictFallback::default();
     if !collapsed.tools.is_empty() {
         let tool_cc = if compat.supports_cache_control_on_tools {
             cc.as_ref()
         } else {
             None
         };
-        body.insert(
-            "tools".into(),
-            Value::Array(convert_tools(
-                &collapsed.tools,
-                cc_names,
-                compat.supports_eager_tool_input_streaming,
-                tool_cc,
-            )),
+        let mut definitions = convert_tools(
+            &collapsed.tools,
+            cc_names,
+            compat.supports_eager_tool_input_streaming,
+            tool_cc,
         );
+        fallback = StrictFallback::prepare(
+            &collapsed.tools,
+            &mut definitions,
+            model,
+            options.session_id.as_deref(),
+            Some(unsupported_strict_keyword),
+        )?;
+        body.insert("tools".into(), Value::Array(definitions));
     }
 
     if thinking_disabled {
@@ -705,6 +738,7 @@ pub fn build_request(
     }
 
     Ok(AnthropicRequest {
+        fallback,
         url: format!("{}/v1/messages", base_url(model, DEFAULT_BASE_URL)),
         headers,
         body: Value::Object(body),
@@ -725,6 +759,7 @@ fn map_stop_reason(reason: &str, details: Option<&Value>) -> Result<StopReason, 
             .filter(|s| !s.is_empty())
             .unwrap_or("The model refused to complete the request")
             .to_string()),
+        SCHEMA_FAILURE => Err(constrained::SCHEMA_ERROR.into()),
         "sensitive" => Err("Provider stopped with: sensitive".into()),
         other => Err(format!("Unhandled stop reason: {other}")),
     }
@@ -962,13 +997,43 @@ impl AnthropicProvider {
     }
 }
 
+fn strict_rejection(body: &str) -> Option<&'static str> {
+    let data: Value = serde_json::from_str(body).ok()?;
+    let error = &data["error"];
+    if error["type"] != "invalid_request_error" {
+        return None;
+    }
+    constrained::strict_tool_rejection_reason(error["message"].as_str()?)
+}
+
 async fn run(
     model: &Model,
-    req: AnthropicRequest,
+    mut req: AnthropicRequest,
     options: &StreamOptions,
     w: &mut StreamWriter,
 ) -> Result<StopReason, String> {
-    let body = finalize_payload(req.body.clone(), options);
+    use crate::provider::{bounded_body, format_http_error, merge_headers, send_json};
+    const DIAGNOSTIC: &str = "anthropic_strict_tools_fallback";
+    let session = options.session_id.as_deref();
+    let headers = merge_headers(req.headers, model, options);
+    let (resp, preferred) = loop {
+        let body = finalize_payload(req.body.clone(), options);
+        let preferred = req.fallback.sent(&body["tools"]);
+        let resp = send_json(&req.url, headers.clone(), &body, options).await?;
+        let status = resp.status().as_u16();
+        if resp.status().is_success() {
+            break (resp, preferred);
+        }
+        let text = bounded_body(resp, &options.cancel).await?;
+        if preferred && status == 400 {
+            if let Some(reason) = strict_rejection(&text) {
+                constrained::record_rejection(&mut w.partial, session, DIAGNOSTIC, reason);
+                req.fallback.restore(&mut req.body["tools"]);
+                continue;
+            }
+        }
+        return Err(format_http_error(status, &text));
+    };
     let mut state = StreamState {
         model,
         usage_model: model.clone(),
@@ -981,7 +1046,7 @@ async fn run(
         stop: None,
     };
     let mut started = false;
-    post_and_stream_sse(&req.url, req.headers.clone(), &body, model, options, |ev| {
+    drive_sse(resp, &options.cancel, &mut |ev| {
         if !started {
             started = true;
             w.start();
@@ -1013,6 +1078,9 @@ async fn run(
     .await?;
     if state.saw_start && !state.saw_stop {
         return Err("Anthropic stream ended before message_stop".into());
+    }
+    if preferred && w.partial.raw_stop_reason.as_deref() == Some(SCHEMA_FAILURE) {
+        constrained::record_rejection(&mut w.partial, session, DIAGNOSTIC, SCHEMA_FAILURE);
     }
     match state.stop {
         None => Err("Anthropic stream ended without a stop reason".into()),
@@ -1076,6 +1144,7 @@ mod tests {
 
     fn tool(name: &str) -> Tool {
         Tool {
+            constrained_sampling: None,
             name: name.into(),
             description: format!("{name} tool"),
             parameters: json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}),
@@ -1413,6 +1482,113 @@ mod tests {
             ),
             ("message_stop", json!({"type":"message_stop"})),
         ])
+    }
+
+    #[tokio::test]
+    async fn strict_schema_rejection_retries_once_and_preserves_required_tools() {
+        let server = serve_fn(|r| {
+            if r.body["tools"][0]["strict"] == true {
+                Canned::json(400, json!({"error":{"type":"invalid_request_error","message":
+                    "property 'x-order' is not supported, because it is not a JSON Schema keyword. Remove it."}}).to_string())
+            } else { Canned::sse(recorded_sse()) }
+        }).await;
+        let mut m = model();
+        m.base_url = server.base_url.clone();
+        m.compat = Some(json!({"supportsStrictTools":true}));
+        let mut read = tool("read");
+        read.parameters["required"] = json!([]);
+        read.parameters["properties"]["path"]["x-order"] = json!(1);
+        read.constrained_sampling = Some(constrained::PREFER_STRICT);
+        let mut write = tool("write");
+        write.constrained_sampling = Some(constrained::ConstrainedSampling::JsonSchema {
+            strict: constrained::StrictPreference::Require,
+        });
+        let ctx = normalize_context(
+            "",
+            &[read, write],
+            vec![Message::User(UserMessage::new("hi"))],
+        );
+        let mut o = opts();
+        o.session_id = Some("schema-unsupported".into());
+        let msg = AnthropicProvider.stream(&m, &ctx, &o).result().await;
+        assert_eq!(
+            msg.stop_reason,
+            StopReason::ToolUse,
+            "{:?}",
+            msg.error_message
+        );
+        assert_eq!(
+            msg.diagnostics[0]["details"]["reason"],
+            "strict_tool_schema_unsupported"
+        );
+        let next = AnthropicProvider.stream(&m, &ctx, &o).result().await;
+        assert!(next.diagnostics.is_empty());
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        let first = &requests[0].body["tools"];
+        assert_eq!(first[0]["input_schema"]["required"], json!(["path"]));
+        let retry = &requests[1].body["tools"];
+        assert!(retry[0].get("strict").is_none());
+        assert_eq!(retry[0]["input_schema"]["required"], json!([]));
+        assert_eq!(retry[1]["strict"], true);
+        assert_eq!(retry, &requests[2].body["tools"]);
+        constrained::cleanup_session(o.session_id.as_deref());
+    }
+
+    #[tokio::test]
+    async fn strict_rejection_without_session_cannot_loop() {
+        let server = serve(Canned::json(
+            400,
+            json!({"error":{"type":"invalid_request_error",
+            "message":"The compiled grammar is too large"}})
+            .to_string(),
+        ))
+        .await;
+        let mut m = model();
+        m.base_url = server.base_url.clone();
+        m.compat = Some(json!({"supportsStrictTools":true}));
+        let mut read = tool("read");
+        read.constrained_sampling = Some(constrained::PREFER_STRICT);
+        let ctx = normalize_context("", &[read], vec![Message::User(UserMessage::new("hi"))]);
+        let msg = AnthropicProvider.stream(&m, &ctx, &opts()).result().await;
+        assert_eq!(msg.stop_reason, StopReason::Error);
+        assert_eq!(server.requests.lock().unwrap().len(), 2);
+        assert!(!constrained::have_strict_tools_been_rejected(None));
+        assert_eq!(
+            strict_rejection(r#"{"error":{"type":"other","message":"Too many strict tools ("}}"#),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn schema_failure_is_retryable_and_marks_only_sent_preferred_tools() {
+        let server = serve(Canned::sse(sse_body(&[
+            (
+                "message_delta",
+                json!({"type":"message_delta","delta":{"stop_reason":SCHEMA_FAILURE}}),
+            ),
+            ("message_stop", json!({"type":"message_stop"})),
+        ])))
+        .await;
+        let mut m = model();
+        m.base_url = server.base_url.clone();
+        m.compat = Some(json!({"supportsStrictTools":true}));
+        let mut o = opts();
+        o.session_id = Some("enforcement-failed".into());
+        let mut read = tool("read");
+        read.constrained_sampling = Some(constrained::PREFER_STRICT);
+        let ctx = normalize_context("", &[read], vec![Message::User(UserMessage::new("hi"))]);
+        for sent in [true, false] {
+            let msg = AnthropicProvider.stream(&m, &ctx, &o).result().await;
+            assert_eq!(msg.stop_reason, StopReason::Error);
+            assert!(crate::retry::is_retryable_assistant_error(&msg));
+            assert_eq!(server.last().body["tools"][0]["strict"] == true, sent);
+            assert_eq!(!msg.diagnostics.is_empty(), sent);
+            if sent {
+                assert_eq!(msg.diagnostics[0]["details"]["reason"], SCHEMA_FAILURE);
+            }
+        }
+        constrained::cleanup_session(o.session_id.as_deref());
     }
 
     #[tokio::test]

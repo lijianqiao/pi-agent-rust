@@ -82,6 +82,9 @@ impl AgentTool for EditTool {
     fn description(&self) -> &str {
         "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes."
     }
+    fn constrained_sampling(&self) -> Option<pi_ai::constrained::ConstrainedSampling> {
+        Some(pi_ai::constrained::PREFER_STRICT)
+    }
     fn parameters(&self) -> Value {
         json!({
             "type": "object",

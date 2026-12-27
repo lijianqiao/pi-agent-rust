@@ -79,6 +79,7 @@ static RETRYABLE: Lazy<Regex> = Lazy::new(|| {
         "timed? out",
         "timeout",
         "terminated",
+        "schema_enforcement_failed",
         "websocket.?closed",
         "websocket.?error",
         "websocket.?connection.?limit.?reached",

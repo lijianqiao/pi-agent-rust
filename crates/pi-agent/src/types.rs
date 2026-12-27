@@ -273,6 +273,9 @@ pub trait AgentTool: Send + Sync {
     fn description(&self) -> &str;
     /// JSON Schema of the arguments object.
     fn parameters(&self) -> Value;
+    fn constrained_sampling(&self) -> Option<pi_ai::constrained::ConstrainedSampling> {
+        None
+    }
     /// Per-tool override of the execution mode.
     fn execution_mode(&self) -> Option<ToolExecutionMode> {
         None
@@ -296,6 +299,7 @@ pub trait AgentTool: Send + Sync {
             name: self.name().to_string(),
             description: self.description().to_string(),
             parameters: self.parameters(),
+            constrained_sampling: self.constrained_sampling(),
         }
     }
 }

@@ -42,6 +42,7 @@ fn image_limits_cover_every_vision_model() {
 
 fn tool() -> Tool {
     Tool {
+        constrained_sampling: None,
         name: "read".into(),
         description: "Read a file".into(),
         parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
@@ -100,6 +101,58 @@ fn stream_body() -> Vec<u8> {
         b.extend(encode_event(e, &p));
     }
     b
+}
+
+#[tokio::test]
+async fn validation_rejection_downgrades_preferred_tools_for_both_adapters() {
+    let _g = ENV.lock().await;
+    let server = serve_fn(|r| {
+        if r.body["toolConfig"]["tools"][0]["toolSpec"]["strict"] == true {
+            Canned::json(
+                400,
+                json!({"__type":"ValidationException","message":"Too many strict tools (21 > 20)"})
+                    .to_string(),
+            )
+        } else {
+            Canned::bytes(200, "application/vnd.amazon.eventstream", stream_body())
+        }
+    })
+    .await;
+    let mut m = model(&server.base_url, "anthropic.claude-test");
+    m.compat = Some(json!({"supportsStrictMode":true}));
+    let opts = StreamOptions {
+        api_key: Some("test".into()),
+        session_id: Some("bedrock-limit".into()),
+        ..Default::default()
+    };
+    let mut read = tool();
+    read.constrained_sampling = Some(constrained::PREFER_STRICT);
+    let ctx = normalize_context("", &[read], vec![Message::User(UserMessage::new("hi"))]);
+    let msg = BedrockProvider::new()
+        .stream(&m, &ctx, &opts)
+        .result()
+        .await;
+    assert_eq!(
+        msg.stop_reason,
+        StopReason::ToolUse,
+        "{:?}",
+        msg.error_message
+    );
+    assert_eq!(
+        msg.diagnostics[0]["details"]["reason"],
+        "strict_tool_limits_exceeded"
+    );
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    assert!(server.last().body["toolConfig"]["tools"][0]["toolSpec"]
+        .get("strict")
+        .is_none());
+    m.api = "anthropic-messages".into();
+    m.compat = Some(json!({"supportsStrictTools":true}));
+    let req = crate::providers::anthropic::build_request(&m, &ctx, &opts).unwrap();
+    assert!(req.body["tools"][0].get("strict").is_none());
+    constrained::cleanup_session(opts.session_id.as_deref());
+    let req = crate::providers::anthropic::build_request(&m, &ctx, &opts).unwrap();
+    assert_eq!(req.body["tools"][0]["strict"], true);
 }
 
 #[tokio::test]

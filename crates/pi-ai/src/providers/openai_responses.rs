@@ -1072,6 +1072,7 @@ mod tests {
 
     fn tool() -> Tool {
         Tool {
+            constrained_sampling: None,
             name: "bash".into(),
             description: "Run a command".into(),
             parameters: json!({"type":"object","properties":{"command":{"type":"string"}}}),

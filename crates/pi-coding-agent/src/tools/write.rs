@@ -29,6 +29,9 @@ impl AgentTool for WriteTool {
     fn description(&self) -> &str {
         "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories."
     }
+    fn constrained_sampling(&self) -> Option<pi_ai::constrained::ConstrainedSampling> {
+        Some(pi_ai::constrained::PREFER_STRICT)
+    }
     fn parameters(&self) -> Value {
         json!({
             "type": "object",

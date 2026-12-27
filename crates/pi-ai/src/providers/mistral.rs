@@ -673,6 +673,7 @@ mod tests {
             ..Default::default()
         };
         let tool = Tool {
+            constrained_sampling: None,
             name: "read".into(),
             description: "Read".into(),
             parameters: json!({"type":"object"}),

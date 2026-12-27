@@ -356,6 +356,7 @@ mod tests {
     fn request_body() {
         let m = model("https://r.openai.azure.com");
         let tool = Tool {
+            constrained_sampling: None,
             name: "bash".into(),
             description: "Run".into(),
             parameters: json!({"type":"object"}),

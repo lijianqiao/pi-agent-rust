@@ -149,6 +149,7 @@ pub fn collapse(context: &Context) -> Collapsed {
 /// Declaration-only copy of a tool (round-trips parameters through JSON).
 pub fn to_tool_declaration(tool: &Tool) -> Tool {
     Tool {
+        constrained_sampling: tool.constrained_sampling.clone(),
         name: tool.name.clone(),
         description: tool.description.clone(),
         parameters: tool.parameters.clone(),
@@ -156,7 +157,7 @@ pub fn to_tool_declaration(tool: &Tool) -> Tool {
 }
 
 fn declarations_equal(a: &Tool, b: &Tool) -> bool {
-    a.name == b.name && a.description == b.description && a.parameters == b.parameters
+    a == b
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -222,6 +223,7 @@ mod tests {
 
     fn tool(name: &str, desc: &str) -> Tool {
         Tool {
+            constrained_sampling: None,
             name: name.into(),
             description: desc.into(),
             parameters: json!({"type":"object"}),

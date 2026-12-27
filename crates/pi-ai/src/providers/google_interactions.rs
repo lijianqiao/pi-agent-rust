@@ -670,6 +670,7 @@ mod tests {
         let ctx = normalize_context(
             "sys",
             &[Tool {
+                constrained_sampling: None,
                 name: "read".into(),
                 description: "r".into(),
                 parameters: json!({"type": "object"}),

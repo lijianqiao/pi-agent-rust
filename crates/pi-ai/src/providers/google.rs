@@ -786,6 +786,7 @@ mod tests {
 
     fn tool() -> Tool {
         Tool {
+            constrained_sampling: None,
             name: "read".into(),
             description: "Read a file".into(),
             parameters: json!({"type":"object","properties":{"path":{"type":"string"},"mode":{"const":"text"}},"required":["path"]}),

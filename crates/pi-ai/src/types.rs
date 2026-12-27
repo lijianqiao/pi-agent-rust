@@ -274,6 +274,12 @@ pub struct Tool {
     pub description: String,
     /// JSON Schema of the arguments object.
     pub parameters: Value,
+    #[serde(
+        default,
+        deserialize_with = "crate::constrained::deserialize_optional",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub constrained_sampling: Option<crate::constrained::ConstrainedSampling>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -341,6 +347,8 @@ pub struct AssistantMessage {
     pub error_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_stop_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<Value>,
     #[serde(default)]
     pub timestamp: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -683,6 +683,7 @@ mod tests {
 
     fn tool(params: Value) -> Tool {
         Tool {
+            constrained_sampling: None,
             name: "t".into(),
             description: String::new(),
             parameters: params,

@@ -16,6 +16,7 @@ pub mod eventstream;
 pub mod sigv4;
 
 use super::common::*;
+use crate::constrained::{self, StrictFallback, SCHEMA_FAILURE};
 use crate::cost::calculate_cost;
 use crate::provider::{
     http_client, merge_headers, ApiProvider, CacheRetention, StreamOptions, ToolChoice, ABORTED,
@@ -462,6 +463,14 @@ pub fn build_body(
     context: &Context,
     options: &StreamOptions,
 ) -> Result<Value, String> {
+    build_request(model, context, options).map(|(body, _)| body)
+}
+
+fn build_request(
+    model: &Model,
+    context: &Context,
+    options: &StreamOptions,
+) -> Result<(Value, StrictFallback), String> {
     let collapsed = collapse(context);
     let retention = if options.cache_retention == CacheRetention::Short
         && env("PI_CACHE_RETENTION").as_deref() == Some("long")
@@ -513,7 +522,17 @@ pub fn build_body(
         inference.insert("temperature".into(), json!(t));
     }
     body.insert("inferenceConfig".into(), Value::Object(inference));
-    if let Some(tc) = convert_tool_config(&collapsed.tools, options.tool_choice) {
+    let mut fallback = StrictFallback::default();
+    if let Some(mut tc) = convert_tool_config(&collapsed.tools, options.tool_choice) {
+        if let Some(definitions) = tc["tools"].as_array_mut() {
+            fallback = StrictFallback::prepare(
+                &collapsed.tools,
+                definitions,
+                model,
+                options.session_id.as_deref(),
+                None,
+            )?;
+        }
         body.insert("toolConfig".into(), tc);
     }
     if let Some(f) = additional_fields(model, reasoning, budgets.as_ref()) {
@@ -529,7 +548,7 @@ pub fn build_body(
             body.insert("requestMetadata".into(), Value::Object(tags));
         }
     }
-    Ok(Value::Object(body))
+    Ok((Value::Object(body), fallback))
 }
 
 // ---------------------------------------------------------------------------
@@ -772,6 +791,7 @@ fn map_stop_reason(reason: &str) -> Result<StopReason, String> {
         "end_turn" | "stop_sequence" => Ok(StopReason::Stop),
         "max_tokens" | "model_context_window_exceeded" => Ok(StopReason::Length),
         "tool_use" => Ok(StopReason::ToolUse),
+        SCHEMA_FAILURE => Err(constrained::SCHEMA_ERROR.into()),
         "" => Err("An unknown error occurred".into()),
         other => Err(format!("Provider stopped with: {other}")),
     }
@@ -896,6 +916,7 @@ impl State<'_> {
             }
             "messageStop" => {
                 let reason = p["stopReason"].as_str().unwrap_or("");
+                w.partial.raw_stop_reason = Some(reason.to_owned());
                 self.stop = Some(map_stop_reason(reason));
             }
             "metadata" => {
@@ -936,13 +957,11 @@ pub fn encode_model_id(id: &str) -> String {
         .collect()
 }
 
-async fn run(
+async fn send(
     model: &Model,
-    body: Value,
+    body: &Value,
     options: &StreamOptions,
-    w: &mut StreamWriter,
-) -> Result<StopReason, String> {
-    use futures::StreamExt;
+) -> Result<reqwest::Response, String> {
     if options.cancel.is_cancelled() {
         return Err(ABORTED.into());
     }
@@ -951,7 +970,7 @@ async fn run(
         "{endpoint}/model/{}/converse-stream",
         encode_model_id(&model.id)
     );
-    let payload = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+    let payload = serde_json::to_vec(body).map_err(|e| e.to_string())?;
     let auth = resolve_auth(options).await?;
     // Caller headers first; `authorization` and `host` stay ours.
     let mut headers: Vec<(String, String)> = merge_headers(
@@ -1003,7 +1022,25 @@ async fn run(
         r = req.send() => r.map_err(|e| format!("Request failed: {e}"))?,
         _ = options.cancel.cancelled() => return Err(ABORTED.into()),
     };
-    if !resp.status().is_success() {
+    Ok(resp)
+}
+
+async fn run(
+    model: &Model,
+    (mut body, mut fallback): (Value, StrictFallback),
+    options: &StreamOptions,
+    w: &mut StreamWriter,
+) -> Result<StopReason, String> {
+    use futures::StreamExt;
+    const DIAGNOSTIC: &str = "bedrock_strict_tools_fallback";
+    let session = options.session_id.as_deref();
+    let (resp, preferred) = loop {
+        let payload = crate::provider::finalize_payload(body.clone(), options);
+        let preferred = fallback.sent(&payload["toolConfig"]["tools"]);
+        let resp = send(model, &payload, options).await?;
+        if resp.status().is_success() {
+            break (resp, preferred);
+        }
         let status = resp.status().as_u16();
         let error_type = resp
             .headers()
@@ -1011,8 +1048,12 @@ async fn run(
             .and_then(|v| v.to_str().ok())
             .map(|v| v.split(':').next().unwrap_or(v).to_string());
         let text = crate::provider::bounded_body(resp, &options.cancel).await?;
-        let message = serde_json::from_str::<Value>(&text)
-            .ok()
+        let data = serde_json::from_str::<Value>(&text).ok();
+        let error_type = error_type
+            .as_deref()
+            .or_else(|| data.as_ref()?["__type"].as_str()?.rsplit('#').next());
+        let message = data
+            .as_ref()
             .and_then(|v| {
                 v.get("message")
                     .or(v.get("Message"))
@@ -1020,8 +1061,15 @@ async fn run(
                     .map(String::from)
             })
             .unwrap_or_else(|| format!("{status}: {}", text.trim()));
-        return Err(format_error(error_type.as_deref(), &message));
-    }
+        if preferred && status == 400 && error_type == Some("ValidationException") {
+            if let Some(reason) = constrained::strict_tool_rejection_reason(&message) {
+                constrained::record_rejection(&mut w.partial, session, DIAGNOSTIC, reason);
+                fallback.restore(&mut body["toolConfig"]["tools"]);
+                continue;
+            }
+        }
+        return Err(format_error(error_type, &message));
+    };
     let mut state = State {
         model,
         open: None,
@@ -1065,6 +1113,9 @@ async fn run(
     if state.open.is_some() {
         state.close(w);
     }
+    if preferred && w.partial.raw_stop_reason.as_deref() == Some(SCHEMA_FAILURE) {
+        constrained::record_rejection(&mut w.partial, session, DIAGNOSTIC, SCHEMA_FAILURE);
+    }
     match state.stop {
         None => Err("Bedrock stream ended without a stop reason".into()),
         Some(r) => r,
@@ -1087,8 +1138,8 @@ impl ApiProvider for BedrockProvider {
     }
 
     fn stream(&self, model: &Model, context: &Context, options: &StreamOptions) -> AssistantStream {
-        let body = match build_body(model, context, options) {
-            Ok(b) => crate::provider::finalize_payload(b, options),
+        let body = match build_request(model, context, options) {
+            Ok(b) => b,
             Err(e) => return AssistantStream::error(model, e),
         };
         let (mut w, stream) = AssistantStream::channel(model);

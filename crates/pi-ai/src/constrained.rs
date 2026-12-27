@@ -1,6 +1,6 @@
 //! Constrained sampling for tool calls.
 //!
-//! Port of `packages/ai/src/api/constrained-sampling.ts` and `strict-tool-limits.ts`.
+//! Port of `packages/ai/src/api/constrained-sampling.ts` and `strict-tool-rejections.ts`.
 //!
 //! A [`Tool`] can ask the provider to constrain the model's arguments:
 //! - `json_schema` with `strict: "prefer" | "require"`: send the tool in the provider's strict
@@ -49,7 +49,9 @@ where
     let v = Value::deserialize(d)?;
     match v {
         Value::Null | Value::Bool(false) => Ok(None),
-        other => serde_json::from_value(other).map(Some).map_err(serde::de::Error::custom),
+        other => serde_json::from_value(other)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
     }
 }
 
@@ -84,17 +86,28 @@ fn types_of(schema: &Map<String, Value>) -> Vec<&str> {
 }
 
 fn is_structured(schema: &Value) -> bool {
-    let Some(o) = schema.as_object() else { return false };
+    let Some(o) = schema.as_object() else {
+        return false;
+    };
     let t = types_of(o);
-    t.contains(&"object") || t.contains(&"array") || o.contains_key("properties") || o.contains_key("items")
+    t.contains(&"object")
+        || t.contains(&"array")
+        || o.contains_key("properties")
+        || o.contains_key("items")
 }
 
 fn allows_null(schema: &Value) -> bool {
-    let Some(o) = schema.as_object() else { return false };
+    let Some(o) = schema.as_object() else {
+        return false;
+    };
     if types_of(o).contains(&"null") {
         return true;
     }
-    if o.get("const") == Some(&Value::Null) || o.get("enum").and_then(Value::as_array).is_some_and(|e| e.contains(&Value::Null)) {
+    if o.get("const") == Some(&Value::Null)
+        || o.get("enum")
+            .and_then(Value::as_array)
+            .is_some_and(|e| e.contains(&Value::Null))
+    {
         return true;
     }
     o.get("anyOf")
@@ -102,7 +115,10 @@ fn allows_null(schema: &Value) -> bool {
         .is_some_and(|a| a.iter().any(allows_null))
 }
 
-fn make_node_strict(schema: &mut Value, unsupported: Option<UnsupportedKeyword>) -> Result<(), String> {
+fn make_node_strict(
+    schema: &mut Value,
+    unsupported: Option<UnsupportedKeyword>,
+) -> Result<(), String> {
     let Some(o) = schema.as_object_mut() else {
         return Err("boolean schemas are unsupported".into());
     };
@@ -183,7 +199,10 @@ fn make_node_strict(schema: &mut Value, unsupported: Option<UnsupportedKeyword>)
 }
 
 /// Convert a tool schema to the strict subset providers expect, or say why it cannot be.
-pub fn make_strict_json_schema(schema: &Value, unsupported: Option<UnsupportedKeyword>) -> Result<Value, String> {
+pub fn make_strict_json_schema(
+    schema: &Value,
+    unsupported: Option<UnsupportedKeyword>,
+) -> Result<Value, String> {
     let mut cloned = schema.clone();
     if !cloned.is_object() {
         return Err("root schema must have type object".into());
@@ -199,7 +218,9 @@ pub fn make_strict_json_schema(schema: &Value, unsupported: Option<UnsupportedKe
 pub fn prefers_strict(tool: &Tool) -> bool {
     matches!(
         tool.constrained_sampling,
-        Some(ConstrainedSampling::JsonSchema { strict: StrictPreference::Prefer })
+        Some(ConstrainedSampling::JsonSchema {
+            strict: StrictPreference::Prefer
+        })
     )
 }
 
@@ -210,12 +231,20 @@ pub fn resolve_json_schema_strict(
     supports_strict: bool,
     unsupported: Option<UnsupportedKeyword>,
 ) -> Result<Option<bool>, String> {
+    strict_schema(tool, supports_strict, unsupported).map(|schema| schema.map(|_| true))
+}
+
+fn strict_schema(
+    tool: &Tool,
+    supports_strict: bool,
+    unsupported: Option<UnsupportedKeyword>,
+) -> Result<Option<Value>, String> {
     let Some(ConstrainedSampling::JsonSchema { strict }) = &tool.constrained_sampling else {
         return Ok(None);
     };
     if supports_strict {
         return match make_strict_json_schema(&tool.parameters, unsupported) {
-            Ok(_) => Ok(Some(true)),
+            Ok(schema) => Ok(Some(schema)),
             Err(e) if *strict == StrictPreference::Require => Err(format!(
                 "Tool \"{}\" requires JSON-schema constrained sampling, but {e}.",
                 tool.name
@@ -258,20 +287,32 @@ fn infer_grammar_input_property(tool: &Tool) -> Result<String, String> {
         return Err("grammar constrained sampling requires an object parameter schema".into());
     }
     let required = s.get("required").and_then(Value::as_array);
-    let Some(prop) = required.filter(|r| r.len() == 1).and_then(|r| r[0].as_str()) else {
-        return Err("grammar constrained sampling requires exactly one required string property".into());
+    let Some(prop) = required
+        .filter(|r| r.len() == 1)
+        .and_then(|r| r[0].as_str())
+    else {
+        return Err(
+            "grammar constrained sampling requires exactly one required string property".into(),
+        );
     };
     let Some(def) = s.get("properties").and_then(|p| p.get(prop)) else {
-        return Err(format!("grammar constrained sampling requires a properties entry for {prop}"));
+        return Err(format!(
+            "grammar constrained sampling requires a properties entry for {prop}"
+        ));
     };
     if def.get("type").and_then(Value::as_str) != Some("string") {
-        return Err(format!("grammar constrained sampling property {prop} must have type string"));
+        return Err(format!(
+            "grammar constrained sampling property {prop} must have type string"
+        ));
     }
     Ok(prop.to_string())
 }
 
 /// The grammar to send for a grammar tool, when the provider takes OpenAI grammar tools.
-pub fn resolve_grammar(tool: &Tool, supports_grammar_tools: bool) -> Result<Option<GrammarSampling>, String> {
+pub fn resolve_grammar(
+    tool: &Tool,
+    supports_grammar_tools: bool,
+) -> Result<Option<GrammarSampling>, String> {
     let Some(ConstrainedSampling::Grammar { variants }) = &tool.constrained_sampling else {
         return Ok(None);
     };
@@ -289,13 +330,24 @@ pub fn resolve_grammar(tool: &Tool, supports_grammar_tools: bool) -> Result<Opti
             ))
         }
     };
-    let input_property = infer_grammar_input_property(tool)
-        .map_err(|e| format!("Tool \"{}\" cannot use grammar constrained sampling: {e}.", tool.name))?;
-    Ok(Some(GrammarSampling { format, definition, input_property }))
+    let input_property = infer_grammar_input_property(tool).map_err(|e| {
+        format!(
+            "Tool \"{}\" cannot use grammar constrained sampling: {e}.",
+            tool.name
+        )
+    })?;
+    Ok(Some(GrammarSampling {
+        format,
+        definition,
+        input_property,
+    }))
 }
 
 /// Grammar tool name -> its input property, for turning custom tool input back into arguments.
-pub fn grammar_input_properties(tools: &[Tool], supports_grammar_tools: bool) -> HashMap<String, String> {
+pub fn grammar_input_properties(
+    tools: &[Tool],
+    supports_grammar_tools: bool,
+) -> HashMap<String, String> {
     tools
         .iter()
         .filter_map(|t| {
@@ -317,34 +369,127 @@ const STRICT_TOOL_LIMIT_ERROR_MESSAGES: [&str; 3] = [
     "Schemas contains too many parameters with union types (",
 ];
 
-/// Whether an error says the request's strict tools exceed Claude's limits.
-pub fn is_strict_tool_limit_error(message: &str) -> bool {
-    STRICT_TOOL_LIMIT_ERROR_MESSAGES.iter().any(|m| message.contains(m))
+pub const PREFER_STRICT: ConstrainedSampling = ConstrainedSampling::JsonSchema {
+    strict: StrictPreference::Prefer,
+};
+pub(crate) const SCHEMA_FAILURE: &str = "schema_enforcement_failed";
+pub(crate) const SCHEMA_ERROR: &str =
+    "Claude 输出未匹配严格模式的结构约束 (schema_enforcement_failed)，可以重试";
+
+pub fn strict_tool_rejection_reason(message: &str) -> Option<&'static str> {
+    if STRICT_TOOL_LIMIT_ERROR_MESSAGES
+        .iter()
+        .any(|m| message.contains(m))
+    {
+        Some("strict_tool_limits_exceeded")
+    } else if message.contains("is not supported, because it is not a JSON Schema keyword") {
+        Some("strict_tool_schema_unsupported")
+    } else if message == SCHEMA_FAILURE {
+        Some(SCHEMA_FAILURE)
+    } else {
+        None
+    }
 }
 
-const MAX_SESSIONS_OVER_LIMITS: usize = 10_000;
-static OVER_LIMITS: Lazy<Mutex<VecDeque<String>>> = Lazy::new(|| Mutex::new(VecDeque::new()));
+/// 只保留实际启用了 prefer 的原始定义，回退时不改 require 工具。
+#[derive(Clone, Default)]
+pub(crate) struct StrictFallback(Vec<(usize, Value)>);
+
+impl StrictFallback {
+    pub fn prepare(
+        tools: &[Tool],
+        definitions: &mut [Value],
+        model: &crate::Model,
+        session: Option<&str>,
+        unsupported: Option<UnsupportedKeyword>,
+    ) -> Result<Self, String> {
+        let bedrock = model.api == crate::providers::bedrock::BEDROCK_API;
+        let supported = model.compat_bool(if bedrock {
+            "supportsStrictMode"
+        } else {
+            "supportsStrictTools"
+        }) == Some(true);
+        let rejected = have_strict_tools_been_rejected(session);
+        let mut originals = vec![];
+        for (i, (tool, def)) in tools.iter().zip(definitions).enumerate() {
+            let prefer = prefers_strict(tool);
+            if prefer && rejected {
+                continue;
+            }
+            let Some(schema) = strict_schema(tool, supported, unsupported)? else {
+                continue;
+            };
+            if prefer {
+                originals.push((i, def.clone()));
+            }
+            if bedrock {
+                def["toolSpec"]["strict"] = json!(true);
+                def["toolSpec"]["inputSchema"]["json"] = schema;
+            } else {
+                def["strict"] = json!(true);
+                def["input_schema"] = schema;
+            }
+        }
+        Ok(Self(originals))
+    }
+
+    pub fn sent(&self, definitions: &Value) -> bool {
+        self.0.iter().any(|(i, def)| {
+            let sent = &definitions[*i];
+            (sent["strict"] == true && sent["name"] == def["name"])
+                || (sent["toolSpec"]["strict"] == true
+                    && sent["toolSpec"]["name"] == def["toolSpec"]["name"])
+        })
+    }
+
+    pub fn restore(&mut self, definitions: &mut Value) {
+        for (i, original) in self.0.drain(..) {
+            definitions[i] = original;
+        }
+    }
+}
+
+pub(crate) fn record_rejection(
+    output: &mut crate::AssistantMessage,
+    session: Option<&str>,
+    kind: &str,
+    reason: &str,
+) {
+    mark_strict_tools_rejected(session);
+    output
+        .diagnostics
+        .push(json!({"type":kind,"timestamp":crate::now_ms(),"details":{"reason":reason}}));
+}
+
+const MAX_SESSIONS_REJECTED: usize = 10_000;
+static REJECTED: Lazy<Mutex<VecDeque<String>>> = Lazy::new(|| Mutex::new(VecDeque::new()));
 
 /// Remember that a session's strict tools were rejected, so its later requests send "prefer"
 /// tools non-strict right away (trying again would repeat the rejection and miss the cache).
-pub fn mark_strict_tool_limits_exceeded(session_id: Option<&str>) {
+pub fn mark_strict_tools_rejected(session_id: Option<&str>) {
     let Some(id) = session_id else { return };
-    let mut set = OVER_LIMITS.lock().unwrap();
+    let mut set = REJECTED.lock().unwrap_or_else(|e| e.into_inner());
     if !set.iter().any(|s| s == id) {
         set.push_back(id.to_string());
-        if set.len() > MAX_SESSIONS_OVER_LIMITS {
+        if set.len() > MAX_SESSIONS_REJECTED {
             set.pop_front();
         }
     }
 }
 
-pub fn has_exceeded_strict_tool_limits(session_id: Option<&str>) -> bool {
-    session_id.is_some_and(|id| OVER_LIMITS.lock().unwrap().iter().any(|s| s == id))
+pub fn have_strict_tools_been_rejected(session_id: Option<&str>) -> bool {
+    session_id.is_some_and(|id| {
+        REJECTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|s| s == id)
+    })
 }
 
 /// Forget a session (called when a session ends), or every session with `None`.
 pub fn cleanup_session(session_id: Option<&str>) {
-    let mut set = OVER_LIMITS.lock().unwrap();
+    let mut set = REJECTED.lock().unwrap_or_else(|e| e.into_inner());
     match session_id {
         Some(id) => set.retain(|s| s != id),
         None => set.clear(),
@@ -356,11 +501,20 @@ mod tests {
     use super::*;
 
     fn tool(params: Value, c: Option<ConstrainedSampling>) -> Tool {
-        Tool { name: "t".into(), description: String::new(), parameters: params, constrained_sampling: c }
+        Tool {
+            name: "t".into(),
+            description: String::new(),
+            parameters: params,
+            constrained_sampling: c,
+        }
     }
 
-    const PREFER: Option<ConstrainedSampling> = Some(ConstrainedSampling::JsonSchema { strict: StrictPreference::Prefer });
-    const REQUIRE: Option<ConstrainedSampling> = Some(ConstrainedSampling::JsonSchema { strict: StrictPreference::Require });
+    const PREFER: Option<ConstrainedSampling> = Some(ConstrainedSampling::JsonSchema {
+        strict: StrictPreference::Prefer,
+    });
+    const REQUIRE: Option<ConstrainedSampling> = Some(ConstrainedSampling::JsonSchema {
+        strict: StrictPreference::Require,
+    });
 
     #[test]
     fn strict_rewrite_makes_optional_properties_nullable() {
@@ -375,39 +529,80 @@ mod tests {
             "required": ["path", "edits"]
         });
         let strict = make_strict_json_schema(&schema, None).unwrap();
-        assert_eq!(strict["required"], json!(["path", "limit", "mode", "edits"]));
+        assert_eq!(
+            strict["required"],
+            json!(["path", "limit", "mode", "edits"])
+        );
         assert_eq!(strict["additionalProperties"], false);
-        assert_eq!(strict["properties"]["limit"], json!({"anyOf": [{"type": "number"}, {"type": "null"}]}));
+        assert_eq!(
+            strict["properties"]["limit"],
+            json!({"anyOf": [{"type": "number"}, {"type": "null"}]})
+        );
         assert_eq!(strict["properties"]["mode"], schema["properties"]["mode"]);
-        assert_eq!(strict["properties"]["edits"]["items"]["additionalProperties"], false);
+        assert_eq!(
+            strict["properties"]["edits"]["items"]["additionalProperties"],
+            false
+        );
     }
 
     #[test]
     fn prefer_falls_back_and_require_fails() {
         let bad = json!({"type": "object", "properties": {"x": {"oneOf": [{"type": "string"}]}}});
-        assert_eq!(resolve_json_schema_strict(&tool(bad.clone(), PREFER), true, None), Ok(None));
-        assert!(resolve_json_schema_strict(&tool(bad, REQUIRE), true, None).unwrap_err().contains("oneOf schemas are unsupported"));
+        assert_eq!(
+            resolve_json_schema_strict(&tool(bad.clone(), PREFER), true, None),
+            Ok(None)
+        );
+        assert!(resolve_json_schema_strict(&tool(bad, REQUIRE), true, None)
+            .unwrap_err()
+            .contains("oneOf schemas are unsupported"));
         let ok = json!({"type": "object", "properties": {"x": {"type": "string"}}});
-        assert_eq!(resolve_json_schema_strict(&tool(ok.clone(), PREFER), true, None), Ok(Some(true)));
-        assert_eq!(resolve_json_schema_strict(&tool(ok.clone(), PREFER), false, None), Ok(None));
-        assert!(resolve_json_schema_strict(&tool(ok.clone(), REQUIRE), false, None).unwrap_err().contains("strict tools are unsupported"));
-        assert_eq!(resolve_json_schema_strict(&tool(ok, None), true, None), Ok(None));
+        assert_eq!(
+            resolve_json_schema_strict(&tool(ok.clone(), PREFER), true, None),
+            Ok(Some(true))
+        );
+        assert_eq!(
+            resolve_json_schema_strict(&tool(ok.clone(), PREFER), false, None),
+            Ok(None)
+        );
+        assert!(
+            resolve_json_schema_strict(&tool(ok.clone(), REQUIRE), false, None)
+                .unwrap_err()
+                .contains("strict tools are unsupported")
+        );
+        assert_eq!(
+            resolve_json_schema_strict(&tool(ok, None), true, None),
+            Ok(None)
+        );
         let check: UnsupportedKeyword = |k, _| k == "minimum";
         let min = json!({"type": "object", "properties": {"n": {"type": "number", "minimum": 1}}});
-        assert_eq!(resolve_json_schema_strict(&tool(min, PREFER), true, Some(check)), Ok(None));
+        assert_eq!(
+            resolve_json_schema_strict(&tool(min, PREFER), true, Some(check)),
+            Ok(None)
+        );
     }
 
     #[test]
     fn grammar_tools_and_serde() {
         let params = json!({"type": "object", "properties": {"source": {"type": "string"}}, "required": ["source"]});
-        let g = Some(ConstrainedSampling::Grammar { variants: GrammarVariants { openai_lark: Some("start: /.+/".into()), openai_regex: None } });
+        let g = Some(ConstrainedSampling::Grammar {
+            variants: GrammarVariants {
+                openai_lark: Some("start: /.+/".into()),
+                openai_regex: None,
+            },
+        });
         let t = tool(params, g);
         assert_eq!(resolve_grammar(&t, false), Ok(None));
         let r = resolve_grammar(&t, true).unwrap().unwrap();
         assert_eq!((r.format, r.input_property.as_str()), ("lark", "source"));
         let v = serde_json::to_value(&t).unwrap();
-        assert_eq!(v["constrainedSampling"], json!({"type": "grammar", "variants": {"openai_lark": "start: /.+/"}}));
-        let back: Tool = serde_json::from_value(json!({"name": "a", "description": "", "parameters": {}, "constrainedSampling": false})).unwrap();
+        assert_eq!(
+            v["constrainedSampling"],
+            json!({"type": "grammar", "variants": {"openai_lark": "start: /.+/"}})
+        );
+        let back: Tool = serde_json::from_value(
+            json!({"name": "a", "description": "", "parameters": {}, "constrainedSampling": false}),
+        )
+        .unwrap();
         assert_eq!(back.constrained_sampling, None);
         let back: Tool = serde_json::from_value(json!({"name": "a", "description": "", "parameters": {}, "constrainedSampling": {"type": "json_schema", "strict": "prefer"}})).unwrap();
         assert!(prefers_strict(&back));
@@ -415,10 +610,18 @@ mod tests {
 
     #[test]
     fn strict_limit_sessions() {
-        assert!(is_strict_tool_limit_error("Too many strict tools (21 > 20)"));
-        mark_strict_tool_limits_exceeded(Some("s-limits"));
-        assert!(has_exceeded_strict_tool_limits(Some("s-limits")));
+        assert_eq!(
+            strict_tool_rejection_reason("Too many strict tools (21 > 20)"),
+            Some("strict_tool_limits_exceeded")
+        );
+        assert_eq!(strict_tool_rejection_reason("Invalid tool schema"), None);
+        assert_eq!(
+            strict_tool_rejection_reason(SCHEMA_FAILURE),
+            Some(SCHEMA_FAILURE)
+        );
+        mark_strict_tools_rejected(Some("s-limits"));
+        assert!(have_strict_tools_been_rejected(Some("s-limits")));
         cleanup_session(Some("s-limits"));
-        assert!(!has_exceeded_strict_tool_limits(Some("s-limits")));
+        assert!(!have_strict_tools_been_rejected(Some("s-limits")));
     }
 }
