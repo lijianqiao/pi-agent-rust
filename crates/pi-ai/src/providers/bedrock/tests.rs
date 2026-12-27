@@ -26,6 +26,20 @@ fn claude_56_regional_aliases_use_adaptive_effort() {
     }
 }
 
+#[test]
+fn image_limits_cover_every_vision_model() {
+    let models = crate::models::models_for_provider("amazon-bedrock");
+    let mut vision = models.iter().filter(|m| m.supports_images()).peekable();
+    assert!(vision.peek().is_some());
+    for m in vision {
+        let limit = m
+            .input_limits
+            .as_ref()
+            .and_then(|v| v.pointer("/images/maxPerMessage"));
+        assert_eq!(limit, Some(&json!(20)), "{}", m.id);
+    }
+}
+
 fn tool() -> Tool {
     Tool {
         name: "read".into(),
