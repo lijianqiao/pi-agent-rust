@@ -192,7 +192,7 @@ fn choose(term: &mut impl Terminal, confirm: bool) -> Option<bool> {
         else {
             return None;
         };
-        if key.matches_any(&["escape", "ctrl+c", "ctrl+d"]) {
+        if key.is_paste() || key.matches_any(&["escape", "ctrl+c", "ctrl+d"]) {
             return None;
         }
         if key.matches("enter") {
@@ -230,7 +230,9 @@ fn prompt(term: &mut impl Terminal, exe: &Path) -> Result<Option<Option<Plan>>> 
     if !all {
         return Ok(Some(None));
     }
-    while term.poll_event(None).is_some() {}
+    if term.poll_event(None).is_some() {
+        return Ok(None);
+    }
     let home = dirs::home_dir()
         .filter(|p| p.is_absolute() && p.parent().is_some())
         .context("Cannot verify home directory")?;
@@ -259,13 +261,25 @@ fn prompt(term: &mut impl Terminal, exe: &Path) -> Result<Option<Option<Plan>>> 
         term.write(&format!("  - {label}\r\n"))
     }
     term.write("Kept     Project files, shared and custom locations\r\n");
+    for name in [
+        "PI_RS_AGENT_DIR",
+        "PI_CODING_AGENT_DIR",
+        "PI_RS_SESSION_DIR",
+        "PI_CODING_AGENT_SESSION_DIR",
+    ] {
+        if let Some(path) = std::env::var_os(name).filter(|v| !v.is_empty()) {
+            term.write(&format!("  - {name} (external files only) {path:?}\r\n"))
+        }
+    }
     for p in plan.kept.iter().take(6) {
         term.write(&format!("  - {p:?}\r\n"))
     }
     if plan.kept.len() > 6 {
         term.write(&format!("  + {} more kept\r\n", plan.kept.len() - 6))
     }
-    while term.poll_event(None).is_some() {}
+    if term.poll_event(None).is_some() {
+        return Ok(None);
+    }
     term.write("This cannot be undone. Continue? [y/N] ");
     if choose(term, true).is_none() {
         return Ok(None);
@@ -347,6 +361,11 @@ fn remove_program(exe: &Path, digest: &str) -> Result<()> {
         .env("PI_PENDING_FILE",&pending).env("PI_PARENT_PID",std::process::id().to_string())
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     if let Err(e) = child {
+        ensure!(
+            !exe.try_exists()?,
+            "Program path changed. Backup kept at {}",
+            pending.display()
+        );
         fs::rename(&pending, exe)?;
         anyhow::bail!("Could not schedule removal: {e}")
     }

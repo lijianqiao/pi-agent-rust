@@ -654,10 +654,11 @@ fn replace_executable(exe_path: &Path, staged: NamedTempFile) -> Result<()> {
             .to_owned();
         name.push(format!(".pi-rs-update.{}.old", uuid::Uuid::new_v4()));
         let backup = exe_path.with_file_name(name);
+        let original = same_file::Handle::from_path(exe_path)?;
         std::fs::rename(exe_path, &backup).context("无法为当前程序创建更新备份")?;
         if let Err(err) = staged.persist_noclobber(exe_path) {
             ensure!(
-                !exe_path.try_exists()?,
+                !exe_path.try_exists()? && same_file::Handle::from_path(&backup)? == original,
                 "Installation target changed. Backup kept at {}",
                 backup.display()
             );
