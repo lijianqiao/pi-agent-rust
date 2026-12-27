@@ -200,6 +200,28 @@ fn theme_by_name(name: Option<&str>) -> std::sync::Arc<Theme> {
     }
 }
 
+fn write_export_html(source: &Path, output: &Path, html: &str) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+    let check = || match output.symlink_metadata() {
+        Ok(meta) if !meta.is_file() || same_file::is_same_file(source, output)? => Err(
+            Error::other("Cannot overwrite the session or a linked output file"),
+        ),
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    };
+    let existed = check()?;
+    let mut tmp = tempfile::NamedTempFile::new_in(output.parent().unwrap_or(Path::new(".")))?;
+    tmp.write_all(html.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    if existed && check()? {
+        tmp.persist(output)?;
+    } else {
+        tmp.persist_noclobber(output)?;
+    }
+    Ok(())
+}
+
 fn default_output(input: &Path) -> PathBuf {
     let stem = input
         .file_name()
@@ -230,7 +252,7 @@ pub fn export_session_to_html(
     let out = output_path
         .map(|p| PathBuf::from(normalize_path(p)))
         .unwrap_or_else(|| default_output(&file));
-    std::fs::write(&out, html).map_err(|e| e.to_string())?;
+    write_export_html(&file, &out, &html).map_err(|e| e.to_string())?;
     Ok(out)
 }
 
@@ -249,7 +271,7 @@ pub fn export_from_file(
     let out = output_path
         .map(|p| PathBuf::from(normalize_path(p)))
         .unwrap_or_else(|| default_output(&path));
-    std::fs::write(&out, html).map_err(|e| e.to_string())?;
+    write_export_html(&path, &out, &html).map_err(|e| e.to_string())?;
     Ok(out)
 }
 
@@ -283,4 +305,18 @@ mod tests {
         // The viewer script survives untouched (it contains `$$` sequences).
         assert!(html.contains(TEMPLATE_JS));
     }
+}
+
+#[test]
+fn export_protects_source_and_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("s");
+    let dst = dir.path().join("out");
+    std::fs::write(&src, "session").unwrap();
+    std::fs::hard_link(&src, &dst).unwrap();
+    for p in [&src, &dst] {
+        assert!(write_export_html(&src, p, "bad").is_err());
+    }
+    assert_eq!(std::fs::read(&src).unwrap(), b"session");
+    write_export_html(&src, &dir.path().join("new"), "ok").unwrap();
 }
