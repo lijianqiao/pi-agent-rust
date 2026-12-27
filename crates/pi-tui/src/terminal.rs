@@ -337,6 +337,8 @@ impl ProcessTerminal {
                         rx,
                         #[cfg(windows)]
                         maintain,
+                        #[cfg(not(unix))]
+                        std::thread::park_timeout,
                     )
                 })?,
         );
@@ -375,6 +377,7 @@ fn input_loop(
     escape_timeout: Duration,
     #[cfg(windows)] rx: Receiver<Vec<u8>>,
     #[cfg(windows)] mut maintain: impl FnMut(),
+    #[cfg(not(unix))] mut park: impl FnMut(Duration),
 ) {
     let mut buffer = StdinBuffer::with_timeouts(
         crate::stdin_buffer::DEFAULT_SEQUENCE_TIMEOUT,
@@ -434,7 +437,7 @@ fn input_loop(
         #[cfg(not(unix))]
         let chunk: Option<Vec<u8>> = {
             if disconnected {
-                std::thread::park_timeout(Duration::from_millis(100));
+                park(Duration::from_millis(100));
                 None
             } else {
                 match rx.recv_timeout(wait) {
@@ -1079,23 +1082,32 @@ mod tests {
                 tx.send(vec![27]).unwrap();
             }
             drop(tx);
-            let t = std::thread::spawn(move || {
-                let mut polls = 0;
-                input_loop(shared, Duration::from_secs(5), rx, || polls += 1);
-                polls
-            });
+            let mut polls = 0;
+            let mut waits = Vec::new();
+            let expected = if partial { 3 } else { 2 };
+            input_loop(
+                shared.clone(),
+                Duration::from_secs(5),
+                rx,
+                || {
+                    polls += 1;
+                    assert!(polls <= expected, "disconnected reader is busy spinning");
+                },
+                |delay| {
+                    waits.push(delay);
+                    shared.stop.store(true, Ordering::SeqCst);
+                },
+            );
+            assert_eq!(polls, expected);
+            // 旧测试对唤醒时间的要求如下：
+            // 调度繁忙时留有余量，仍须明显短于 100ms 轮询周期。
+            // 直接核对断开后的等待请求，排除宿主线程调度耗时。
+            assert_eq!(waits, [Duration::from_millis(100)]);
             if partial {
                 assert!(
-                    matches!(term.poll_event(Some(Duration::from_secs(1))), Some(TerminalEvent::Input(k)) if k.raw() == "\x1b")
+                    matches!(term.poll_event(None), Some(TerminalEvent::Input(k)) if k.raw() == "\x1b")
                 );
             }
-            std::thread::sleep(Duration::from_millis(200));
-            let start = Instant::now();
-            term.shared.stop.store(true, Ordering::SeqCst);
-            t.thread().unpark();
-            assert!((1..=5).contains(&t.join().unwrap()));
-            // 调度繁忙时留有余量，仍须明显短于 100ms 轮询周期。
-            assert!(start.elapsed() < Duration::from_millis(80));
         }
     }
 
