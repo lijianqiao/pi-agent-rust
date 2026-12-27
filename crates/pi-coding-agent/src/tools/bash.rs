@@ -128,6 +128,8 @@ pub async fn exec_shell(
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     cmd.kill_on_drop(true);
     let mut child = cmd.spawn()?;
+    let started = tokio::time::Instant::now();
+    let deadline = timeout_ms.map(|ms| started + Duration::from_millis(ms as u64));
     let pid = child.id();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let mut readers = vec![];
@@ -155,9 +157,6 @@ pub async fn exec_shell(
     }
     drop(tx);
 
-    let started = Instant::now();
-    let deadline =
-        timeout_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms as u64));
     let mut status: Option<std::process::ExitStatus> = None;
     let mut shell_exited_after: Option<f64> = None;
     let mut streams_open = true;
@@ -218,8 +217,12 @@ pub async fn exec_shell(
     });
     if timed_out {
         let secs = timeout_secs.map(fmt_num).unwrap_or_default();
-        let shell_exit =
-            exited_before_deadline.map(|ms| (code.unwrap_or(1), (ms / 100.0).round() / 10.0));
+        let shell_exit = exited_before_deadline.map(|ms| {
+            (
+                code.unwrap_or(1),
+                ((ms / 100.0).round() / 10.0).min(timeout_secs.unwrap_or_default()),
+            )
+        });
         return Ok(ExecOutcome::TimedOut { secs, shell_exit });
     }
     Ok(ExecOutcome::Exited(code))
@@ -520,6 +523,27 @@ mod tests {
             .unwrap();
         assert!(r.is_error);
         assert_eq!(text(&r), "x\n\n\nCommand exited with code 3");
+    }
+
+    #[tokio::test]
+    async fn reports_shell_runtime_when_child_keeps_pipe_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = BashTool::new(dir.path(), Default::default());
+        let e = t
+            .execute(
+                "1",
+                json!({"command": "sleep 2 & sleep 0.2; exit 3", "timeout": 1}),
+                CancellationToken::new(),
+                noop(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        let after = e
+            .split_once("exited with code 3 after ")
+            .and_then(|(_, s)| s.split_whitespace().next())
+            .and_then(|s| s.parse::<f64>().ok());
+        assert!(after.is_some_and(|s| (0.2..=1.0).contains(&s)), "{e}");
     }
 
     #[tokio::test]
