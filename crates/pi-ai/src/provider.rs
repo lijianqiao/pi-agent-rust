@@ -125,10 +125,49 @@ static HTTP: Lazy<reqwest::Client> = Lazy::new(|| {
         .redirect(reqwest::redirect::Policy::none())
         .read_timeout(Duration::from_secs(120))
         .connect_timeout(Duration::from_secs(30))
-        .user_agent(concat!("pi-agent-rust/", env!("CARGO_PKG_VERSION")))
+        .user_agent(user_agent(""))
         .build()
         .expect("http client")
 });
+
+/// 仅向 pi.dev 自有服务附加客户端标识。使用最终请求地址，避免代理或配置覆盖导致误判。
+pub fn user_agent(url: &str) -> String {
+    let first_party = reqwest::Url::parse(url).is_ok_and(|u| {
+        matches!(u.scheme(), "https" | "http")
+            && u.host_str()
+                .is_some_and(|h| h == "pi.dev" || h.ends_with(".pi.dev"))
+    });
+    let client = if first_party { " pi-agent-rust" } else { "" };
+    format!(
+        "pi/{} ({}; rust; {}){client}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )
+}
+
+#[test]
+fn user_agent_only_identifies_client_to_first_party() {
+    for target in ["https://pi.dev", "https://RADIUS.pi.dev:443/v1"] {
+        assert!(user_agent(target).ends_with(" pi-agent-rust"));
+    }
+    for target in [
+        "invalid",
+        "https://notpi.dev",
+        "https://pi.dev.example",
+        "https://pi.dev@other.example",
+        "https://api.github.com",
+        "https://bedrock-runtime.us-east-1.amazonaws.com",
+    ] {
+        assert!(!user_agent(target).contains("pi-agent-rust"));
+    }
+}
+
+pub(crate) fn provider_post(url: &str) -> reqwest::RequestBuilder {
+    http_client()
+        .post(url)
+        .header(reqwest::header::USER_AGENT, user_agent(url))
+}
 
 pub fn http_client() -> &'static reqwest::Client {
     &HTTP
@@ -184,7 +223,7 @@ pub async fn post_json(
     body: &serde_json::Value,
     options: &StreamOptions,
 ) -> Result<reqwest::Response, String> {
-    let mut req = http_client().post(url).headers(headers).json(body);
+    let mut req = provider_post(url).headers(headers).json(body);
     if let Some(t) = options.timeout {
         req = req.timeout(t);
     }

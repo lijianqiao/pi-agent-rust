@@ -10,7 +10,7 @@
 use super::common::*;
 use crate::cost::calculate_cost;
 use crate::provider::{
-    finalize_payload, http_client, merge_headers, ApiProvider, StreamOptions, ToolChoice, ABORTED,
+    finalize_payload, merge_headers, provider_post, ApiProvider, StreamOptions, ToolChoice, ABORTED,
 };
 use crate::stream::{AssistantStream, StreamWriter};
 use crate::transcript::collapse;
@@ -517,7 +517,7 @@ async fn run(
         model,
         options,
     );
-    let mut req = http_client().post(&url).headers(headers).json(&body);
+    let mut req = provider_post(&url).headers(headers).json(&body);
     if let Some(t) = options.timeout {
         req = req.timeout(t);
     }

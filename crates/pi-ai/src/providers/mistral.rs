@@ -6,7 +6,7 @@
 use super::common::*;
 use crate::cost::calculate_cost;
 use crate::provider::{
-    base_url, finalize_payload, http_client, ApiProvider, CacheRetention, StreamOptions,
+    base_url, finalize_payload, provider_post, ApiProvider, CacheRetention, StreamOptions,
     ToolChoice, ABORTED,
 };
 use crate::stream::{AssistantStream, StreamWriter};
@@ -524,7 +524,7 @@ async fn run(
     }
     let body = finalize_payload(req.body.clone(), options);
     let headers = crate::provider::merge_headers(req.headers.clone(), model, options);
-    let mut rb = http_client().post(&req.url).headers(headers).json(&body);
+    let mut rb = provider_post(&req.url).headers(headers).json(&body);
     if let Some(t) = options.timeout {
         rb = rb.timeout(t);
     }

@@ -954,17 +954,17 @@ async fn run(
     let payload = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
     let auth = resolve_auth(options).await?;
     // Caller headers first; `authorization` and `host` stay ours.
-    let mut headers: Vec<(String, String)> = merge_headers(vec![], model, options)
-        .iter()
-        .filter(|(k, _)| !matches!(k.as_str(), "authorization" | "host"))
-        .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
-        .collect();
+    let mut headers: Vec<(String, String)> = merge_headers(
+        vec![("user-agent".into(), crate::provider::user_agent(&url))],
+        model,
+        options,
+    )
+    .iter()
+    .filter(|(k, _)| !matches!(k.as_str(), "authorization" | "host"))
+    .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
+    .collect();
     headers.push(("content-type".into(), "application/json".into()));
     headers.push(("accept".into(), "application/vnd.amazon.eventstream".into()));
-    headers.push((
-        "user-agent".into(),
-        format!("pi-agent-rust/{}", env!("CARGO_PKG_VERSION")),
-    ));
     match &auth {
         BedrockAuth::None => {}
         BedrockAuth::Bearer(t) => headers.push(("authorization".into(), format!("Bearer {t}"))),

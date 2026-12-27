@@ -10,7 +10,7 @@ use super::common::*;
 use super::openai_responses::{
     convert_input_with, convert_tools_with, decorate_error, InputOptions, StreamState,
 };
-use crate::provider::{http_client, ApiProvider, StreamOptions, ToolChoice, ABORTED};
+use crate::provider::{provider_post, ApiProvider, StreamOptions, ToolChoice, ABORTED};
 use crate::stream::{AssistantStream, StreamWriter};
 use crate::transcript::collapse;
 use crate::types::*;
@@ -355,7 +355,7 @@ async fn run(
             headers.insert(n, v);
         }
     }
-    let mut rb = http_client().post(&req.url).headers(headers).json(&body);
+    let mut rb = provider_post(&req.url).headers(headers).json(&body);
     if let Some(t) = options.timeout {
         rb = rb.timeout(t);
     }
