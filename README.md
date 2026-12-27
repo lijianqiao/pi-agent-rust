@@ -82,8 +82,15 @@ In the editor, type `/model` to pick a model. Use **↑ / ↓** to move, **Enter
 | Serve RPC over standard input and output | `pi-rs --mode rpc` |
 | Export a saved conversation | `pi-rs --export session.jsonl session.html` |
 | Check for or install a new release | `pi-rs self-update` (or `pi-rs self-update --check`, `--tag vX.Y.Z`) |
+| Uninstall this copy | `pi-rs uninstall` (interactive terminal only) |
 
 Use `pi-rs self-update --check --tag <TAG>` to inspect a specific release. Downgrades require `--force`. Releases before v0.1.3 default to `~/.pi/agent`, which may share configuration with the original pi, and lack self-update. Install a newer release manually to restore it.
+
+Run `pi-rs uninstall` in a terminal. Choose with the arrow keys or 1/2, then press Enter. Option 1 removes only this executable and keeps settings, credentials, and sessions. Option 2 previews the cleanup. Type `y` or `yes` and press Enter to confirm. Press Enter alone or Esc to cancel at confirmation.
+
+Cleanup covers recognized files in the default `~/.pi-rs/agent`, managed package caches, and marked update backups. It keeps the original `~/.pi`, project `.pi`, external directories, custom skills, and unknown files. Windows schedules removal after exit. Check the displayed path if a file remains. For Cargo, Homebrew, or Scoop installations, use the original package manager.
+
+Slow package installs, updates, and uninstalls display a single progress line in interactive terminals. Redirected output and CI runs omit dynamic progress.
 
 ### Interactive commands
 

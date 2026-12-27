@@ -79,8 +79,15 @@ pi-rs
 | 通过标准输入和输出提供 RPC 接口 | `pi-rs --mode rpc` |
 | 将已保存的会话导出为 HTML | `pi-rs --export session.jsonl session.html` |
 | 检查或更新到最新发行版 | `pi-rs self-update`（支持 `--check`、`--tag vX.Y.Z`、`--force`） |
+| 卸载当前程序 | `pi-rs uninstall`（仅交互终端） |
 
 先用 `pi-rs self-update --check --tag <TAG>` 查看指定版本。降级需要显式添加 `--force`。v0.1.3 之前的版本默认使用 `~/.pi/agent`，可能与原版 pi 共用配置，且不支持自更新。要恢复新版，请手动安装。
+
+在终端运行 `pi-rs uninstall`，用方向键或数字选择，再按回车。默认选项 1 仅卸载当前程序，保留配置、凭据和历史会话。选项 2 会先列出将清理的内容。输入 `y` 或 `yes` 并回车才会删除，直接回车或按 Esc 取消。
+
+清理仅限默认 `~/.pi-rs/agent` 下可识别的专属文件、受管包缓存及已标记的更新备份。原版 `~/.pi`、项目 `.pi`、自定义外部目录、手写技能和未知文件会保留。Windows 会在程序退出后尝试删除可执行文件，请按提示检查残留文件。通过 Cargo、Homebrew 或 Scoop 安装的程序请使用原包管理器卸载。
+
+安装包、更新和卸载耗时较长时，终端会显示单行进度。重定向输出和 CI 模式不显示动态进度。
 
 ### 交互命令
 
