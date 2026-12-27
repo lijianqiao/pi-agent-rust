@@ -55,45 +55,78 @@ fn root(src: &str, base: &Path) -> Result<PathBuf> {
 }
 
 async fn run(cmd: &mut Command, label: &str) -> Result<()> {
+    let progress = Progress::new(label);
+    run_with_io(
+        cmd,
+        Progress::enabled(),
+        move || drop(progress),
+        &mut tokio::io::stdout(),
+        &mut tokio::io::stderr(),
+    )
+    .await
+}
+
+async fn run_with_io(
+    cmd: &mut Command,
+    capture: bool,
+    on_first_output: impl FnOnce(),
+    out: &mut (impl tokio::io::AsyncWrite + Unpin),
+    err: &mut (impl tokio::io::AsyncWrite + Unpin),
+) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut progress = Some(Progress::new(label));
     let program = cmd.as_std().get_program().to_owned();
     #[cfg(unix)]
-    {
-        cmd.process_group(0);
-    }
-    if Progress::enabled() {
-        cmd.stderr(std::process::Stdio::piped());
+    cmd.process_group(0);
+    if capture {
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
     }
     let mut child = cmd
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("Failed to start {program:?}"))?;
+    let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
-    let mut buf = [0; 4096];
+    let mut first = Some(on_first_output);
+    let mut out_buf = [0; 4096];
+    let mut err_buf = [0; 4096];
+    let mut status = None;
+    let mut deadline = tokio::time::Instant::now();
+    // 子进程可能在管道可读前退出。继续经同一路径清除提示并排空，避免后代持有管道导致挂起。
     let status = loop {
+        if let Some(exit) = status {
+            if stdout.is_none() && stderr.is_none() {
+                break exit;
+            }
+        }
         tokio::select! {
-            _=tokio::signal::ctrl_c()=>{
-                drop(progress.take());
-                if let Some(pid)=child.id(){tokio::task::spawn_blocking(move||crate::tools::shell::kill_process_tree(pid)).await?;}
-                let _=child.kill().await;
+            _ = tokio::signal::ctrl_c(), if status.is_none() => {
+                drop(first.take());
+                if let Some(pid) = child.id() {
+                    tokio::task::spawn_blocking(move || crate::tools::shell::kill_process_tree(pid)).await?;
+                }
+                let _ = child.kill().await;
                 bail!("Package operation cancelled")
             }
-            read=async{stderr.as_mut().unwrap().read(&mut buf).await},if stderr.is_some()=>{
-                let n=read?;
-                if n==0{stderr=None;}else{drop(progress.take());tokio::io::stderr().write_all(&buf[..n]).await?;}
+            read = async { stdout.as_mut().unwrap().read(&mut out_buf).await }, if stdout.is_some() => {
+                let n = read?;
+                if n == 0 { stdout = None; continue; }
+                if let Some(clear) = first.take() { clear(); }
+                out.write_all(&out_buf[..n]).await?;
             }
-            status=child.wait()=>break status?,
+            read = async { stderr.as_mut().unwrap().read(&mut err_buf).await }, if stderr.is_some() => {
+                let n = read?;
+                if n == 0 { stderr = None; continue; }
+                if let Some(clear) = first.take() { clear(); }
+                err.write_all(&err_buf[..n]).await?;
+            }
+            exited = child.wait(), if status.is_none() => {
+                status = Some(exited?);
+                deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+            }
+            _ = tokio::time::sleep_until(deadline), if status.is_some() => break status.unwrap(),
         }
     };
-    drop(progress);
-    if let Some(mut err) = stderr {
-        let _ = tokio::time::timeout(
-            std::time::Duration::from_millis(500),
-            tokio::io::copy(&mut err, &mut tokio::io::stderr()),
-        )
-        .await;
-    }
     ensure!(status.success(), "{program:?} exited with {status}");
     Ok(())
 }
@@ -444,6 +477,31 @@ impl Resources {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn captured_package_output_preserves_both_streams() {
+        for (script, expected_out, expected_err) in [
+            ("printf ok", "ok".to_owned(), String::new()),
+            ("printf error >&2", String::new(), "error".to_owned()),
+            (
+                "printf '%131072s' x; printf '%131072s' y >&2",
+                " ".repeat(131071) + "x",
+                " ".repeat(131071) + "y",
+            ),
+            ("exit 0", String::new(), String::new()),
+        ] {
+            let mut cmd = Command::new(crate::tools::shell::get_shell_config(None).unwrap().shell);
+            cmd.args(["-c", script]);
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut cleared = 0;
+            run_with_io(&mut cmd, true, || cleared += 1, &mut out, &mut err)
+                .await
+                .unwrap();
+            assert_eq!(out, expected_out.as_bytes());
+            assert_eq!(err, expected_err.as_bytes());
+            assert_eq!(cleared, usize::from(script != "exit 0"));
+        }
+    }
+
     #[test]
     fn filters_narrow_resources_and_can_disable_extensions() {
         let d = tempfile::tempdir().unwrap();
