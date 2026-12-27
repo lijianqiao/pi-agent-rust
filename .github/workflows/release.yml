@@ -53,9 +53,48 @@ jobs:
           echo "tag=$REF_NAME" >> "$GITHUB_OUTPUT"
           echo "Verified release tag $REF_NAME matches Cargo.toml version $cargo_version"
 
+      - name: Check formatting
+        run: |
+          rustup component add rustfmt
+          cargo fmt --all -- --check
+
+  quality:
+    name: Lint and test (${{ matrix.os }})
+    needs: verify-version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Locate Git tools on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $gitRoot = Split-Path (Split-Path (Get-Command git.exe).Source)
+          $usrBin = Join-Path $gitRoot 'usr\bin'
+          if (!(Test-Path -LiteralPath (Join-Path $usrBin 'bash.exe'))) {
+            throw "Missing Git Bash in $usrBin"
+          }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $usrBin
+
+      - name: Lint and test workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash --version
+          openssl version
+          rustup component add clippy
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+
   build:
     name: Build (${{ matrix.target }})
-    needs: verify-version
+    needs: [verify-version, quality]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
