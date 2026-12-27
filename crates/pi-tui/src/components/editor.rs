@@ -2011,11 +2011,21 @@ impl Editor {
     // ---- undo -------------------------------------------------------------------------------------------------------
 
     fn push_undo_snapshot(&mut self) {
-        self.undo_stack.push(&EditorSnapshot {
-            state: self.state.clone(),
-            pastes: self.pastes.clone(),
-            paste_counter: self.paste_counter,
-        });
+        let bytes = self
+            .state
+            .lines
+            .iter()
+            .chain(self.pastes.values())
+            .map(|s| s.len() + std::mem::size_of::<String>())
+            .sum();
+        self.undo_stack.push_owned(
+            EditorSnapshot {
+                state: self.state.clone(),
+                pastes: self.pastes.clone(),
+                paste_counter: self.paste_counter,
+            },
+            bytes,
+        );
     }
 
     fn undo(&mut self) {

@@ -120,10 +120,13 @@ impl Input {
     }
 
     fn push_undo(&mut self) {
-        self.undo.push(&InputState {
-            value: self.value.clone(),
-            cursor: self.cursor,
-        });
+        self.undo.push_owned(
+            InputState {
+                value: self.value.clone(),
+                cursor: self.cursor,
+            },
+            self.value.len(),
+        );
     }
 
     fn undo(&mut self) {
