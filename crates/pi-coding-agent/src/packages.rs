@@ -1,4 +1,5 @@
 //! Local packages are references. Remote packages are installed explicitly, never on startup.
+use crate::cli_feedback::Progress;
 use crate::settings::{Scope, SettingsManager};
 use crate::tools::path_utils::resolve_path;
 use anyhow::{bail, ensure, Context, Result};
@@ -7,8 +8,8 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
+use tokio::process::Command;
 
 fn source(entry: &Value) -> Option<&str> {
     entry.as_str().or_else(|| entry.get("source")?.as_str())
@@ -53,15 +54,47 @@ fn root(src: &str, base: &Path) -> Result<PathBuf> {
     }
 }
 
-fn run(cmd: &mut Command) -> Result<()> {
-    let status = cmd
-        .status()
-        .with_context(|| format!("Failed to start {:?}", cmd.get_program()))?;
-    ensure!(
-        status.success(),
-        "{:?} exited with {status}",
-        cmd.get_program()
-    );
+async fn run(cmd: &mut Command, label: &str) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut progress = Some(Progress::new(label));
+    let program = cmd.as_std().get_program().to_owned();
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+    if Progress::enabled() {
+        cmd.stderr(std::process::Stdio::piped());
+    }
+    let mut child = cmd
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("Failed to start {program:?}"))?;
+    let mut stderr = child.stderr.take();
+    let mut buf = [0; 4096];
+    let status = loop {
+        tokio::select! {
+            _=tokio::signal::ctrl_c()=>{
+                drop(progress.take());
+                if let Some(pid)=child.id(){tokio::task::spawn_blocking(move||crate::tools::shell::kill_process_tree(pid)).await?;}
+                let _=child.kill().await;
+                bail!("Package operation cancelled")
+            }
+            read=async{stderr.as_mut().unwrap().read(&mut buf).await},if stderr.is_some()=>{
+                let n=read?;
+                if n==0{stderr=None;}else{drop(progress.take());tokio::io::stderr().write_all(&buf[..n]).await?;}
+            }
+            status=child.wait()=>break status?,
+        }
+    };
+    drop(progress);
+    if let Some(mut err) = stderr {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            tokio::io::copy(&mut err, &mut tokio::io::stderr()),
+        )
+        .await;
+    }
+    ensure!(status.success(), "{program:?} exited with {status}");
     Ok(())
 }
 
@@ -82,9 +115,10 @@ fn managed(dir: &Path, src: &str) -> Result<()> {
     Ok(())
 }
 
-fn install(src: &str, base: &Path) -> Result<()> {
+async fn install(src: &str, base: &Path, label: &str) -> Result<Option<tempfile::TempDir>> {
     if !remote(src) {
-        return Resources::default().collect(&root(src, base)?);
+        Resources::default().collect(&root(src, base)?)?;
+        return Ok(None);
     }
     let dest = cache(base, src);
     let parent = dest.parent().unwrap();
@@ -95,17 +129,21 @@ fn install(src: &str, base: &Path) -> Result<()> {
     let pkg = if let Some(spec) = src.strip_prefix("npm:") {
         let name = npm_name(spec)?;
         let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
-        run(Command::new(npm).current_dir(&stage).args([
-            "install",
-            "--prefix",
-            ".",
-            "--no-save",
-            "--ignore-scripts",
-            "--no-audit",
-            "--no-fund",
-            "--",
-            spec,
-        ]))?;
+        run(
+            Command::new(npm).current_dir(&stage).args([
+                "install",
+                "--prefix",
+                ".",
+                "--no-save",
+                "--ignore-scripts",
+                "--no-audit",
+                "--no-fund",
+                "--",
+                spec,
+            ]),
+            label,
+        )
+        .await?;
         stage.join("node_modules").join(name)
     } else {
         let spec = src.trim_start_matches("git:");
@@ -129,7 +167,7 @@ fn install(src: &str, base: &Path) -> Result<()> {
         if let Some(branch) = branch {
             git.args(["--branch", branch]);
         }
-        run(git.args(["--", &url, "repo"]))?;
+        run(git.args(["--", &url, "repo"]), label).await?;
         stage.join("repo")
     };
     Resources::default().collect(&pkg)?;
@@ -141,14 +179,17 @@ fn install(src: &str, base: &Path) -> Result<()> {
     }
     if let Err(err) = fs::rename(&stage, &dest) {
         if previous.exists() {
-            fs::rename(&previous, &dest)?;
+            if let Err(e) = fs::rename(&previous, &dest) {
+                let keep = temp.keep();
+                bail!("Rollback failed: {e}. Backup kept at {}", keep.display())
+            }
         }
         return Err(err.into());
     }
-    Ok(())
+    Ok(Some(temp))
 }
 
-pub fn command(
+pub async fn command(
     args: &[String],
     local: bool,
     cwd: &Path,
@@ -184,10 +225,13 @@ pub fn command(
     };
     if matches!(cmd, "list" | "update") {
         let mut found = false;
-        for item in items.iter().filter(|v| matches(v)) {
+        let total = items.iter().filter(|v| matches(v)).count();
+        for (i, item) in items.iter().filter(|v| matches(v)).enumerate() {
             let src = source(item).unwrap();
             if cmd == "update" {
-                install(src, base)?;
+                install(src, base, &format!("Updating packages… {}/{total}", i + 1))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Updated {i} of {total} packages. {e:#}"))?;
             }
             println!("{src}");
             found = true;
@@ -196,21 +240,38 @@ pub fn command(
         return Ok(());
     }
     let src = requested.as_deref().context("Expected package source")?;
+    let mut pending = None;
     match cmd {
         "install" => {
-            install(src, base)?;
+            pending = install(src, base, "Installing package…").await?;
             if !items.iter().any(matches) {
                 items.push(json!(src));
             }
         }
         "remove" => {
             ensure!(items.iter().any(matches), "Package not found");
+            let dir = cache(base, src);
+            if remote(src) && dir.try_exists()? {
+                managed(&dir, src)?;
+            }
             items.retain(|v| !matches(v));
         }
         _ => bail!("Unknown package command"),
     }
     settings.set(scope, "packages", None, Value::Array(items));
     if let Some(e) = settings.errors.last() {
+        if let Some(tmp) = pending {
+            let keep = tmp.keep();
+            let dest = cache(base, src);
+            let prev = keep.join("previous");
+            managed(&dest, src)?;
+            fs::rename(&dest, keep.join("stage"))
+                .with_context(|| format!("Backup kept at {}", keep.display()))?;
+            if prev.exists() {
+                fs::rename(&prev, &dest).with_context(|| format!("Restore {}", prev.display()))?;
+            }
+            fs::remove_dir_all(keep)?;
+        }
         bail!("{e}");
     }
     if cmd == "remove" && remote(src) {

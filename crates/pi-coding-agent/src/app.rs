@@ -180,7 +180,9 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
             &cwd,
             &agent_dir,
             &mut settings,
-        ) {
+        )
+        .await
+        {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("{e}");
