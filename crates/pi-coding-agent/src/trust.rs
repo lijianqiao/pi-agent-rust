@@ -29,7 +29,21 @@ pub fn resolve(agent: &Path, cwd: &Path, interactive: bool, settings: &Value) ->
             let Ok(data) = serde_json::from_slice::<Value>(&bytes) else {
                 return false;
             };
-            if let Some(v) = data.get(&key).and_then(Value::as_bool) {
+            let Some(map) = data.as_object() else {
+                return false;
+            };
+            if let Some(v) = map.get(&key).and_then(Value::as_bool) {
+                return v;
+            }
+            let mut matched = None;
+            for (entry, val) in map {
+                if let Some(v) = val.as_bool() {
+                    if self::key(Path::new(entry)).is_ok_and(|k| k == key) {
+                        matched = Some(matched.unwrap_or(true) && v);
+                    }
+                }
+            }
+            if let Some(v) = matched {
                 return v;
             }
         }
@@ -78,4 +92,92 @@ pub fn resolve(agent: &Path, cwd: &Path, interactive: bool, settings: &Value) ->
         eprintln!("Failed to save trust decision: {e}");
     }
     yes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn resolve_matches_non_canonical_trust_entries_and_stays_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("agent");
+        let nested = dir.path().join("workspace").join("project");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+
+        // 模拟 macOS `/var -> /private/var`、Windows `RUNNER~1` 短路径或手写相对段/斜杠等非规范键。
+        let non_canonical = dir
+            .path()
+            .join("workspace")
+            .join(".")
+            .join("project")
+            .to_string_lossy()
+            .into_owned();
+        std::fs::write(
+            agent.join("trust.json"),
+            json!({ non_canonical.clone(): true }).to_string(),
+        )
+        .unwrap();
+        assert!(resolve(&agent, &nested, false, &json!({})));
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("project-link");
+            std::os::unix::fs::symlink(&nested, &link).unwrap();
+            std::fs::write(
+                agent.join("trust.json"),
+                json!({ link.to_string_lossy().into_owned(): true }).to_string(),
+            )
+            .unwrap();
+            assert!(resolve(&agent, &nested, false, &json!({})));
+        }
+
+        #[cfg(windows)]
+        {
+            let slash_variant = nested.to_string_lossy().replace('\\', "/");
+            let toggled_drive = {
+                let mut chars = slash_variant.chars();
+                let first = chars.next().unwrap();
+                let flipped = if first.is_ascii_uppercase() {
+                    first.to_ascii_lowercase()
+                } else {
+                    first.to_ascii_uppercase()
+                };
+                format!("{flipped}{}/", chars.as_str())
+            };
+            std::fs::write(
+                agent.join("trust.json"),
+                json!({ toggled_drive: true }).to_string(),
+            )
+            .unwrap();
+            assert!(resolve(&agent, &nested, false, &json!({})));
+        }
+
+        // 多个非规范别名指向同一目录但取值冲突时，安全收敛为 false。
+        let alias_b = dir
+            .path()
+            .join("workspace")
+            .join("project")
+            .join("..")
+            .join("project")
+            .to_string_lossy()
+            .into_owned();
+        std::fs::write(
+            agent.join("trust.json"),
+            json!({ non_canonical.clone(): true, alias_b: false }).to_string(),
+        )
+        .unwrap();
+        assert!(!resolve(&agent, &nested, false, &json!({})));
+
+        // 通过 save() 写入的规范化决定（例如 `/trust no`）优先于遗留的手写非规范 true 条目。
+        std::fs::write(
+            agent.join("trust.json"),
+            json!({ non_canonical: true }).to_string(),
+        )
+        .unwrap();
+        save(&agent, &nested, false).unwrap();
+        assert!(!resolve(&agent, &nested, false, &json!({})));
+    }
 }
