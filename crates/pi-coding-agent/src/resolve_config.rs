@@ -170,38 +170,60 @@ pub fn is_config_value_configured(config: &str, env: Option<&HashMap<String, Str
 
 fn execute_uncached(command_config: &str) -> Option<String> {
     let command = &command_config[1..];
-    let mut child =
-        std::process::Command::new(crate::tools::shell::get_shell_config(None).ok()?.shell)
-            .arg("-c")
-            .arg(command)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok()?;
+    let mut cmd =
+        std::process::Command::new(crate::tools::shell::get_shell_config(None).ok()?.shell);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .arg("-c")
+        .arg(command)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
     // 10 second timeout like the original.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    const MAX_BYTES: u64 = 1024 * 1024;
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut out = String::new();
+        let read = stdout.take(MAX_BYTES + 1).read_to_string(&mut out);
+        let _ = tx.send(read.ok().filter(|&n| n <= MAX_BYTES as usize).map(|_| out));
+    });
+    let mut result = None;
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let mut out = String::new();
-                use std::io::Read;
-                child.stdout.take()?.read_to_string(&mut out).ok()?;
-                let t = out.trim();
-                return (!t.is_empty()).then(|| t.to_string());
-            }
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10))
-            }
-            _ => {
-                let _ = child.kill();
-                return None;
+        if result.is_none() {
+            match rx.try_recv() {
+                Ok(Some(out)) => result = Some(out),
+                Err(std::sync::mpsc::TryRecvError::Empty) => (),
+                _ => break,
             }
         }
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        if let Some(out) = &result {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return (status.success() && !out.trim().is_empty())
+                        .then(|| out.trim().to_string())
+                }
+                Ok(None) => (),
+                Err(_) => break,
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
+    crate::tools::shell::kill_process_tree(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+    None
 }
 
 fn execute(command_config: &str) -> Option<String> {
@@ -314,4 +336,13 @@ mod tests {
             "Failed to resolve API key from environment variable: PI_T_MISSING_ZZ"
         );
     }
+}
+
+#[test]
+fn config_command_drains_large_pipe() {
+    assert_eq!(
+        execute_uncached("!printf '%131072s' x").as_deref(),
+        Some("x")
+    );
+    assert!(execute_uncached("!printf '%1048577s' x").is_none());
 }
