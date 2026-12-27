@@ -28,6 +28,7 @@ pub mod defaults {
     pub const STEERING_MODE: &str = "one-at-a-time";
     pub const FOLLOW_UP_MODE: &str = "one-at-a-time";
     pub const TRANSPORT: &str = "auto";
+    pub const CHECK_FOR_UPDATES: bool = true;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -632,6 +633,16 @@ impl SettingsManager {
     pub fn last_changelog_version(&self) -> Option<String> {
         self.get_str(&["lastChangelogVersion"])
     }
+    /// 是否在交互模式启动时自动检查新版本（仅读取全局设置，不被项目设置覆盖）。
+    pub fn check_for_updates(&self) -> bool {
+        self.global
+            .get("checkForUpdates")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(defaults::CHECK_FOR_UPDATES)
+    }
+    pub fn set_check_for_updates(&mut self, enabled: bool) {
+        self.set(Scope::Global, "checkForUpdates", None, json!(enabled));
+    }
     pub fn editor_padding_x(&self) -> u64 {
         self.get_u64(&["editorPaddingX"], 0)
     }
@@ -809,5 +820,28 @@ mod tests {
         assert_eq!(s.compaction_keep_recent_tokens(None).unwrap(), 5);
         assert_eq!(s.compaction_reserve_tokens(None).unwrap(), 16384);
         assert!(!s.compaction_enabled());
+    }
+
+    #[test]
+    fn check_for_updates_is_global_only() {
+        let d = tempfile::tempdir().unwrap();
+        let agent = d.path().join("agent");
+        let project = d.path().join(".pi");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("settings.json"),
+            r#"{"checkForUpdates":false}"#,
+        )
+        .unwrap();
+
+        let mut s = SettingsManager::create(d.path(), Some(&agent));
+        assert!(s.check_for_updates());
+        s.set_check_for_updates(false);
+        assert!(!s.check_for_updates());
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(agent.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["checkForUpdates"], json!(false));
     }
 }

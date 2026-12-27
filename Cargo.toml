@@ -23,6 +23,9 @@ uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 base64 = "0.22"
 regex = "1"
+flate2 = "1.1.11"
+tar = "0.4.47"
+zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 pi-ai = { path = "crates/pi-ai" }
 pi-agent = { path = "crates/pi-agent" }
 pi-tui = { path = "crates/pi-tui" }

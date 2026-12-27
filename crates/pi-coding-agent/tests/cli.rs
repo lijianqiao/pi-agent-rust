@@ -636,3 +636,26 @@ fn project_trust_gates_settings_and_resources() {
     check(&[], "faux: loaded");
     check(&["--no-project"], "faux: /project");
 }
+
+#[test]
+fn self_update_help_invalid_flag_and_prompt_passthrough() {
+    let sb = Sandbox::new();
+    let o = sb.run(None, &["self-update", "--help"], None);
+    assert!(o.status.success(), "{}", s(&o.stderr));
+    let help = s(&o.stdout);
+    assert!(help.contains("pi self-update"), "{help}");
+    assert!(help.contains("--check"), "{help}");
+    assert!(help.contains("--tag"), "{help}");
+
+    let o = sb.run(None, &["self-update", "--bogus"], None);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(s(&o.stderr).contains("Error: Unknown option: --bogus"));
+
+    let o = sb.run(
+        Some(json!([])),
+        &["--model", "faux/faux-1", "-p", "self-update"],
+        None,
+    );
+    assert!(o.status.success(), "{}", s(&o.stderr));
+    assert_eq!(s(&o.stdout).trim(), "faux: self-update");
+}

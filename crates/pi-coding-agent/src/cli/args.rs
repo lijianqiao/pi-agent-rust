@@ -18,7 +18,7 @@ fn thinking(value: &str) -> Result<ThinkingLevel, String> {
     name = "pi",
     version,
     about = "Terminal coding agent",
-    after_help = "Packages: pi install|remove|update|list [-l] [source]\nLogin: pi login <provider>"
+    after_help = "Packages: pi install|remove|update|list [-l] [source]\nLogin: pi login <provider>\nSelf-update: pi self-update [--check] [--tag <tag>] [--force]"
 )]
 pub struct Args {
     /// Manage packages in the project .pi directory
@@ -94,4 +94,25 @@ pub struct Args {
     pub resume: bool,
     #[arg(value_name = "MESSAGE|@FILE")]
     pub messages: Vec<String>,
+}
+
+/// `pi self-update` 子命令参数（禁用内置 `--version` 以免与自更新帮助/语义冲突）。
+#[derive(Parser)]
+#[command(
+    name = "pi self-update",
+    about = "Check for or install a newer release of pi",
+    disable_version_flag = true
+)]
+pub struct SelfUpdateArgs {
+    /// Check for updates without installing
+    #[arg(long)]
+    pub check: bool,
+    /// Install a specific release tag (for example: v0.1.2)
+    #[arg(long, value_name = "TAG")]
+    pub tag: Option<String>,
+    /// Reinstall even when already on the target version
+    #[arg(long)]
+    pub force: bool,
+    #[arg(long)]
+    pub agent_dir: Option<PathBuf>,
 }

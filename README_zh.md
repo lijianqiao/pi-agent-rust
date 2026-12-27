@@ -78,6 +78,7 @@ pi
 | 逐行输出 JSON 事件 | `pi --mode json "解释项目目录结构"` |
 | 通过标准输入和输出提供 RPC 接口 | `pi --mode rpc` |
 | 将已保存的会话导出为 HTML | `pi --export session.jsonl session.html` |
+| 检查或更新到最新发行版 | `pi self-update`（支持 `--check`、`--tag vX.Y.Z`、`--force`） |
 
 ### 交互命令
 
@@ -103,6 +104,8 @@ pi
 | `sessions/` | 以 JSONL 格式保存的会话。 |
 
 常用的 API 密钥环境变量包括 `OPENAI_API_KEY`、`ANTHROPIC_API_KEY` 和 `GEMINI_API_KEY`。不要将凭据写入源码，也不要提交 `auth.json`。
+
+交互模式启动时会在后台检查 GitHub 最新发行版（结果在 `update-check.json` 缓存 24 小时），有新版时在顶部标题行给出提示。可在 `/settings` 中关闭 **Check for updates**、在全局 `settings.json` 中设置 `"checkForUpdates": false`，或设置环境变量 `PI_DISABLE_UPDATE_CHECK=1`。
 
 **打开不熟悉的仓库前**，请先检查项目配置、扩展和 MCP 服务器。助手可以使用当前用户的权限修改文件、执行命令。如果只想查看代码，可以限制内置工具，并跳过项目资源、扩展和 MCP：
 

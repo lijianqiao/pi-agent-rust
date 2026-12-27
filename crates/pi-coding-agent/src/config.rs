@@ -55,6 +55,9 @@ pub fn get_custom_themes_dir() -> PathBuf {
 pub fn get_debug_log_path() -> PathBuf {
     get_agent_dir().join(format!("{APP_NAME}-debug.log"))
 }
+pub fn get_update_check_path(agent_dir: &std::path::Path) -> PathBuf {
+    agent_dir.join("update-check.json")
+}
 
 /// Package root used for docs paths (the workspace root of this repository, or `$PI_PACKAGE_DIR`).
 pub fn get_package_dir() -> PathBuf {

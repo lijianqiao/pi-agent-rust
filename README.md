@@ -81,6 +81,7 @@ In the editor, type `/model` to pick a model. Use **↑ / ↓** to move, **Enter
 | Stream events as JSON lines | `pi --mode json "Explain the project layout"` |
 | Serve RPC over standard input and output | `pi --mode rpc` |
 | Export a saved conversation | `pi --export session.jsonl session.html` |
+| Check for or install a new release | `pi self-update` (or `pi self-update --check`, `--tag vX.Y.Z`) |
 
 ### Interactive commands
 
@@ -106,6 +107,8 @@ The agent directory defaults to `~/.pi/agent`. Override it with `--agent-dir` or
 | `sessions/` | Saved JSONL conversations. |
 
 Common API key variables include `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `GEMINI_API_KEY`. Never put credentials in source files or commit `auth.json`.
+
+In interactive mode, `pi` checks GitHub Releases in the background (cached for 24 hours in `update-check.json`) and shows a header notice when a newer version is available. To disable automatic update checks, toggle **Check for updates** in `/settings`, set `"checkForUpdates": false` in global `settings.json`, or set `PI_DISABLE_UPDATE_CHECK=1`.
 
 **Before opening an unfamiliar repository**, review its project settings, extensions, and MCP servers. The agent can change files and execute commands with your permissions. To limit the built-in tools to inspection and skip project resources, extensions, and MCP, run:
 

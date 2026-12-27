@@ -23,6 +23,7 @@ mod packages;
 pub mod prompt_templates;
 pub mod resolve_config;
 pub mod resource_loader;
+pub mod self_update;
 pub mod session;
 pub mod session_events;
 pub mod session_manager;

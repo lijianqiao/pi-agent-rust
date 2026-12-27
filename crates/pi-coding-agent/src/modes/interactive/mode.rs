@@ -60,6 +60,8 @@ pub enum UiMsg {
     Navigated(Option<String>),
     /// A run that was started from the UI ended (prompt returned).
     PromptDone,
+    /// 后台检测到更新的发布版本，用于在顶部标题行展示提示。
+    UpdateAvailable(String),
 }
 
 /// App-level key actions (`app.*` keybindings), queued by the input listener.
@@ -143,6 +145,8 @@ pub struct InteractiveOptions {
     pub messages: Vec<String>,
     /// Open the session picker first (`--resume`).
     pub resume_picker: bool,
+    /// 启动时后台检查 GitHub 最新发行版（单测默认为 `false`，真实交互模式按全局设置传入）。
+    pub check_for_updates: bool,
 }
 
 /// The whole interactive UI. Driven by [`InteractiveUi::step`].
@@ -185,6 +189,7 @@ pub struct InteractiveUi {
     last_escape: Option<Instant>,
     last_ctrl_c: Option<Instant>,
     live_compaction_notice_tokens: Option<u64>,
+    available_update: Option<String>,
     exit: bool,
 }
 
@@ -285,6 +290,7 @@ impl InteractiveUi {
             last_escape: None,
             last_ctrl_c: None,
             live_compaction_notice_tokens: None,
+            available_update: None,
             exit: false,
         };
         ui.setup_autocomplete();
@@ -422,6 +428,17 @@ impl InteractiveUi {
     pub fn start(&mut self, opts: InteractiveOptions) -> std::io::Result<()> {
         self.tui.start()?;
         self.tui.request_full_render();
+        if opts.check_for_updates {
+            let agent_dir = self.session().agent_dir.clone();
+            let tx = self.tx.clone();
+            self.handle.spawn(async move {
+                if let Some(latest) =
+                    crate::self_update::check_for_update_background(agent_dir).await
+                {
+                    let _ = tx.send(UiMsg::UpdateAvailable(latest));
+                }
+            });
+        }
         if opts.resume_picker {
             self.open_session_picker();
         }
@@ -821,6 +838,10 @@ impl InteractiveUi {
                 self.show_status("Navigated to selected point");
             }
             UiMsg::PromptDone => {}
+            UiMsg::UpdateAvailable(latest) => {
+                self.available_update = Some(latest);
+                self.refresh_header();
+            }
         }
     }
 
@@ -1355,7 +1376,7 @@ impl InteractiveUi {
                             self.show_status("已重载设置、快捷键、技能、主题和上下文文件");
                         }
                         Err(e) => {
-                            self.header.borrow_mut().set_text(header_text(&self.theme));
+                            self.refresh_header();
                             self.show_error(&e);
                         }
                     }
@@ -1446,9 +1467,16 @@ impl InteractiveUi {
         }
     }
 
+    fn refresh_header(&self) {
+        self.header.borrow_mut().set_text(header_text_with_update(
+            &self.theme,
+            self.available_update.as_deref(),
+        ));
+    }
+
     fn apply_theme(&mut self, new_theme: Arc<Theme>, populate_history: bool) {
         self.theme = new_theme;
-        self.header.borrow_mut().set_text(header_text(&self.theme));
+        self.refresh_header();
         self.footer.borrow_mut().set_theme(&self.theme);
         self.border_key = "";
         self.update_editor_border();
@@ -1829,6 +1857,8 @@ impl InteractiveUi {
             SelectItem::new("theme", "Theme").with_description(self.theme_setting.clone()),
             SelectItem::new("thinking", "Thinking level")
                 .with_description(s.thinking_level().as_str().to_string()),
+            SelectItem::new("checkForUpdates", "Check for updates")
+                .with_description(on(s.settings.read().check_for_updates()).to_string()),
         ];
         let p = Picker::new(&self.theme, "Settings", items)
             .with_compact_value_column()
@@ -2007,6 +2037,11 @@ impl InteractiveUi {
                     .without_search()
                     .with_selected(&current);
                 return self.open_picker(PickerKind::Theme, p);
+            }
+            "checkForUpdates" => {
+                let enabled = !s.settings.read().check_for_updates();
+                s.settings.write().set_check_for_updates(enabled);
+                ("checkForUpdates", None)
             }
             _ => return,
         };
@@ -2204,11 +2239,24 @@ fn flatten_tree(
 
 /// Logo line plus key hints (`quietStartup` hides nothing here; it is one line).
 fn header_text(t: &Theme) -> String {
-    let title = format!(
+    header_text_with_update(t, None)
+}
+
+fn header_text_with_update(t: &Theme, available_update: Option<&str>) -> String {
+    let mut title = format!(
         "{} {}",
         t.bold(&t.fg("accent", "pi")),
         t.fg("dim", &format!("v{VERSION}"))
     );
+    if let Some(latest) = available_update {
+        title.push_str(&format!(
+            "  {}",
+            t.fg(
+                "warning",
+                &format!("↑ v{latest} available · run pi self-update")
+            )
+        ));
+    }
     let hint = |k: &str, d: &str| format!("{}{}", t.fg("dim", k), t.fg("muted", &format!(" {d}")));
     let kb = pi_tui::get_keybindings();
     let hints = [
@@ -2983,5 +3031,29 @@ mod tests {
             step_until(&mut ui, &term, |s| s.contains("New session started"));
             ui.shutdown();
         });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn update_available_shows_english_header_notice_and_toggles_setting() {
+        let term = VirtualTerminal::new(100, 40);
+        let (mut ui, _d) = make_ui(&term);
+        ui.start(InteractiveOptions::default()).unwrap();
+        ui.handle_msg(UiMsg::UpdateAvailable("9.9.9".into()));
+        ui.step(Duration::ZERO);
+        let expected = "↑ v9.9.9 available · run pi self-update";
+        assert!(screen(&term).contains(expected), "{}", screen(&term));
+
+        // 切换主题后顶部更新提示依然保留。
+        ui.apply_theme(Arc::new(Theme::light()), false);
+        ui.step(Duration::ZERO);
+        assert!(screen(&term).contains(expected), "{}", screen(&term));
+
+        // /settings 菜单可以切换 checkForUpdates 全局开关。
+        assert!(ui.session().settings.read().check_for_updates());
+        ui.change_setting("checkForUpdates");
+        assert!(!ui.session().settings.read().check_for_updates());
+        ui.change_setting("checkForUpdates");
+        assert!(ui.session().settings.read().check_for_updates());
+        ui.shutdown();
     }
 }

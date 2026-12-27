@@ -1,7 +1,7 @@
 //! CLI entry point and startup shared by all modes.
 
 use crate::auth_storage::AuthStorage;
-use crate::cli::args::{Args, Mode};
+use crate::cli::args::{Args, Mode, SelfUpdateArgs};
 use crate::cli::file_processor::process_files;
 use crate::cli::initial_message::build_initial_message;
 use crate::cli::list_models::list_models;
@@ -61,6 +61,44 @@ enum AppMode {
 
 /// Run `pi` with `args` (without the program name). Returns the exit code.
 pub async fn run(args: Vec<String>, env: Env) -> i32 {
+    crate::self_update::cleanup_old_binary();
+    if args.first().map(String::as_str) == Some("self-update") {
+        let parsed = match SelfUpdateArgs::try_parse_from(
+            std::iter::once("pi self-update".to_owned()).chain(args.into_iter().skip(1)),
+        ) {
+            Ok(parsed) => parsed,
+            Err(e) if !e.use_stderr() => {
+                let _ = e.print();
+                return 0;
+            }
+            Err(e) => {
+                if let Some(clap::error::ContextValue::String(flag)) =
+                    e.get(clap::error::ContextKind::InvalidArg)
+                {
+                    eprintln!("Error: Unknown option: {flag}");
+                } else {
+                    let _ = e.print();
+                }
+                return 1;
+            }
+        };
+        if let Some(d) = &parsed.agent_dir {
+            std::env::set_var(
+                ENV_AGENT_DIR,
+                crate::tools::path_utils::resolve_path(&d.to_string_lossy(), &env.cwd),
+            );
+        }
+        let agent_dir = get_agent_dir();
+        return crate::self_update::run_cli(
+            crate::self_update::SelfUpdateOptions {
+                check_only: parsed.check,
+                tag: parsed.tag,
+                force: parsed.force,
+            },
+            &agent_dir,
+        )
+        .await;
+    }
     let mut parsed = match Args::try_parse_from(std::iter::once("pi".to_owned()).chain(args)) {
         Ok(parsed) => parsed,
         Err(e) if e.kind() == clap::error::ErrorKind::DisplayVersion => {
@@ -444,6 +482,8 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
             use crate::modes::interactive::{mode::*, theme};
             theme::register_package_themes(resources.themes);
             theme::init_theme(session.settings.read().theme().as_deref());
+            let check_for_updates = session.settings.read().check_for_updates()
+                && !crate::self_update::is_update_check_disabled_by_env();
             run_interactive_mode(
                 template,
                 session,
@@ -452,6 +492,7 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
                     initial_images: initial.images,
                     messages: parsed.messages,
                     resume_picker: parsed.resume,
+                    check_for_updates,
                 },
             )
             .await
