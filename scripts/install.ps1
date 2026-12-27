@@ -1,9 +1,10 @@
-﻿# pi-rs Windows 一键安装脚本
-# 实现流程：
-# 1. 强制开启 TLS 1.2 并校验当前系统为 x86_64（AMD64）。
-# 2. 解析目标版本号（优先读取 PI_RS_VERSION，否则查询 GitHub 最新 Release）。
-# 3. 下载对应平台压缩包与 SHA256SUMS.txt，校验 SHA-256 后解压到用户目录。
-# 4. 安全幂等地将安装目录写入用户级 Path（同时更新当前会话 PATH），最后清理临时目录。
+# pi-rs Windows installer (pure ASCII, no BOM for PowerShell 5.1 `irm | iex` compatibility).
+# Flow:
+# 1. Enable TLS 1.2 and verify x86_64 (AMD64) architecture.
+# 2. Resolve target release tag (PI_RS_VERSION or GitHub latest release).
+# 3. Download the zip archive and SHA256SUMS.txt, verify SHA-256, and extract pi-rs.exe.
+# 4. Idempotently add the install directory to User PATH (avoiding setx 1024-char truncation)
+#    and update the current session PATH, then clean up temporary files.
 
 $ErrorActionPreference = 'Stop'
 
@@ -74,7 +75,7 @@ try {
     $BinDest = Join-Path $InstallDir 'pi-rs.exe'
     Copy-Item -LiteralPath $BinSource -Destination $BinDest -Force
 
-    # 幂等写入用户级 Path，避免使用会截断 1024 字符的 setx
+    # Idempotently update User PATH via .NET API (setx truncates PATH at 1024 chars).
     $normalizedDir = $InstallDir.TrimEnd('\')
     $userPath = [string][Environment]::GetEnvironmentVariable('Path', 'User')
     $entries = @($userPath -split ';' | Where-Object { $_ -ne '' })
@@ -85,7 +86,7 @@ try {
         Write-Host "Added $InstallDir to your User PATH."
     }
 
-    # 同步刷新当前终端会话 PATH，使当前窗口立即可用
+    # Update current terminal PATH so pi-rs is usable immediately in this window.
     $sessionEntries = @([string]$env:PATH -split ';' | Where-Object { $_ -ne '' })
     $inSession = $sessionEntries | Where-Object { $_.TrimEnd('\').Equals($normalizedDir, [StringComparison]::OrdinalIgnoreCase) }
     if (-not $inSession) {
