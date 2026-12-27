@@ -69,6 +69,7 @@ pub struct SseParser {
     id: Option<String>,
     data: Vec<String>,
     data_bytes: usize,
+    event_bytes: usize,
     max_event_bytes: usize,
     /// The last `id` seen, also on events without data.
     pub last_id: Option<String>,
@@ -84,6 +85,14 @@ impl SseParser {
         }
     }
 
+    fn reconnect(&mut self) {
+        *self = Self {
+            last_id: self.last_id.take(),
+            retry_ms: self.retry_ms,
+            ..Self::new(self.max_event_bytes)
+        };
+    }
+
     pub fn feed(&mut self, text: &str) -> Result<Vec<SseEvent>, McpError> {
         let mut out = Vec::new();
         for ch in text.chars() {
@@ -92,6 +101,10 @@ impl SseParser {
                 if ch == '\n' {
                     continue;
                 }
+            }
+            self.event_bytes = self.event_bytes.saturating_add(ch.len_utf8());
+            if self.event_bytes > self.max_event_bytes.saturating_add(1024) {
+                return Err(McpError::other("MCP SSE frame exceeds byte budget"));
             }
             match ch {
                 '\r' | '\n' => {
@@ -118,6 +131,7 @@ impl SseParser {
             self.id = None;
             self.data.clear();
             self.data_bytes = 0;
+            self.event_bytes = 0;
             return Ok(());
         }
         if line.starts_with(':') {
@@ -315,6 +329,7 @@ impl Inner {
         cancel: &CancellationToken,
         parser: &mut SseParser,
     ) -> Result<bool, McpError> {
+        parser.reconnect();
         let mut stream = resp.bytes_stream();
         let mut answered = false;
         let mut carry: Vec<u8> = Vec::new();
@@ -325,6 +340,9 @@ impl Inner {
                 c = stream.next() => c,
             };
             let Some(chunk) = chunk else {
+                if !carry.is_empty() {
+                    return Err(McpError::other("Incomplete UTF-8 in MCP SSE"));
+                }
                 return Ok(answered);
             };
             let chunk = chunk.map_err(|e| McpError::Network(e.to_string()))?;
@@ -332,7 +350,8 @@ impl Inner {
             // Decode only complete UTF-8; keep a split character for the next chunk.
             let valid = match std::str::from_utf8(&carry) {
                 Ok(_) => carry.len(),
-                Err(e) => e.valid_up_to(),
+                Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                Err(_) => return Err(McpError::other("Invalid UTF-8 in MCP SSE")),
             };
             let text = String::from_utf8_lossy(&carry[..valid]).into_owned();
             carry.drain(..valid);
@@ -682,6 +701,13 @@ mod tests {
         assert_eq!(p.last_id.as_deref(), Some("2"));
         let ev = p.feed("\n\n").unwrap();
         assert_eq!(ev[0].data, "x");
+        p.feed("id: 3\ndata: old\ndata: partial").unwrap();
+        p.reconnect();
+        assert_eq!(p.last_id.as_deref(), Some("3"));
+        assert_eq!(p.feed("data: new\n\n").unwrap()[0].data, "new");
+        assert!(p.feed(&"x".repeat(2049)).is_err());
+        p.reconnect();
+        assert!(p.feed(&": comment\n".repeat(300)).is_err());
         let mut small = SseParser::new(4);
         assert!(small.feed("data: 12345\n").is_err());
     }
