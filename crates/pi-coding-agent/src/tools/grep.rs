@@ -99,7 +99,7 @@ fn search_file(
     }
     let mut previous = std::collections::VecDeque::<(usize, String)>::new();
     let mut buffered = 0;
-    let mut row = 0usize;
+    let mut row = 0usize; // next line index not yet emitted
     let mut until = 0;
     let mut bytes = Vec::new();
     loop {
