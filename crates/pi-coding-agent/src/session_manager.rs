@@ -804,6 +804,20 @@ pub struct SessionManager {
     leaf_id: Option<String>,
 }
 
+fn save_session(path: &Path, data: &str, new: bool) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(data.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    if new {
+        tmp.persist_noclobber(path)?;
+    } else {
+        tmp.persist(path.canonicalize()?)?;
+    }
+    Ok(())
+}
+
 impl SessionManager {
     /// 仅供重载时移交未落盘状态；不创建文件，也不切换当前分支。
     pub(crate) fn reload_snapshot(&self) -> Self {
@@ -972,12 +986,7 @@ impl SessionManager {
             out.push_str(&e.to_string());
             out.push('\n');
         }
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&file)
-            .map_err(|e| e.to_string())?;
-        f.write_all(out.as_bytes()).map_err(|e| e.to_string())?;
+        save_session(&file, &out, true).map_err(|e| e.to_string())?;
         Self::construct(&target, session_dir, Some(&file), true, Default::default())
     }
 
@@ -1044,41 +1053,59 @@ impl SessionManager {
     /// Switch to another session file (resume, branching).
     pub fn set_session_file(&mut self, file: &Path) -> Result<(), String> {
         let path = PathBuf::from(resolve_abs(&file.to_string_lossy()));
-        self.session_file = Some(path.clone());
-        if path.exists() {
-            let (mut raw, _, missing) = read_rows(&path)?;
-            // Repair a file whose last line has no newline, so the next append starts a new line.
-            if missing {
-                std::fs::OpenOptions::new()
-                    .append(true)
-                    .open(&path)
-                    .and_then(|mut f| f.write_all(b"\n"))
-                    .map_err(|e| e.to_string())?;
-            }
+        let mut next = Self::in_memory(&self.cwd, Default::default());
+        next.session_dir = self.session_dir.clone();
+        next.persist = self.persist;
+        next.custom_session_dir = self.custom_session_dir.clone();
+        next.session_file = Some(path.clone());
+        if path.try_exists().map_err(|e| e.to_string())? {
+            let (mut raw, skipped, missing) = read_rows(&path)?;
+            // An empty file becomes a fresh session; a non-empty non-session file is an error.
             if raw.is_empty() {
-                // An empty file becomes a fresh session; a non-empty non-session file is an error.
-                if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 0 {
-                    return Err(format!(
-                        "Session file is not a valid {APP_NAME} session: {}",
-                        path.display()
-                    ));
+                if path.metadata().map_err(|e| e.to_string())?.len() != 0 {
+                    return Err("Invalid session".into());
                 }
-                self.new_session(Default::default())?;
-                self.session_file = Some(path);
-                self.rewrite_file();
-                self.flushed = true;
-                return Ok(());
+                next.rewrite_file(false)?;
+            } else {
+                let migrated = migrate_session_entries(&mut raw);
+                let count = raw.len() - 1;
+                serde_json::from_value::<SessionHeader>(raw[0].clone())
+                    .map_err(|e| e.to_string())?;
+                if migrated
+                    && (skipped > 0
+                        || raw
+                            .iter()
+                            .skip(1)
+                            .any(|v| serde_json::from_value::<SessionEntry>(v.clone()).is_err()))
+                {
+                    return Err("Cannot migrate damaged session; source unchanged".into());
+                }
+                if migrated {
+                    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())
+                        .map_err(|e| e.to_string())?;
+                    for row in &raw {
+                        writeln!(tmp, "{row}").map_err(|e| e.to_string())?;
+                    }
+                    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+                    tmp.persist(path.canonicalize().map_err(|e| e.to_string())?)
+                        .map_err(|e| e.to_string())?;
+                }
+                next.load_raw(raw);
+                if skipped > 0 || next.entries.len() != count {
+                    eprintln!("Warning: skipped invalid session entries");
+                }
+                // Repair a file whose last line has no newline, so the next append starts a new line.
+                if !migrated && missing {
+                    std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&path)
+                        .and_then(|mut f| f.write_all(b"\n"))
+                        .map_err(|e| e.to_string())?;
+                }
             }
-            let migrated = migrate_session_entries(&mut raw);
-            self.load_raw(raw);
-            if migrated {
-                self.rewrite_file();
-            }
-            self.flushed = true;
-        } else {
-            self.new_session(Default::default())?;
-            self.session_file = Some(path);
+            next.flushed = true;
         }
+        *self = next;
         Ok(())
     }
 
@@ -1152,14 +1179,11 @@ impl SessionManager {
         s
     }
 
-    fn rewrite_file(&self) {
+    fn rewrite_file(&self, new: bool) -> Result<(), String> {
         let (true, Some(f)) = (self.persist, &self.session_file) else {
-            return;
+            return Ok(());
         };
-        if let Some(d) = f.parent() {
-            let _ = std::fs::create_dir_all(d);
-        }
-        let _ = std::fs::write(f, self.file_text());
+        save_session(f, &self.file_text(), new).map_err(|e| e.to_string())
     }
 
     fn has_conversation(&self) -> bool {
@@ -1179,15 +1203,16 @@ impl SessionManager {
             if let Some(d) = f.parent() {
                 std::fs::create_dir_all(d)?;
             }
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&f)?;
-            file.write_all(self.file_text().as_bytes())?;
+            save_session(&f, &self.file_text(), true)?;
             self.flushed = true;
         } else {
             let mut file = std::fs::OpenOptions::new().append(true).open(&f)?;
-            file.write_all((serde_json::to_string(entry).unwrap() + "\n").as_bytes())?;
+            file.lock()?;
+            let len = file.metadata()?.len();
+            if let Err(err) = file.write_all((serde_json::to_string(entry)? + "\n").as_bytes()) {
+                file.set_len(len)?;
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -1632,23 +1657,29 @@ impl SessionManager {
             });
             parent = Some(id);
         }
-        self.header = header;
-        self.entries = kept;
-        self.session_id = new_id.clone();
-        self.build_index();
-        if self.persist {
+        let mut next = Self::in_memory(&self.cwd, Default::default());
+        next.persist = self.persist;
+        next.session_dir = self.session_dir.clone();
+        next.custom_session_dir = self.custom_session_dir.clone();
+        next.header = header;
+        next.entries = kept;
+        next.session_id = new_id.clone();
+        next.build_index();
+        if next.persist {
             let file = self
                 .session_dir
                 .join(format!("{}_{new_id}.jsonl", file_timestamp(&ts)));
-            self.session_file = Some(file.clone());
-            if self.has_conversation() {
-                self.rewrite_file();
-                self.flushed = true;
+            next.session_file = Some(file.clone());
+            if next.has_conversation() {
+                next.rewrite_file(true)?;
+                next.flushed = true;
             } else {
-                self.flushed = false;
+                next.flushed = false;
             }
+            *self = next;
             return Ok(Some(file));
         }
+        *self = next;
         Ok(None)
     }
 
@@ -1773,4 +1804,16 @@ mod tests {
         let e: SessionEntry = serde_json::from_value(raw[2].clone()).unwrap();
         assert_eq!(e.type_name(), "compaction");
     }
+}
+
+#[test]
+fn failed_switch_keeps_previous_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sm = SessionManager::create(".", Some(dir.path()), Default::default()).unwrap();
+    let before = sm.session_file().unwrap().to_owned();
+    let bad = dir.path().join("bad");
+    std::fs::write(&bad, "broken").unwrap();
+    assert!(sm.set_session_file(&bad).is_err());
+    assert_eq!(sm.session_file().unwrap(), before);
+    assert_eq!(std::fs::read(&bad).unwrap(), b"broken");
 }
