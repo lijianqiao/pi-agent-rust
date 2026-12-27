@@ -681,7 +681,13 @@ pub(crate) fn persist(
             Err(e) => return Err(e.into()),
         }
     }
+    let owner = lock.join(format!(
+        "owner-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
     let result = (|| -> anyhow::Result<()> {
+        std::fs::File::create_new(&owner)?;
         let mut current = match std::fs::read_to_string(path) {
             Ok(c) if !c.trim().is_empty() => migrate_settings(
                 serde_json::from_str::<Value>(strip_bom(&c))?
@@ -715,6 +721,7 @@ pub(crate) fn persist(
         temp.persist(path)?;
         Ok(())
     })();
+    let _ = std::fs::remove_file(owner);
     let _ = std::fs::remove_dir(&lock);
     result
 }
