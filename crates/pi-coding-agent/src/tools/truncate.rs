@@ -197,17 +197,18 @@ pub fn truncate_tail(content: &str, options: TruncationOptions) -> TruncationRes
             {
                 let t = truncate_str_to_bytes_from_end(line, remaining);
                 bytes += sep + t.len();
-                out.insert(0, t);
+                out.push(t);
                 partial = true;
             }
             break;
         }
-        out.insert(0, line.to_string());
+        out.push(line.to_string());
         bytes += lb;
     }
     if out.len() >= max_lines && bytes <= max_bytes {
         by = TruncatedBy::Lines;
     }
+    out.reverse();
     let content = out.join("\n");
     TruncationResult {
         output_bytes: content.len(),
