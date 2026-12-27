@@ -12,6 +12,8 @@ This project reimplements [pi](https://github.com/badlogic/pi-mono) by Mario Zec
   - [Table of contents](#table-of-contents)
   - [Features](#features)
   - [Installation](#installation)
+    - [Prebuilt binary (recommended)](#prebuilt-binary-recommended)
+    - [Build from source](#build-from-source)
   - [Quick start](#quick-start)
     - [Try it without an API key](#try-it-without-an-api-key)
     - [Connect a model](#connect-a-model)
@@ -30,6 +32,28 @@ This project reimplements [pi](https://github.com/badlogic/pi-mono) by Mario Zec
 - **Extend the agent.** Load skills, prompt templates, extensions, and Model Context Protocol (MCP) servers.
 
 ## Installation
+
+### Prebuilt binary (recommended)
+
+Install the latest release, verify its SHA-256 checksum, and add `pi-rs` to your user `PATH` automatically:
+
+- **Windows (PowerShell)**:
+
+```powershell
+irm https://github.com/lijianqiao/pi-agent-rust/releases/latest/download/install.ps1 | iex
+```
+
+- **Linux (x64) / macOS (Apple Silicon)**:
+
+```sh
+curl -fsSL https://github.com/lijianqiao/pi-agent-rust/releases/latest/download/install.sh | sh
+```
+
+To install a specific version, set `PI_RS_VERSION=vX.Y.Z` before running the command. After installation, open a new terminal (or `source` your shell profile) and run `pi-rs --version`.
+
+If you downloaded a `.zip` or `.tar.gz` archive manually instead, put `pi-rs` in any folder already on `PATH` (for example `~/.local/bin` on Linux/macOS), or add that folder to your User `Path` in Windows Environment Variables.
+
+### Build from source
 
 From the repository root, use [Rust and Cargo](https://rustup.rs/) **1.89 or later** and a C toolchain to build QuickJS. On Windows, install [Git for Windows](https://gitforwindows.org/) for Git Bash and the Visual Studio C++ Build Tools for the MSVC toolchain.
 
@@ -50,13 +74,13 @@ Because the binary is named `pi-rs` and stores global state in `~/.pi-rs/agent`,
 
 ### Try it without an API key
 
-The built-in `faux` provider echoes your prompt without contacting a model service. Run this from the repository root, even if you have not installed `pi` on your `PATH`:
+The built-in `faux` provider echoes your prompt without contacting a model service. After installing `pi-rs`, run:
 
 ```sh
-cargo run --locked -q -p pi-coding-agent -- --model faux/faux-1 --no-project --no-extensions --no-mcp --no-session -p "hello"
+pi-rs --model faux/faux-1 --no-project --no-extensions --no-mcp --no-session -p "hello"
 ```
 
-Expected output: `faux: hello`.
+Expected output: `faux: hello`. (If running from source without `pi-rs` on `PATH`, replace `pi-rs` with `cargo run --locked -q -p pi-coding-agent --`.)
 
 ### Connect a model
 

@@ -26,6 +26,28 @@
 
 ## 安装
 
+### 一键安装预编译版（推荐）
+
+自动下载最新发行版、校验 SHA-256 并将 `pi-rs` 加入用户级 `PATH` 环境变量，安装后在任意目录均可直接使用 `pi-rs`：
+
+- **Windows（PowerShell）**：
+
+```powershell
+irm https://github.com/lijianqiao/pi-agent-rust/releases/latest/download/install.ps1 | iex
+```
+
+- **Linux（x64）/ macOS（Apple Silicon）**：
+
+```sh
+curl -fsSL https://github.com/lijianqiao/pi-agent-rust/releases/latest/download/install.sh | sh
+```
+
+如需指定版本，可在执行前设置环境变量 `PI_RS_VERSION=vX.Y.Z`。安装完成后重新打开终端（或执行脚本提示的 `source` 命令），运行 `pi-rs --version` 验证。
+
+如果手动下载了 `.zip` / `.tar.gz` 压缩包，将解压出的 `pi-rs` 放入已在 `PATH` 中的目录（如 Linux/macOS 的 `~/.local/bin`），或在 Windows「系统属性 → 环境变量 → 用户变量 → Path」中添加所在目录即可。
+
+### 从源码构建
+
 请先安装 [Rust 与 Cargo](https://rustup.rs/) **1.89 或更高版本**，以及用于编译 QuickJS 的 C 工具链。Windows 用户建议安装 [Git for Windows](https://gitforwindows.org/) 以使用 Git Bash；使用 MSVC 工具链时还需安装 Visual Studio C++ 生成工具。
 
 在仓库根目录执行：
@@ -47,13 +69,13 @@ pi-rs --help
 
 ### 不使用 API 密钥试运行
 
-内置的 `faux` 测试提供商会回显输入，不会请求模型服务。即使尚未将 `pi` 加入 `PATH`，也可以在仓库根目录执行：
+内置的 `faux` 测试提供商会回显输入，不会请求模型服务。安装 `pi-rs` 后，在任意目录执行：
 
 ```sh
-cargo run --locked -q -p pi-coding-agent -- --model faux/faux-1 --no-project --no-extensions --no-mcp --no-session -p "hello"
+pi-rs --model faux/faux-1 --no-project --no-extensions --no-mcp --no-session -p "hello"
 ```
 
-预期输出：`faux: hello`。
+预期输出：`faux: hello`。（若直接从源码运行且未将 `pi-rs` 加入 `PATH`，可将命令开头的 `pi-rs` 替换为 `cargo run --locked -q -p pi-coding-agent --`。）
 
 ### 连接真实模型
 

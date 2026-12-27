@@ -231,6 +231,14 @@ jobs:
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Stage installer scripts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp scripts/install.ps1 release-assets/install.ps1
+          cp scripts/install.sh release-assets/install.sh
+          chmod +x release-assets/install.sh
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
