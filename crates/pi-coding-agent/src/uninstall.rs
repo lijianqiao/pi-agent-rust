@@ -60,6 +60,10 @@ impl Plan {
 
     fn scan(&mut self, root: &Path, dir: &Path, package: bool) -> Result<()> {
         check_path(dir)?;
+        if dir.strip_prefix(root)?.components().count() > 128 {
+            self.kept.push(dir.to_owned());
+            return Ok(());
+        }
         let mut children = fs::read_dir(dir)?
             .map(|e| e.map(|e| e.path()))
             .collect::<std::io::Result<Vec<_>>>()?;
@@ -150,8 +154,11 @@ impl Plan {
     }
 
     fn remove(self) -> Result<()> {
-        for (path, id, len, time) in self.files {
-            check_path(&path)?;
+        let total = self.files.len();
+        for (completed, (path, id, len, time)) in self.files.into_iter().enumerate() {
+            check_path(&path).with_context(|| {
+                format!("Removed {completed}/{total}. Check {}", path.display())
+            })?;
             let meta = path.symlink_metadata()?;
             ensure!(
                 id == Handle::from_path(&path)?
@@ -161,8 +168,12 @@ impl Plan {
                 path.display()
             );
             drop(id);
-            fs::remove_file(&path)
-                .with_context(|| format!("Could not remove {}", path.display()))?;
+            fs::remove_file(&path).with_context(|| {
+                format!(
+                    "Removed {completed}/{total}. Could not remove {}",
+                    path.display()
+                )
+            })?;
         }
         for dir in self.dirs {
             check_path(&dir)?;
@@ -240,7 +251,14 @@ fn prompt(term: &mut impl Terminal, exe: &Path) -> Result<Option<Option<Plan>>> 
         home.canonicalize()? == crate::tools::path_utils::home_dir().canonicalize()?,
         "Home override detected. Local data kept."
     );
-    let root = home.join(".pi-rs/agent");
+    confirm_cleanup(term, exe, home.join(".pi-rs/agent"))
+}
+
+fn confirm_cleanup(
+    term: &mut impl Terminal,
+    exe: &Path,
+    root: PathBuf,
+) -> Result<Option<Option<Plan>>> {
     let plan = Plan::collect(&root, exe)?;
     term.write(&format!("\x1b[H\x1b[2JRemove pi-rs and permanently delete its local data?\r\nProgram  {}\r\nData     {}\r\nIncludes {} managed files\r\n",exe.display(),root.display(),plan.files.len()));
     let mut groups = std::collections::BTreeSet::new();
@@ -416,6 +434,78 @@ mod tests {
             assert_eq!(choose(&mut term, second), expect);
         }
     }
+    #[test]
+    fn cleanup_requires_fresh_consent_and_keeps_external_data() {
+        struct Confirm(pi_tui::VirtualTerminal, &'static str);
+        impl Terminal for Confirm {
+            fn start(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn stop(&mut self) {}
+            fn columns(&self) -> u16 {
+                100
+            }
+            fn rows(&self) -> u16 {
+                24
+            }
+            fn write(&mut self, text: &str) {
+                if text.contains("[y/N]") {
+                    self.0.send_input(self.1);
+                }
+            }
+            fn poll_event(&mut self, timeout: Option<Duration>) -> Option<TerminalEvent> {
+                self.0.poll_event(timeout)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let root = home.join(".pi-rs/agent");
+        let exe = home.join("pi-rs");
+        fs::write(&exe, "binary").unwrap();
+        let keep = [
+            ".pi/agent/settings.json",
+            "project/.pi/settings.json",
+            "external/settings.json",
+            ".pi-rs/agent/skills/test.md",
+            "pi-rs.old",
+        ];
+        for f in keep {
+            let p = home.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "keep").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(home.join("external"), root.join("sessions")).unwrap();
+        fs::write(root.join("auth.json"), "{}").unwrap();
+        fs::write(root.join("settings.json"), "{}").unwrap();
+        let mut term = Confirm(pi_tui::VirtualTerminal::new(100, 24), "yes\r");
+        term.0.send_input("yes\r");
+        assert!(confirm_cleanup(&mut term, &exe, root.clone())
+            .unwrap()
+            .is_none());
+        for answer in [
+            "\r",
+            "\x03",
+            "\x1b",
+            "n\r",
+            "\x1b[200~yes\r\x1b[201~",
+            "yes\r",
+        ] {
+            let mut term = Confirm(pi_tui::VirtualTerminal::new(100, 24), answer);
+            let result = confirm_cleanup(&mut term, &exe, root.clone()).unwrap();
+            assert!(root.join("auth.json").exists());
+            if answer == "yes\r" {
+                result.unwrap().unwrap().remove().unwrap();
+            } else {
+                assert!(result.is_none());
+            }
+        }
+        assert!(!root.join("settings.json").exists() && !root.join("auth.json").exists());
+        for f in keep {
+            assert_eq!(fs::read(home.join(f)).unwrap(), b"keep");
+        }
+    }
+
     #[test]
     fn keeps_unmanaged_data() {
         let temp = tempfile::tempdir().unwrap();
