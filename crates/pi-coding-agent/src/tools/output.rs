@@ -126,12 +126,10 @@ impl OutputAccumulator {
         self.append_decoded(&text);
         if self.temp_file.is_some() || self.should_use_temp_file() {
             self.ensure_temp_file();
-            if let Some((Some(f), result)) = &mut self.temp_file {
-                if let OutputFileResult::Saved(path) = result {
-                    if let Err(e) = f.write_all(data) {
-                        let _ = std::fs::remove_file(path);
-                        self.temp_file = Some((None, OutputFileResult::Failed(e.to_string())));
-                    }
+            if let Some((Some(f), OutputFileResult::Saved(path))) = &mut self.temp_file {
+                if let Err(e) = f.write_all(data) {
+                    let _ = std::fs::remove_file(path);
+                    self.temp_file = Some((None, OutputFileResult::Failed(e.to_string())));
                 }
             }
         } else if !data.is_empty() {
