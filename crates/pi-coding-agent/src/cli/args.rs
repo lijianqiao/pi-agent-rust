@@ -110,7 +110,7 @@ pub struct SelfUpdateArgs {
     /// Install a specific release tag (for example: v0.1.2)
     #[arg(long, value_name = "TAG")]
     pub tag: Option<String>,
-    /// Reinstall even when already on the target version
+    /// 允许重装或降级。v0.1.3 之前的版本使用 ~/.pi/agent 且不支持自更新
     #[arg(long)]
     pub force: bool,
     #[arg(long)]

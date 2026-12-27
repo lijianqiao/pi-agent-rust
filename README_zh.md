@@ -80,6 +80,8 @@ pi-rs
 | 将已保存的会话导出为 HTML | `pi-rs --export session.jsonl session.html` |
 | 检查或更新到最新发行版 | `pi-rs self-update`（支持 `--check`、`--tag vX.Y.Z`、`--force`） |
 
+先用 `pi-rs self-update --check --tag <TAG>` 查看指定版本。降级需要显式添加 `--force`。v0.1.3 之前的版本默认使用 `~/.pi/agent`，可能与原版 pi 共用配置，且不支持自更新。要恢复新版，请手动安装。
+
 ### 交互命令
 
 | 命令 | 用途 |

@@ -83,6 +83,8 @@ In the editor, type `/model` to pick a model. Use **↑ / ↓** to move, **Enter
 | Export a saved conversation | `pi-rs --export session.jsonl session.html` |
 | Check for or install a new release | `pi-rs self-update` (or `pi-rs self-update --check`, `--tag vX.Y.Z`) |
 
+Use `pi-rs self-update --check --tag <TAG>` to inspect a specific release. Downgrades require `--force`. Releases before v0.1.3 default to `~/.pi/agent`, which may share configuration with the original pi, and lack self-update. Install a newer release manually to restore it.
+
 ### Interactive commands
 
 | Command | Action |

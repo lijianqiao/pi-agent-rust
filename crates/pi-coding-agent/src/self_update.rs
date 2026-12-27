@@ -56,6 +56,9 @@ pub enum UpdateOutcome {
         current: String,
         latest: String,
     },
+    DowngradeAvailable {
+        warning: String,
+    },
     Updated {
         from: String,
         to: String,
@@ -819,6 +822,10 @@ pub async fn run_cli(opts: SelfUpdateOptions, agent_dir: &Path) -> i32 {
             }
             0
         }
+        Ok(UpdateOutcome::DowngradeAvailable { warning }) => {
+            println!("{warning}");
+            0
+        }
         Ok(UpdateOutcome::Updated { from, to, exe_path }) => {
             println!("Updated pi-rs: v{from} -> v{to} ({}).", exe_path.display());
             0
@@ -867,6 +874,23 @@ async fn perform_update(
         }
     };
 
+    if target_ver < current && (requested_tag.is_some() || opts.force) {
+        let mut warning = format!("目标版本 {target_tag} 低于当前版本 v{current}。");
+        if target_ver < SemVer::parse("0.1.3")? {
+            warning.push_str("降级到 v0.1.3 之前的版本将改用 ~/.pi/agent，可能与原版 pi 共用配置，且不再支持 self-update。恢复新版需手动安装。");
+        }
+        if opts.check_only || !opts.force {
+            warning.push_str(&format!(
+                "确认降级请运行 pi-rs self-update --tag {target_tag} --force。"
+            ));
+            if opts.check_only {
+                return Ok(UpdateOutcome::DowngradeAvailable { warning });
+            }
+            bail!("{warning}");
+        }
+        eprintln!("警告：{warning}");
+    }
+
     let different_build =
         requested_tag.is_some() && target_ver == current && target_ver.build != current.build;
     if opts.check_only {
@@ -886,11 +910,7 @@ async fn perform_update(
         };
     }
 
-    let should_install = if requested_tag.is_some() {
-        opts.force || target_ver != current || different_build
-    } else {
-        opts.force || target_ver > current
-    };
+    let should_install = opts.force || target_ver > current || different_build;
     if !should_install {
         if requested_tag.is_none() {
             update_cache(target_ver.to_string()).await;
@@ -1582,7 +1602,7 @@ mod tests {
             format!("/dl/{CHECKSUMS_ASSET_NAME}"),
             (200, "text/plain".into(), sums.into_bytes()),
         );
-        let (base, _) = spawn_mock_server_on(listener, routes).await;
+        let (base, hits) = spawn_mock_server_on(listener, routes).await;
 
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("pi-rs.exe");
@@ -1592,6 +1612,37 @@ mod tests {
             repo: DEFAULT_REPO.into(),
             allow_http_host: Some("127.0.0.1".into()),
         };
+        let opts = SelfUpdateOptions {
+            tag: Some("v0.1.2".into()),
+            ..Default::default()
+        };
+        let err = perform_update(&opts, "0.1.3", target, &exe, dir.path(), &ep)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("--force") && err.to_string().contains("~/.pi/agent"));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"OLD");
+        let check = SelfUpdateOptions {
+            check_only: true,
+            ..opts.clone()
+        };
+        let result = perform_update(&check, "0.1.3", target, &exe, dir.path(), &ep)
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, UpdateOutcome::DowngradeAvailable { warning } if warning.contains("--force"))
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"OLD");
+        let forced = SelfUpdateOptions {
+            force: true,
+            ..opts
+        };
+        let result = perform_update(&forced, "0.1.3", target, &exe, dir.path(), &ep)
+            .await
+            .unwrap();
+        assert!(matches!(result, UpdateOutcome::Updated { .. }));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"LEGACY-0.1.2");
+
         let outcome = perform_update(
             &SelfUpdateOptions {
                 tag: Some("v0.1.2".into()),
