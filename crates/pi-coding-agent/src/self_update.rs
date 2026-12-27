@@ -153,12 +153,13 @@ pub fn is_update_check_disabled_by_env() -> bool {
 }
 
 /// 极简 SemVer 2.0.0 版本结构（用于比较发行版新旧，不引入额外依赖）。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct SemVer {
     pub major: u64,
     pub minor: u64,
     pub patch: u64,
     pre: Vec<PreId>,
+    build: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,7 +190,7 @@ impl SemVer {
         let s = raw.trim();
         let s = s.strip_prefix('v').unwrap_or(s);
         ensure!(!s.is_empty(), "Invalid version: {raw}");
-        // 忽略构建元数据（+build），但仍校验其格式不含路径/查询特殊字符。
+        // 标签和归档名保留构建元数据，只有比较版本优先级时忽略它。
         let (without_build, build) = match s.split_once('+') {
             Some((a, b)) => (a, Some(b)),
             None => (s, None),
@@ -249,6 +250,7 @@ impl SemVer {
             minor,
             patch,
             pre,
+            build: build.map(str::to_owned),
         })
     }
 
@@ -272,7 +274,16 @@ impl fmt::Display for SemVer {
                 }
             }
         }
+        if let Some(build) = &self.build {
+            write!(f, "+{build}")?;
+        }
         Ok(())
+    }
+}
+
+impl PartialEq for SemVer {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
     }
 }
 
@@ -793,13 +804,19 @@ pub async fn run_cli(opts: SelfUpdateOptions, agent_dir: &Path) -> i32 {
     .await
     {
         Ok(UpdateOutcome::AlreadyUpToDate { current, latest }) => {
-            println!("pi-rs v{current} is already up to date (latest: v{latest}).");
+            if opts.tag.is_some() {
+                println!("当前版本 v{current}，指定版本 v{latest}。");
+            } else {
+                println!("pi-rs v{current} is already up to date (latest: v{latest}).");
+            }
             0
         }
         Ok(UpdateOutcome::UpdateAvailable { current, latest }) => {
-            println!(
-                "Update available: v{current} -> v{latest}. Run `pi-rs self-update` to install."
-            );
+            if opts.tag.is_some() {
+                println!("当前版本 v{current}，指定版本 v{latest}。运行 `pi-rs self-update --tag v{latest}` 安装。");
+            } else {
+                println!("Update available: v{current} -> v{latest}. Run `pi-rs self-update` to install.");
+            }
             0
         }
         Ok(UpdateOutcome::Updated { from, to, exe_path }) => {
@@ -829,6 +846,12 @@ async fn perform_update(
 
     let client = build_http_client(DOWNLOAD_TIMEOUT, endpoint.allow_http_host.clone())?;
     let release = fetch_release(&client, endpoint, requested_tag.as_deref()).await?;
+    if let Some(tag) = &requested_tag {
+        ensure!(
+            release.tag_name == *tag,
+            "GitHub 返回的发行标签与指定标签 {tag} 不符"
+        );
+    }
     let target_ver = SemVer::parse(&release.tag_name)
         .with_context(|| format!("Invalid release tag from GitHub: {}", release.tag_name))?;
     let target_tag = target_ver.tag();
@@ -844,11 +867,13 @@ async fn perform_update(
         }
     };
 
+    let different_build =
+        requested_tag.is_some() && target_ver == current && target_ver.build != current.build;
     if opts.check_only {
         if requested_tag.is_none() {
             update_cache(target_ver.to_string()).await;
         }
-        return if target_ver > current {
+        return if target_ver > current || different_build {
             Ok(UpdateOutcome::UpdateAvailable {
                 current: current.to_string(),
                 latest: target_ver.to_string(),
@@ -862,7 +887,7 @@ async fn perform_update(
     }
 
     let should_install = if requested_tag.is_some() {
-        opts.force || target_ver != current
+        opts.force || target_ver != current || different_build
     } else {
         opts.force || target_ver > current
     };
@@ -1097,6 +1122,7 @@ mod tests {
         assert!(v12_rc < v12_rc2);
         assert!(v12_rc2 < v12);
         assert_eq!(v12, v12_build);
+        assert_eq!(v12_build.tag(), "v0.1.2+abc.1");
         assert_eq!(v12.tag(), "v0.1.2");
 
         for bad in ["", "v", "0.1", "0.1.2.3", "01.1.2", "../v0.1.2", "v0.1.2-"] {
@@ -1381,6 +1407,63 @@ mod tests {
         std::fs::File::create_new(&marker).unwrap();
         cleanup_old_binary_at(&exe);
         assert!(!backup.exists() && !marker.exists());
+    }
+
+    #[tokio::test]
+    async fn pinned_tag_retains_build_and_rejects_substitution() {
+        let tag = "v0.1.2+abc.1";
+        let mut routes = HashMap::new();
+        for (requested, returned) in [(tag, tag), ("v0.1.2+other", tag)] {
+            routes.insert(
+                format!("/repos/{DEFAULT_REPO}/releases/tags/{requested}"),
+                (
+                    200,
+                    "application/json".into(),
+                    serde_json::json!({"tag_name":returned})
+                        .to_string()
+                        .into_bytes(),
+                ),
+            );
+        }
+        let (api_base, _) = spawn_mock_server(routes).await;
+        let endpoint = UpdateEndpoint {
+            api_base,
+            repo: DEFAULT_REPO.into(),
+            allow_http_host: Some("127.0.0.1".into()),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("test");
+        let mut opts = SelfUpdateOptions {
+            check_only: true,
+            tag: Some(tag.into()),
+            force: false,
+        };
+        let target = current_target().unwrap_or(ReleaseTarget {
+            triple: "test",
+            archive_ext: "zip",
+            bin_name: "pi-rs",
+            legacy_bin_name: "pi",
+            kind: ArchiveKind::Zip,
+        });
+        let result = perform_update(&opts, "0.1.1", target, &exe, dir.path(), &endpoint)
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            UpdateOutcome::UpdateAvailable {
+                current: "0.1.1".into(),
+                latest: "0.1.2+abc.1".into()
+            }
+        );
+        let result = perform_update(&opts, "0.1.2+abc.2", target, &exe, dir.path(), &endpoint)
+            .await
+            .unwrap();
+        assert!(matches!(result, UpdateOutcome::UpdateAvailable { .. }));
+        opts.tag = Some("v0.1.2+other".into());
+        let err = perform_update(&opts, "0.1.1", target, &exe, dir.path(), &endpoint)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("v0.1.2+other"));
     }
 
     #[tokio::test]
