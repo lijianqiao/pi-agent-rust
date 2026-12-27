@@ -64,38 +64,17 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
     if args.first().is_some_and(|s| s == "uninstall") {
         return crate::uninstall::run(&args[1..], &env);
     }
-    let exclusive =
-        args.first().is_some_and(|s| s == "self-update") && !args.iter().any(|s| s == "--check");
-    let _install_guard = match std::env::current_exe()
-        .map_err(anyhow::Error::from)
-        .and_then(|p| crate::uninstall::installation_lock(&p, exclusive))
-    {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("{e}");
-            return 1;
-        }
+    let guard = |exclusive| {
+        std::env::current_exe()
+            .map_err(anyhow::Error::from)
+            .and_then(|p| crate::uninstall::installation_lock(&p, exclusive))
     };
-    crate::self_update::cleanup_old_binary();
     if args.first().map(String::as_str) == Some("self-update") {
         let parsed = match SelfUpdateArgs::try_parse_from(
             std::iter::once("pi-rs self-update".to_owned()).chain(args.into_iter().skip(1)),
         ) {
             Ok(parsed) => parsed,
-            Err(e) if !e.use_stderr() => {
-                let _ = e.print();
-                return 0;
-            }
-            Err(e) => {
-                if let Some(clap::error::ContextValue::String(flag)) =
-                    e.get(clap::error::ContextKind::InvalidArg)
-                {
-                    eprintln!("Error: Unknown option: {flag}");
-                } else {
-                    let _ = e.print();
-                }
-                return 1;
-            }
+            Err(e) => return cli_error(e),
         };
         if let Some(d) = &parsed.agent_dir {
             std::env::set_var(
@@ -103,6 +82,14 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
                 crate::tools::path_utils::resolve_path(&d.to_string_lossy(), &env.cwd),
             );
         }
+        let _guard = match guard(!parsed.check) {
+            Ok(g) => g,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        };
+        crate::self_update::cleanup_old_binary();
         let agent_dir = get_agent_dir();
         return crate::self_update::run_cli(
             crate::self_update::SelfUpdateOptions {
@@ -114,26 +101,21 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
         )
         .await;
     }
+    let _guard = match guard(false) {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    crate::self_update::cleanup_old_binary();
     let mut parsed = match Args::try_parse_from(std::iter::once("pi-rs".to_owned()).chain(args)) {
         Ok(parsed) => parsed,
         Err(e) if e.kind() == clap::error::ErrorKind::DisplayVersion => {
             println!("{}", crate::config::VERSION);
             return 0;
         }
-        Err(e) if !e.use_stderr() => {
-            let _ = e.print();
-            return 0;
-        }
-        Err(e) => {
-            if let Some(clap::error::ContextValue::String(flag)) =
-                e.get(clap::error::ContextKind::InvalidArg)
-            {
-                eprintln!("Error: Unknown option: {flag}");
-            } else {
-                let _ = e.print();
-            }
-            return 1;
-        }
+        Err(e) => return cli_error(e),
     };
     if let Some(d) = &parsed.agent_dir {
         std::env::set_var(
@@ -563,4 +545,19 @@ fn resolve_cli_paths(cwd: &Path, paths: &[String]) -> Vec<String> {
             }
         })
         .collect()
+}
+
+fn cli_error(e: clap::Error) -> i32 {
+    if !e.use_stderr() {
+        let _ = e.print();
+        return 0;
+    }
+    if let Some(clap::error::ContextValue::String(flag)) =
+        e.get(clap::error::ContextKind::InvalidArg)
+    {
+        eprintln!("Error: Unknown option: {flag}");
+    } else {
+        let _ = e.print();
+    }
+    1
 }
