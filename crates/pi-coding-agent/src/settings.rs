@@ -438,6 +438,9 @@ impl SettingsManager {
             .and_then(|v| serde_json::from_value(v.clone()).ok())
     }
     pub fn is_overridden_by_project(&self, field: &str, nested: Option<&str>) -> bool {
+        if field == "checkForUpdates" {
+            return false;
+        }
         let Some(value) = self.project.get(field) else {
             return false;
         };
@@ -837,6 +840,7 @@ mod tests {
 
         let mut s = SettingsManager::create(d.path(), Some(&agent));
         assert!(s.check_for_updates());
+        assert!(!s.is_overridden_by_project("checkForUpdates", None));
         s.set_check_for_updates(false);
         assert!(!s.check_for_updates());
         let saved: Value =
