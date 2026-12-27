@@ -44,6 +44,93 @@ fn aborted() -> anyhow::Error {
     anyhow::anyhow!("Operation aborted")
 }
 
+// Like Buffer.toString("utf-8"): invalid sequences become U+FFFD; a BOM is kept.
+fn read_window(
+    path: &std::path::Path,
+    start: usize,
+    limit: Option<f64>,
+    cancel: &CancellationToken,
+) -> anyhow::Result<(super::truncate::TruncationResult, usize, usize, usize)> {
+    use std::io::{BufRead, BufReader, Read};
+    let mut reader = BufReader::new(std::fs::File::open(path)?);
+    if let Some(l) = limit.filter(|l| *l < 0.0) {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<_> = text.split('\n').collect();
+        let end = lines.len().saturating_sub((-l) as usize).max(start); // JS slice with negative end
+        let selected = lines.get(start..end).unwrap_or_default().join("\n");
+        return Ok((
+            truncate_head(&selected, Default::default()),
+            lines.len(),
+            end,
+            lines.get(start).map_or(0, |s| s.len()),
+        ));
+    }
+    let end = limit.map_or(usize::MAX, |l| start.saturating_add(l as usize));
+    let (mut row, mut size, mut first_size, mut breaks) = (0, 0, 0, 0);
+    let mut prefix = String::new();
+    let mut buf = Vec::new();
+    let mut trailing = false;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(aborted());
+        }
+        let n = reader.by_ref().take(65536).read_until(b'\n', &mut buf)?;
+        let newline = buf.last() == Some(&b'\n');
+        if newline {
+            buf.pop();
+        }
+        if (start..end).contains(&row) {
+            let mut cut = buf.len();
+            if !newline && n > 0 {
+                // 留到下一块解码，避免把跨块字符拆成两个替换符。
+                let mut i = cut.saturating_sub(3);
+                while i < cut && buf[i] & 0xc0 == 0x80 {
+                    i += 1;
+                }
+                if let Err(e) = std::str::from_utf8(&buf[i..]) {
+                    if e.error_len().is_none() {
+                        cut = i + e.valid_up_to();
+                    }
+                }
+            }
+            let text = String::from_utf8_lossy(&buf[..cut]);
+            if row == start {
+                first_size += text.len();
+            }
+            size += text.len();
+            if !text.is_empty() {
+                trailing = false;
+            }
+            if prefix.len() <= DEFAULT_MAX_BYTES {
+                prefix.push_str(&text)
+            }
+            buf.drain(..cut);
+            if newline && row + 1 < end {
+                size += 1;
+                breaks += 1;
+                trailing = true;
+                if prefix.len() <= DEFAULT_MAX_BYTES {
+                    prefix.push('\n');
+                }
+            }
+        } else {
+            buf.clear()
+        }
+        if n == 0 {
+            break;
+        }
+        if newline {
+            row += 1
+        }
+    }
+    let mut result = truncate_head(&prefix, TruncationOptions::default());
+    result.total_bytes = size;
+    result.total_lines = breaks + usize::from(size > 0 && !trailing);
+    Ok((result, row + 1, end.min(row + 1), first_size))
+}
+
 #[async_trait]
 impl AgentTool for ReadTool {
     fn name(&self) -> &str {
@@ -126,38 +213,27 @@ impl AgentTool for ReadTool {
             });
         }
 
-        let bytes = tokio::fs::read(&abs).await?;
-        if cancel.is_cancelled() {
-            return Err(aborted());
-        }
-        // Like Buffer.toString("utf-8"): invalid sequences become U+FFFD; a BOM is kept.
-        let text = String::from_utf8_lossy(&bytes);
-        let all_lines: Vec<&str> = text.split('\n').collect();
-        let total = all_lines.len();
         // offset is 1-indexed; 0/absent means from the start.
         let start_line = match offset {
             Some(o) if o != 0.0 => (o - 1.0).max(0.0) as usize,
             _ => 0,
         };
         let start_display = start_line.saturating_add(1);
+        let token = cancel.clone();
+        let (truncation, total, end_line, first_size) =
+            tokio::task::spawn_blocking(move || read_window(&abs, start_line, limit, &token))
+                .await??;
         if start_line >= total {
             anyhow::bail!(
                 "Offset {} is beyond end of file ({total} lines total)",
                 super::bash::fmt_num(offset.unwrap_or(0.0))
             );
         }
-        let end_line = match limit {
-            Some(l) if l >= 0.0 => start_line.saturating_add(l as usize).min(total),
-            Some(l) => total.saturating_sub((-l) as usize).max(start_line), // JS slice with negative end
-            None => total,
-        };
-        let selected = all_lines[start_line..end_line].join("\n");
-        let truncation = truncate_head(&selected, TruncationOptions::default());
         let user_limited = limit.map(|_| end_line - start_line);
 
         let mut details = json!({});
         let output = if truncation.first_line_exceeds_limit {
-            let size = format_size(all_lines[start_line].len());
+            let size = format_size(first_size);
             details = json!({ "truncation": truncation.to_json() });
             format!(
                 "[Line {start_display} is {size}, exceeds {} limit. Use bash: sed -n '{start_display}p' {} | head -c {DEFAULT_MAX_BYTES}]",
@@ -270,5 +346,23 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(&r.content[1], Content::Image(i) if i.mime_type == "image/gif"));
+    }
+}
+
+#[test]
+fn window_matches_full_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("txt");
+    for text in [
+        "\na\n\n".to_owned(),
+        "x\n".repeat(30000),
+        format!("{}\n", "界".repeat(30000)),
+        format!("ok\n{}\nend", "x".repeat(90000)),
+    ] {
+        std::fs::write(&p, &text).unwrap();
+        let (got, ..) = read_window(&p, 0, None, &CancellationToken::new()).unwrap();
+        let want = truncate_head(&text, Default::default());
+        assert_eq!(got.to_json(), want.to_json());
+        assert_eq!(got.content, want.content);
     }
 }
