@@ -21,7 +21,9 @@ use crate::settings::{
     apply_tool_modifiers, get_tool_list_error, is_tool_modifier, SharedSettings,
 };
 use crate::skills::{load_skills, LoadSkillsOptions, ResourceDiagnostic};
-use crate::system_prompt::{build_system_prompt, BuildSystemPromptOptions, SystemPromptModel};
+use crate::system_prompt::{
+    build_system_prompt, model_update, BuildSystemPromptOptions, SystemPromptModel,
+};
 use crate::tools::{
     create_tool, BashToolOptions, ToolsOptions, ALL_TOOL_NAMES, DEFAULT_TOOL_NAMES,
 };
@@ -206,6 +208,18 @@ impl Drop for AgentSession {
     }
 }
 
+fn refresh_model_section(messages: &mut [AgentMessage], model: &Model) {
+    if !matches!(messages.first(), Some(AgentMessage::System(_))) {
+        return;
+    }
+    let mut update = model_update(model);
+    for message in messages {
+        if let AgentMessage::System(system) = message {
+            update(system);
+        }
+    }
+}
+
 impl AgentSession {
     pub fn new(o: SessionOptions) -> Result<Self, String> {
         let settings = o.settings.read();
@@ -214,7 +228,7 @@ impl AgentSession {
             SessionManager::in_memory(&o.cwd.to_string_lossy(), Default::default())
         });
         let session_id = manager.session_id().to_owned();
-        let messages = manager.build_session_context().messages;
+        let mut messages = manager.build_session_context().messages;
         let session_manager = Arc::new(Mutex::new(manager));
         // Thinking level is clamped to what the model supports; no model → off.
         let thinking = match &o.model {
@@ -314,13 +328,12 @@ impl AgentSession {
             include_defaults: !o.no_prompts,
             project_trusted: o.project_trusted,
         });
-        prompt.model = o.model.as_ref().map(|m| SystemPromptModel {
-            id: m.id.clone(),
-            name: m.name.clone(),
-            provider: m.provider.clone(),
-        });
+        prompt.model = o.model.as_ref().map(SystemPromptModel::from);
         let prompt = prompt.with_builtin_tool_contributions(false);
         let system_prompt = build_system_prompt(&prompt).map_err(|e| e.to_string())?;
+        if let Some(model) = &o.model {
+            refresh_model_section(&mut messages, model);
+        }
 
         // --- the agent ------------------------------------------------------------
         let queue_mode = |s: String| {
@@ -468,6 +481,96 @@ mod tests {
 
     fn v(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn switched_model_survives_context_refresh() {
+        let (s, _, _dir) = crate::extensions::tests::session_with(ExtensionRunner::empty(), vec![]);
+        let original = s.agent.system_prompt();
+        let mut model = Model::new("new-model", "faux", "new-provider", "");
+        model.name = "New model".into();
+        s.set_model(model).unwrap();
+        for _ in 0..2 {
+            let text = s.agent.system_prompt();
+            assert_ne!(text, original);
+            assert_eq!(text.matches("<model>").count(), 1);
+            assert!(text.contains("New model (id: new-model, provider: new-provider)"));
+            s.refresh_context();
+        }
+    }
+
+    #[test]
+    fn restored_model_keeps_extension_sections_and_tool_deltas() {
+        use crate::{auth_storage::AuthStorage, settings::SettingsManager};
+        use pi_ai::{MessageContent, SystemMessage, ToolReference};
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = SessionManager::in_memory(".", Default::default());
+        let old = SystemMessage {
+            content: MessageContent::Text("custom".into()),
+            sections: Some(
+                [
+                    ("model".into(), Some("<model>old</model>".into())),
+                    ("extra".into(), Some("keep".into())),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+            ..Default::default()
+        };
+        manager.append_message(AgentMessage::System(old)).unwrap();
+        manager
+            .append_compaction("summary", None, 42, None, None, None)
+            .unwrap();
+        let delta = SystemMessage {
+            content: MessageContent::Text("extension".into()),
+            tools_removed: Some(vec![ToolReference {
+                name: "gone".into(),
+            }]),
+            tools_added: Some(vec![serde_json::from_value(
+                serde_json::json!({"name":"kept","description":"test","parameters":{}}),
+            )
+            .unwrap()]),
+            ..Default::default()
+        };
+        manager
+            .append_message(AgentMessage::System(delta.clone()))
+            .unwrap();
+        let mut o = SessionOptions::new(
+            dir.path().into(),
+            dir.path().join("agent"),
+            Arc::new(SharedSettings::new(SettingsManager::in_memory(
+                serde_json::json!({}),
+            ))),
+            ModelRegistry::new(Arc::new(AuthStorage::in_memory(Default::default())), None),
+        );
+        o.model = Some(Model::new("current", "faux", "faux", ""));
+        o.session_manager = Some(manager);
+        let s = AgentSession::new(o).unwrap();
+        for name in ["current", "next"] {
+            if name == "next" {
+                s.set_model(Model::new(name, "faux", "faux", "")).unwrap();
+            }
+            for _ in 0..2 {
+                let text = s.agent.system_prompt();
+                for part in ["custom", "keep", "extension", name] {
+                    assert!(text.contains(part), "{text}");
+                }
+                assert!(!text.contains("old"));
+                assert_eq!(text.matches("<model>").count(), 1);
+                assert!(s.messages().contains(&AgentMessage::System(delta.clone())));
+                s.refresh_context();
+            }
+        }
+        let ctx = s.session_manager.lock().unwrap().build_session_context();
+        assert!(ctx.messages[0]
+            .as_system()
+            .unwrap()
+            .sections
+            .as_ref()
+            .unwrap()["model"]
+            .as_ref()
+            .unwrap()
+            .contains("old"));
     }
 
     #[test]

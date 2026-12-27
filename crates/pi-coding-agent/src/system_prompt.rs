@@ -133,6 +133,47 @@ fn build_rules(
         .join("\n")
 }
 
+impl From<&pi_ai::Model> for SystemPromptModel {
+    fn from(m: &pi_ai::Model) -> Self {
+        Self {
+            id: m.id.clone(),
+            name: m.name.clone(),
+            provider: m.provider.clone(),
+        }
+    }
+}
+
+// 旧会话的模型段在纯文本里，新会话也可能来自带命名段的上游压缩快照。
+// 只更新模型身份，保留扩展的附加文本、其他命名段和完整工具增量。
+pub(crate) fn model_update(model: &pi_ai::Model) -> impl FnMut(&mut pi_ai::SystemMessage) {
+    let mut section = Some(format!(
+        "<model>\n{}\n</model>",
+        render_model(&model.into())
+    ));
+    move |message| {
+        if let pi_ai::MessageContent::Text(text) = &mut message.content {
+            if let Some(range) = legacy_model_range(text) {
+                text.replace_range(range, section.take().as_deref().unwrap_or(""));
+            }
+        }
+        if let Some(value) = section.take() {
+            message
+                .sections
+                .get_or_insert_with(Default::default)
+                .insert("model".into(), Some(value));
+        } else if let Some(sections) = &mut message.sections {
+            sections.shift_remove("model");
+        }
+    }
+}
+
+fn legacy_model_range(text: &str) -> Option<std::ops::Range<usize>> {
+    let start = text.rfind("<model>\nYou are powered by the model ")?;
+    let (line, rest) = text[start + "<model>\n".len()..].split_once("\n</model>")?;
+    (!line.contains('\n') && line.ends_with(").") && line.contains("provider: "))
+        .then_some(start..text.len() - rest.len())
+}
+
 fn render_model(m: &SystemPromptModel) -> String {
     let details = if m.name == m.id {
         format!("provider: {}", m.provider)

@@ -29,6 +29,7 @@ impl AgentSession {
     }
 
     pub(super) fn refresh_context(&self) {
+        let model = self.model.lock().unwrap();
         let mut messages = self
             .session_manager
             .lock()
@@ -36,22 +37,29 @@ impl AgentSession {
             .build_session_context()
             .messages;
         if !matches!(messages.first(), Some(AgentMessage::System(_))) {
-            if let Some(m @ AgentMessage::System(_)) = self.messages().first() {
-                messages.insert(0, m.clone());
+            if let Some(m @ AgentMessage::System(_)) =
+                self.agent.with_state(|s| s.messages.first().cloned())
+            {
+                messages.insert(0, m);
             }
+        }
+        if let Some(model) = model.as_ref() {
+            refresh_model_section(&mut messages, model);
         }
         self.agent.set_messages(messages);
     }
 
     pub fn set_model(&self, model: Model) -> Result<(), String> {
+        let mut current = self.model.lock().unwrap();
         self.session_manager
             .lock()
             .unwrap()
             .append_model_change(&model.provider, &model.id)?;
         self.agent
             .set_thinking_level(model.clamp_thinking_level(self.thinking_level()));
-        self.agent.set_model(model.clone());
-        *self.model.lock().unwrap() = Some(model);
+        self.agent
+            .set_model_with_system_update(model.clone(), model_update(&model));
+        *current = Some(model);
         Ok(())
     }
 

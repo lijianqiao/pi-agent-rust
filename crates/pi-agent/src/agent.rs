@@ -243,6 +243,22 @@ impl Agent {
     pub fn set_model(&self, model: Model) {
         self.inner.state.lock().unwrap().model = model;
     }
+    /// 在同一把状态锁内切换模型并同步系统消息，避免下一次请求看到旧身份。
+    /// 回调只修改传入的消息，不得重新访问 Agent。
+    pub fn set_model_with_system_update(
+        &self,
+        model: Model,
+        mut update: impl FnMut(&mut pi_ai::SystemMessage),
+    ) {
+        let mut state = self.inner.state.lock().unwrap();
+        for message in &mut state.messages {
+            if let AgentMessage::System(system) = message {
+                update(system);
+            }
+        }
+        state.model = model;
+    }
+
     pub fn thinking_level(&self) -> ThinkingLevel {
         self.with_state(|s| s.thinking_level)
     }
