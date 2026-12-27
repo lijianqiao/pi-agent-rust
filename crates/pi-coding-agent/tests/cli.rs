@@ -731,3 +731,14 @@ fn session_root_is_used_for_new_and_continued_sessions() {
         .extension()
         .is_some_and(|ext| ext == "jsonl")));
 }
+
+#[test]
+fn resume_requires_interaction() {
+    let sb = Sandbox::new();
+    for mode in ["json", "rpc", "text"] {
+        let out = sb.run(None, &["--mode", mode, "--resume", "-p", "probe"], None);
+        assert!(
+            !out.status.success() && out.stdout.is_empty() && s(&out.stderr).contains("--continue")
+        );
+    }
+}

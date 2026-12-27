@@ -185,6 +185,10 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
         _ if parsed.print || !env.stdin_is_tty || !env.stdout_is_tty => AppMode::Print,
         _ => AppMode::Interactive,
     };
+    if parsed.resume && app_mode != AppMode::Interactive {
+        eprintln!("Error: --resume requires interactive mode. Use --continue or --session <id|path> instead.");
+        return 1;
+    }
     if app_mode == AppMode::Rpc && !file_args.is_empty() {
         eprintln!("Error: @file arguments are not supported in RPC mode");
         return 1;

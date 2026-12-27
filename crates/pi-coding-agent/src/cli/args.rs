@@ -90,6 +90,7 @@ pub struct Args {
     pub fork: Option<String>,
     #[arg(short = 'c', long = "continue", group = "source")]
     pub continue_session: bool,
+    /// Pick a session (interactive only). Use --continue or --session in scripts.
     #[arg(short = 'r', long, group = "source")]
     pub resume: bool,
     #[arg(value_name = "MESSAGE|@FILE")]
