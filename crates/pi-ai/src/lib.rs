@@ -8,6 +8,7 @@ pub mod google_compat;
 pub mod json_parse;
 pub mod models;
 pub mod overflow;
+pub mod preferred;
 pub mod provider;
 pub mod provider_defaults;
 pub use provider_defaults::ProviderDefaultModel;

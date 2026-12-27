@@ -1641,8 +1641,9 @@ impl InteractiveUi {
     fn open_model_picker(&mut self, query: &str) {
         let s = self.session();
         let current = s.model().map(|m| format!("{}/{}", m.provider, m.id));
-        let items: Vec<SelectItem> = s
-            .available_models()
+        let mut models = s.available_models();
+        models.sort_by(|a, b| pi_ai::preferred::compare_providers(&a.provider, &b.provider));
+        let items: Vec<SelectItem> = models
             .into_iter()
             .map(|m| {
                 let v = format!("{}/{}", m.provider, m.id);
@@ -2059,8 +2060,10 @@ fn model_key(m: &pi_ai::Model) -> String {
 
 fn scope_items(models: &[pi_ai::Model], patterns: &[String]) -> Vec<SelectItem> {
     let (scope, _) = crate::model_resolver::resolve_model_scope(patterns, models);
-    models
-        .iter()
+    let mut ordered: Vec<_> = models.iter().collect();
+    ordered.sort_by(|a, b| pi_ai::preferred::compare_providers(&a.provider, &b.provider));
+    ordered
+        .into_iter()
         .map(|m| {
             let enabled = scope
                 .iter()
