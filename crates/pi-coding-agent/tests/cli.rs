@@ -684,3 +684,50 @@ fn pi_rs_agent_dir_overrides_legacy_env() {
     assert!(o.status.success(), "{}", s(&o.stderr));
     assert_eq!(s(&o.stdout).trim(), "faux: from-primary");
 }
+
+#[test]
+fn session_root_is_used_for_new_and_continued_sessions() {
+    let sb = Sandbox::new();
+    let primary = sb.dir.path().join("primary");
+    let legacy = sb.dir.path().join("legacy");
+    let run = |use_primary: bool, more: &[&str]| {
+        let mut cmd = sb.cmd(None);
+        cmd.env("PI_CODING_AGENT_SESSION_DIR", &legacy)
+            .env_remove("PI_RS_SESSION_DIR");
+        if use_primary {
+            cmd.env("PI_RS_SESSION_DIR", &primary);
+        }
+        let o = cmd
+            .args(["--model", "faux/faux-1", "--no-project", "-p"])
+            .args(more)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", s(&o.stderr));
+    };
+    run(true, &["first"]);
+    run(true, &["--continue", "second"]);
+    assert!(!legacy.exists());
+    assert!(!sb.dir.path().join("agent/sessions").exists());
+    let project = std::fs::read_dir(&primary)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let entries: Vec<_> = std::fs::read_dir(project).unwrap().collect();
+    assert_eq!(entries.len(), 1);
+    let session = std::fs::read_to_string(entries[0].as_ref().unwrap().path()).unwrap();
+    assert!(session.contains("first") && session.contains("second"));
+    run(false, &["legacy"]);
+    assert!(legacy.is_dir());
+    let explicit = sb.dir.path().join("explicit");
+    run(
+        true,
+        &["--session-dir", explicit.to_str().unwrap(), "explicit"],
+    );
+    assert!(std::fs::read_dir(explicit).unwrap().any(|e| e
+        .unwrap()
+        .path()
+        .extension()
+        .is_some_and(|ext| ext == "jsonl")));
+}

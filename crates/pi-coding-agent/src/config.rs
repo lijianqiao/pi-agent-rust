@@ -53,12 +53,16 @@ pub fn get_prompts_dir() -> PathBuf {
     get_agent_dir().join("prompts")
 }
 pub fn get_sessions_dir() -> PathBuf {
+    sessions_dir_for(&get_agent_dir())
+}
+
+pub(crate) fn sessions_dir_for(agent_dir: &std::path::Path) -> PathBuf {
     if let Some(d) =
         non_empty_env(ENV_SESSION_DIR).or_else(|| non_empty_env(ENV_LEGACY_SESSION_DIR))
     {
         return expand_tilde_path(&d);
     }
-    get_agent_dir().join("sessions")
+    agent_dir.join("sessions")
 }
 pub fn get_custom_themes_dir() -> PathBuf {
     get_agent_dir().join("themes")

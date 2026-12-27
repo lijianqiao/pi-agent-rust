@@ -98,6 +98,8 @@ In the editor, type `/model` to pick a model. Use **↑ / ↓** to move, **Enter
 
 The agent directory defaults to `~/.pi-rs/agent` (isolated from the original `pi`'s `~/.pi/agent`). Override it with `--agent-dir` or `PI_RS_AGENT_DIR` (falls back to `PI_CODING_AGENT_DIR` when `PI_RS_AGENT_DIR` is unset). Project-local configuration still reads `.pi/` inside repositories so existing project skills, prompts, and MCP files work out of the box.
 
+Set `PI_RS_SESSION_DIR` to override the session root, with `PI_CODING_AGENT_SESSION_DIR` as a fallback. Each project gets a subdirectory under that root. An explicit `--session-dir` or `sessionDir` takes precedence and stores session files directly in that directory.
+
 | Path in the agent directory | Purpose |
 | --- | --- |
 | `settings.json` | Global preferences. Trusted project settings in `.pi/settings.json` take precedence. |

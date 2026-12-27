@@ -95,6 +95,8 @@ pi-rs
 
 默认配置目录为 `~/.pi-rs/agent`（与原版 `~/.pi/agent` 独立隔离）。通过 `--agent-dir` 或环境变量 `PI_RS_AGENT_DIR` 可以指定其他目录（未设置时兼容回退 `PI_CODING_AGENT_DIR`）。仓库内的项目级目录仍兼容读取 `.pi/`，可直接复用已有项目的技能、提示模板与 MCP 配置。
 
+可用 `PI_RS_SESSION_DIR` 单独指定会话根目录，未设置时回退到 `PI_CODING_AGENT_SESSION_DIR`。各项目的会话保存在根目录下各自的子目录中。`--session-dir` 或 `sessionDir` 指定的目录优先，直接存放会话文件。
+
 | 配置目录下的路径 | 用途 |
 | --- | --- |
 | `settings.json` | 全局偏好设置。已信任项目的 `.pi/settings.json` 中的同名设置优先。 |

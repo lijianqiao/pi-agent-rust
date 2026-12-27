@@ -374,7 +374,7 @@ fn resolve_abs(p: &str) -> String {
     resolve_path(&normalize_path(p), &cwd).display().to_string()
 }
 
-/// `~/.pi/agent/sessions/--<cwd with / replaced by ->--/`
+/// 在会话根目录下按工作目录分组，保留原版的目录命名规则。
 pub fn default_session_dir_path(cwd: &str, agent_dir: &Path) -> PathBuf {
     let resolved = resolve_abs(cwd);
     let trimmed = resolved.trim_start_matches(['/', '\\']);
@@ -388,7 +388,7 @@ pub fn default_session_dir_path(cwd: &str, agent_dir: &Path) -> PathBuf {
             }
         })
         .collect();
-    agent_dir.join("sessions").join(format!("--{safe}--"))
+    crate::config::sessions_dir_for(agent_dir).join(format!("--{safe}--"))
 }
 
 pub fn default_session_dir(cwd: &str) -> PathBuf {
