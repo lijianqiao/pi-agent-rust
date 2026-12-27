@@ -41,20 +41,70 @@ fn check_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
+// 仅保留文件身份与元数据，复核整份清单时不占用每个文件的句柄。
+#[derive(PartialEq)]
+struct FileStamp {
+    id: (u64, u64),
+    len: u64,
+    modified: std::time::SystemTime,
+    created: Option<std::time::SystemTime>,
+}
+
+impl FileStamp {
+    fn capture(path: &Path, meta: &fs::Metadata) -> Result<Self> {
+        ensure!(
+            meta.is_file() && !linked(meta),
+            "File changed. Kept {}",
+            path.display()
+        );
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(windows)]
+        let id = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // 打开重解析点本身，元数据与文件索引取自同一临时句柄。
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            let file = fs::OpenOptions::new()
+                .access_mode(0)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)?;
+            let current = file.metadata()?;
+            ensure!(
+                !linked(&current)
+                    && current.is_file()
+                    && current.len() == meta.len()
+                    && current.modified()? == meta.modified()?,
+                "File changed. Kept {}",
+                path.display()
+            );
+            let handle = winapi_util::Handle::from_file(file);
+            let info = winapi_util::file::information(&handle)?;
+            (info.volume_serial_number(), info.file_index())
+        };
+        #[cfg(not(any(unix, windows)))]
+        let id = anyhow::bail!("Cannot verify file identity on this platform");
+        Ok(Self {
+            id,
+            len: meta.len(),
+            modified: meta.modified()?,
+            created: meta.created().ok(),
+        })
+    }
+}
+
 #[derive(Default, PartialEq)]
 struct Plan {
-    files: Vec<(PathBuf, Handle, u64, Option<std::time::SystemTime>)>,
+    files: Vec<(PathBuf, FileStamp)>,
     dirs: Vec<PathBuf>,
     kept: Vec<PathBuf>,
 }
 impl Plan {
     fn record(&mut self, path: &Path, meta: &fs::Metadata) -> Result<()> {
-        self.files.push((
-            path.to_owned(),
-            Handle::from_path(path)?,
-            meta.len(),
-            meta.modified().ok(),
-        ));
+        self.files
+            .push((path.to_owned(), FileStamp::capture(path, meta)?));
         Ok(())
     }
 
@@ -144,30 +194,26 @@ impl Plan {
                 plan.record(&marker, &marker.symlink_metadata()?)?;
             }
         }
-        for (path, ..) in &plan.files {
-            ensure!(
-                !same_file::is_same_file(path, exe)?,
-                "Program overlaps data directory"
-            );
-        }
+        let program = FileStamp::capture(exe, &exe.symlink_metadata()?)?;
+        ensure!(
+            plan.files.iter().all(|(_, stamp)| stamp.id != program.id),
+            "Program overlaps data directory"
+        );
         Ok(plan)
     }
 
     fn remove(self) -> Result<()> {
         let total = self.files.len();
-        for (completed, (path, id, len, time)) in self.files.into_iter().enumerate() {
+        for (completed, (path, stamp)) in self.files.into_iter().enumerate() {
             check_path(&path).with_context(|| {
                 format!("Removed {completed}/{total}. Check {}", path.display())
             })?;
             let meta = path.symlink_metadata()?;
             ensure!(
-                id == Handle::from_path(&path)?
-                    && len == meta.len()
-                    && time == meta.modified().ok(),
+                stamp == FileStamp::capture(&path, &meta)?,
                 "File changed. Kept {}",
                 path.display()
             );
-            drop(id);
             fs::remove_file(&path).with_context(|| {
                 format!(
                     "Removed {completed}/{total}. Could not remove {}",
@@ -504,6 +550,57 @@ mod tests {
         for f in keep {
             assert_eq!(fs::read(home.join(f)).unwrap(), b"keep");
         }
+    }
+
+    #[test]
+    fn large_managed_cache_can_be_rechecked_without_pinning_files() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let root = home.join(".pi-rs/agent");
+        let exe = home.join("pi-rs");
+        fs::write(&exe, "binary").unwrap();
+        let source = "npm:example";
+        let package = root
+            .join("packages")
+            .join(format!("{:x}", Sha256::digest(source.as_bytes())));
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join(".pi-source"), source).unwrap();
+        for i in 0..600 {
+            fs::write(package.join(i.to_string()), "data").unwrap();
+        }
+        let plan = Plan::collect(&root, &exe).unwrap();
+        assert_eq!(plan.files.len(), 601);
+        assert!(plan == Plan::collect(&root, &exe).unwrap());
+        plan.remove().unwrap();
+        assert!(!root.exists() && exe.exists());
+    }
+
+    #[test]
+    fn changed_data_and_program_aliases_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let root = home.join(".pi-rs/agent");
+        let exe = home.join("pi-rs");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&exe, "binary").unwrap();
+        let path = root.join("settings.json");
+        fs::write(&path, "old").unwrap();
+        let plan = Plan::collect(&root, &exe).unwrap();
+        fs::write(&path, "changed").unwrap();
+        assert!(plan
+            .remove()
+            .unwrap_err()
+            .to_string()
+            .contains("File changed"));
+        let plan = Plan::collect(&root, &exe).unwrap();
+        fs::rename(&path, home.join("backup")).unwrap();
+        fs::write(&path, "replace").unwrap();
+        assert!(plan.remove().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"replace");
+        fs::hard_link(&exe, root.join("models.json")).unwrap();
+        assert!(Plan::collect(&root, &exe).is_err());
+        assert!(exe.exists());
     }
 
     #[test]

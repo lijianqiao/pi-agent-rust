@@ -1233,6 +1233,7 @@ dependencies = [
  "tokio-util",
  "unicode-normalization",
  "uuid",
+ "winapi-util",
  "zip",
 ]
 
