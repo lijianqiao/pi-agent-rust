@@ -15,10 +15,10 @@ fn thinking(value: &str) -> Result<ThinkingLevel, String> {
 
 #[derive(Parser)]
 #[command(
-    name = "pi",
+    name = "pi-rs",
     version,
     about = "Terminal coding agent",
-    after_help = "Packages: pi install|remove|update|list [-l] [source]\nLogin: pi login <provider>\nSelf-update: pi self-update [--check] [--tag <tag>] [--force]"
+    after_help = "Packages: pi-rs install|remove|update|list [-l] [source]\nLogin: pi-rs login <provider>\nSelf-update: pi-rs self-update [--check] [--tag <tag>] [--force]"
 )]
 pub struct Args {
     /// Manage packages in the project .pi directory
@@ -96,11 +96,11 @@ pub struct Args {
     pub messages: Vec<String>,
 }
 
-/// `pi self-update` 子命令参数（禁用内置 `--version` 以免与自更新帮助/语义冲突）。
+/// `pi-rs self-update` 子命令参数（禁用内置 `--version` 以免与自更新帮助/语义冲突）。
 #[derive(Parser)]
 #[command(
-    name = "pi self-update",
-    about = "Check for or install a newer release of pi",
+    name = "pi-rs self-update",
+    about = "Check for or install a newer release of pi-rs",
     disable_version_flag = true
 )]
 pub struct SelfUpdateArgs {

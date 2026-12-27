@@ -2,27 +2,36 @@
 
 use std::path::PathBuf;
 
-pub const APP_NAME: &str = "pi";
+pub const APP_NAME: &str = "pi-rs";
 pub const APP_TITLE: &str = "π";
+/// 项目级配置目录（保留 `.pi` 以兼容原版项目中的技能、提示词、MCP 与设置）。
 pub const CONFIG_DIR_NAME: &str = ".pi";
+/// 全局用户配置根目录（独立于原版 `~/.pi`，避免并发写入与配置互串）。
+pub const GLOBAL_CONFIG_DIR_NAME: &str = ".pi-rs";
 pub const PACKAGE_NAME: &str = "pi-agent-rust";
 /// Version of this port.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const ENV_AGENT_DIR: &str = "PI_CODING_AGENT_DIR";
-pub const ENV_SESSION_DIR: &str = "PI_CODING_AGENT_SESSION_DIR";
+pub const ENV_AGENT_DIR: &str = "PI_RS_AGENT_DIR";
+pub const ENV_LEGACY_AGENT_DIR: &str = "PI_CODING_AGENT_DIR";
+pub const ENV_SESSION_DIR: &str = "PI_RS_SESSION_DIR";
+pub const ENV_LEGACY_SESSION_DIR: &str = "PI_CODING_AGENT_SESSION_DIR";
 
 pub fn expand_tilde_path(path: &str) -> PathBuf {
     PathBuf::from(crate::tools::path_utils::normalize_path(path))
 }
 
-/// `$PI_CODING_AGENT_DIR` or `~/.pi/agent`.
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+/// `$PI_RS_AGENT_DIR`、`$PI_CODING_AGENT_DIR`（兼容）或 `~/.pi-rs/agent`。
 pub fn get_agent_dir() -> PathBuf {
-    match std::env::var(ENV_AGENT_DIR) {
-        Ok(d) if !d.is_empty() => expand_tilde_path(&d),
-        _ => crate::tools::path_utils::home_dir()
-            .join(CONFIG_DIR_NAME)
-            .join("agent"),
+    if let Some(d) = non_empty_env(ENV_AGENT_DIR).or_else(|| non_empty_env(ENV_LEGACY_AGENT_DIR)) {
+        return expand_tilde_path(&d);
     }
+    crate::tools::path_utils::home_dir()
+        .join(GLOBAL_CONFIG_DIR_NAME)
+        .join("agent")
 }
 
 pub fn get_models_path() -> PathBuf {
@@ -44,10 +53,12 @@ pub fn get_prompts_dir() -> PathBuf {
     get_agent_dir().join("prompts")
 }
 pub fn get_sessions_dir() -> PathBuf {
-    match std::env::var(ENV_SESSION_DIR) {
-        Ok(d) if !d.is_empty() => expand_tilde_path(&d),
-        _ => get_agent_dir().join("sessions"),
+    if let Some(d) =
+        non_empty_env(ENV_SESSION_DIR).or_else(|| non_empty_env(ENV_LEGACY_SESSION_DIR))
+    {
+        return expand_tilde_path(&d);
     }
+    get_agent_dir().join("sessions")
 }
 pub fn get_custom_themes_dir() -> PathBuf {
     get_agent_dir().join("themes")
@@ -79,4 +90,18 @@ pub fn get_docs_path() -> PathBuf {
 }
 pub fn get_examples_path() -> PathBuf {
     get_package_dir().join("examples")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_global_dir_is_isolated_from_original_pi() {
+        let home = PathBuf::from("/tmp/example-home");
+        let default_dir = home.join(GLOBAL_CONFIG_DIR_NAME).join("agent");
+        assert_eq!(default_dir, PathBuf::from("/tmp/example-home/.pi-rs/agent"));
+        assert_eq!(CONFIG_DIR_NAME, ".pi");
+        assert_eq!(APP_NAME, "pi-rs");
+    }
 }

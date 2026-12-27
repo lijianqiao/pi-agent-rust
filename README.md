@@ -2,7 +2,7 @@
 
 English | [简体中文](README_zh.md)
 
-A terminal coding agent written in Rust. Ask `pi` to explain a codebase, edit files, or run commands. Use the interactive editor for day-to-day work, or run the same agent from scripts over JSON or RPC.
+A terminal coding agent written in Rust (`pi-rs`). Ask `pi-rs` to explain a codebase, edit files, or run commands. Use the interactive editor for day-to-day work, or run the same agent from scripts over JSON or RPC.
 
 This project reimplements [pi](https://github.com/badlogic/pi-mono) by Mario Zechner and Earendil Inc. It aims to preserve the original session, settings, and credential formats, tool behavior, and event order.
 
@@ -37,14 +37,14 @@ From the repository root, use [Rust and Cargo](https://rustup.rs/) **1.89 or lat
 cargo build --release --locked
 ```
 
-The executable is `target/release/pi` on Linux and macOS, or `target\release\pi.exe` on Windows. To install the `pi` command on your Cargo path instead:
+The executable is `target/release/pi-rs` on Linux and macOS, or `target\release\pi-rs.exe` on Windows. To install the `pi-rs` command on your Cargo path instead:
 
 ```sh
 cargo install --locked --path crates/pi-coding-agent
-pi --help
+pi-rs --help
 ```
 
-If another `pi` is already installed, run the local executable explicitly. In PowerShell, use `.\target\release\pi.exe --help`.
+Because the binary is named `pi-rs` and stores global state in `~/.pi-rs/agent`, it can coexist alongside the original Node.js `pi` without `PATH` or config collisions. In PowerShell, you can also run the local build directly with `.\target\release\pi-rs.exe --help`.
 
 ## Quick start
 
@@ -63,25 +63,25 @@ Expected output: `faux: hello`.
 Sign in with a supported provider, or set its API key in your environment. For example, to use a ChatGPT account:
 
 ```sh
-pi login openai-codex
-pi --list-models
-pi
+pi-rs login openai-codex
+pi-rs --list-models
+pi-rs
 ```
 
-In the editor, type `/model` to pick a model. Use **↑ / ↓** to move, **Enter** to confirm, and **Esc** to cancel. To select a model at startup, use `pi --model <provider>/<id>` with a pair from `--list-models`.
+In the editor, type `/model` to pick a model. Use **↑ / ↓** to move, **Enter** to confirm, and **Esc** to cancel. To select a model at startup, use `pi-rs --model <provider>/<id>` with a pair from `--list-models`.
 
 ## Usage
 
 | Task | Command |
 | --- | --- |
-| Start an interactive session | `pi` |
-| Ask a question about a file and exit | `pi -p "@Cargo.toml" "List the workspace members"` |
-| Continue the latest session | `pi --continue` |
-| Choose a saved session | `pi --resume` |
-| Stream events as JSON lines | `pi --mode json "Explain the project layout"` |
-| Serve RPC over standard input and output | `pi --mode rpc` |
-| Export a saved conversation | `pi --export session.jsonl session.html` |
-| Check for or install a new release | `pi self-update` (or `pi self-update --check`, `--tag vX.Y.Z`) |
+| Start an interactive session | `pi-rs` |
+| Ask a question about a file and exit | `pi-rs -p "@Cargo.toml" "List the workspace members"` |
+| Continue the latest session | `pi-rs --continue` |
+| Choose a saved session | `pi-rs --resume` |
+| Stream events as JSON lines | `pi-rs --mode json "Explain the project layout"` |
+| Serve RPC over standard input and output | `pi-rs --mode rpc` |
+| Export a saved conversation | `pi-rs --export session.jsonl session.html` |
+| Check for or install a new release | `pi-rs self-update` (or `pi-rs self-update --check`, `--tag vX.Y.Z`) |
 
 ### Interactive commands
 
@@ -96,7 +96,7 @@ In the editor, type `/model` to pick a model. Use **↑ / ↓** to move, **Enter
 
 ## Configuration
 
-The agent directory defaults to `~/.pi/agent`. Override it with `--agent-dir` or `PI_CODING_AGENT_DIR`. If you also use the original pi, choose a separate directory to keep the two installations' settings and sessions independent.
+The agent directory defaults to `~/.pi-rs/agent` (isolated from the original `pi`'s `~/.pi/agent`). Override it with `--agent-dir` or `PI_RS_AGENT_DIR` (falls back to `PI_CODING_AGENT_DIR` when `PI_RS_AGENT_DIR` is unset). Project-local configuration still reads `.pi/` inside repositories so existing project skills, prompts, and MCP files work out of the box.
 
 | Path in the agent directory | Purpose |
 | --- | --- |
@@ -108,12 +108,12 @@ The agent directory defaults to `~/.pi/agent`. Override it with `--agent-dir` or
 
 Common API key variables include `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `GEMINI_API_KEY`. Never put credentials in source files or commit `auth.json`.
 
-In interactive mode, `pi` checks GitHub Releases in the background (cached for 24 hours in `update-check.json`) and shows a header notice when a newer version is available. To disable automatic update checks, toggle **Check for updates** in `/settings`, set `"checkForUpdates": false` in global `settings.json`, or set `PI_DISABLE_UPDATE_CHECK=1`.
+In interactive mode, `pi-rs` checks GitHub Releases in the background (cached for 24 hours in `update-check.json`) and shows a header notice when a newer version is available. To disable automatic update checks, toggle **Check for updates** in `/settings`, set `"checkForUpdates": false` in global `settings.json`, or set `PI_DISABLE_UPDATE_CHECK=1`.
 
 **Before opening an unfamiliar repository**, review its project settings, extensions, and MCP servers. The agent can change files and execute commands with your permissions. To limit the built-in tools to inspection and skip project resources, extensions, and MCP, run:
 
 ```sh
-pi --no-project --no-extensions --no-mcp --tools read,grep,find,ls
+pi-rs --no-project --no-extensions --no-mcp --tools read,grep,find,ls
 ```
 
 This limits available tools; it is not an operating-system sandbox. Review session exports before sharing them.
@@ -126,7 +126,7 @@ This limits available tools; it is not an operating-system sandbox. Review sessi
 | [pi-agent](crates/pi-agent/) | Agent loop, state, and tool validation |
 | [pi-tui](crates/pi-tui/) | Terminal rendering, editor, and input handling |
 | [pi-mcp](crates/pi-mcp/) | MCP client, JSON-RPC, and transports |
-| [pi-coding-agent](crates/pi-coding-agent/) | `pi` executable, sessions, configuration, and extensions |
+| [pi-coding-agent](crates/pi-coding-agent/) | `pi-rs` executable, sessions, configuration, and extensions |
 
 ```sh
 cargo fmt --all -- --check
@@ -139,7 +139,7 @@ Provider tests use simulated responses and local fixtures. Put OpenSSL CLI (`ope
 
 ## Contributing
 
-For a bug report, include the operating system, terminal, `pi --version`, reproduction steps, and expected and actual results. Remove credentials and private session content. For code changes, add a regression test and run the checks above.
+For a bug report, include the operating system, terminal, `pi-rs --version`, reproduction steps, and expected and actual results. Remove credentials and private session content. For code changes, add a regression test and run the checks above.
 
 ## License and attribution
 

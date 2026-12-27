@@ -106,7 +106,7 @@ export const isWriteToolResult = (e) => e.toolName === "write";
 export const isGrepToolResult = (e) => e.toolName === "grep";
 export const isFindToolResult = (e) => e.toolName === "find";
 export const isLsToolResult = (e) => e.toolName === "ls";
-export const getAgentDir = () => process.env.PI_CODING_AGENT_DIR || (process.env.HOME + "/.pi/agent");
+export const getAgentDir = () => process.env.PI_RS_AGENT_DIR || process.env.PI_CODING_AGENT_DIR || ((process.env.HOME || process.env.USERPROFILE || "") + "/.pi-rs/agent");
 export const withFileMutationQueue = async (_p, fn) => fn();
 export class CustomEditor {}
 export class DynamicBorder {}

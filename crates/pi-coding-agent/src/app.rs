@@ -64,7 +64,7 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
     crate::self_update::cleanup_old_binary();
     if args.first().map(String::as_str) == Some("self-update") {
         let parsed = match SelfUpdateArgs::try_parse_from(
-            std::iter::once("pi self-update".to_owned()).chain(args.into_iter().skip(1)),
+            std::iter::once("pi-rs self-update".to_owned()).chain(args.into_iter().skip(1)),
         ) {
             Ok(parsed) => parsed,
             Err(e) if !e.use_stderr() => {
@@ -99,7 +99,7 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
         )
         .await;
     }
-    let mut parsed = match Args::try_parse_from(std::iter::once("pi".to_owned()).chain(args)) {
+    let mut parsed = match Args::try_parse_from(std::iter::once("pi-rs".to_owned()).chain(args)) {
         Ok(parsed) => parsed,
         Err(e) if e.kind() == clap::error::ErrorKind::DisplayVersion => {
             println!("{}", crate::config::VERSION);
@@ -200,7 +200,10 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
         && parsed.mode.is_none()
     {
         if parsed.messages.len() != 2 {
-            eprintln!("Usage: pi login <provider> ({})", crate::oauth::PROVIDERS);
+            eprintln!(
+                "Usage: pi-rs login <provider> ({})",
+                crate::oauth::PROVIDERS
+            );
             return 1;
         }
         return match crate::oauth::login(&auth, &parsed.messages[1], |msg| eprintln!("{msg}")).await

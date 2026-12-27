@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-用 Rust 编写的终端编程助手。你可以让 `pi` 解释代码、编辑文件、运行命令，也可以通过 JSON 事件流或 RPC 把它接入脚本和其他应用。
+用 Rust 编写的终端编程助手（`pi-rs`）。你可以让 `pi-rs` 解释代码、编辑文件、运行命令，也可以通过 JSON 事件流或 RPC 把它接入脚本和其他应用。
 
 本项目是 Mario Zechner 和 Earendil Inc. 开发的 [pi](https://github.com/badlogic/pi-mono) 的 Rust 重写版，目标是兼容原版的会话、设置与凭据格式，并保持工具行为和事件顺序一致。
 
@@ -34,14 +34,14 @@
 cargo build --release --locked
 ```
 
-Linux 和 macOS 的可执行文件为 `target/release/pi`，Windows 为 `target\release\pi.exe`。如果希望在任意目录使用 `pi` 命令，也可以直接通过 Cargo 安装：
+Linux 和 macOS 的可执行文件为 `target/release/pi-rs`，Windows 为 `target\release\pi-rs.exe`。如果希望在任意目录使用 `pi-rs` 命令，也可以直接通过 Cargo 安装：
 
 ```sh
 cargo install --locked --path crates/pi-coding-agent
-pi --help
+pi-rs --help
 ```
 
-如果系统中已经安装了其他版本的 `pi`，请显式指定本地可执行文件。在 PowerShell 中运行 `.\target\release\pi.exe --help`。
+由于可执行文件名为 `pi-rs` 且全局目录默认使用 `~/.pi-rs/agent`，可以与原版 Node.js `pi` 并存而不会产生 `PATH` 或配置冲突。在 PowerShell 中也可以直接运行本地构建产物 `.\target\release\pi-rs.exe --help`。
 
 ## 快速开始
 
@@ -60,25 +60,25 @@ cargo run --locked -q -p pi-coding-agent -- --model faux/faux-1 --no-project --n
 可以登录支持的提供商，也可以通过环境变量配置 API 密钥。以使用 ChatGPT 账户为例：
 
 ```sh
-pi login openai-codex
-pi --list-models
-pi
+pi-rs login openai-codex
+pi-rs --list-models
+pi-rs
 ```
 
-在编辑器中输入 `/model` 打开模型列表，按 **↑ / ↓** 移动、**Enter** 确认、**Esc** 取消。也可以从 `--list-models` 的输出中选择提供商和模型 ID，用 `pi --model <provider>/<id>` 指定启动模型。
+在编辑器中输入 `/model` 打开模型列表，按 **↑ / ↓** 移动、**Enter** 确认、**Esc** 取消。也可以从 `--list-models` 的输出中选择提供商和模型 ID，用 `pi-rs --model <provider>/<id>` 指定启动模型。
 
 ## 使用方法
 
 | 任务 | 命令 |
 | --- | --- |
-| 启动交互式会话 | `pi` |
-| 针对文件提问，输出结果后退出 | `pi -p "@Cargo.toml" "列出工作区成员"` |
-| 继续最近一次会话 | `pi --continue` |
-| 从列表选择历史会话 | `pi --resume` |
-| 逐行输出 JSON 事件 | `pi --mode json "解释项目目录结构"` |
-| 通过标准输入和输出提供 RPC 接口 | `pi --mode rpc` |
-| 将已保存的会话导出为 HTML | `pi --export session.jsonl session.html` |
-| 检查或更新到最新发行版 | `pi self-update`（支持 `--check`、`--tag vX.Y.Z`、`--force`） |
+| 启动交互式会话 | `pi-rs` |
+| 针对文件提问，输出结果后退出 | `pi-rs -p "@Cargo.toml" "列出工作区成员"` |
+| 继续最近一次会话 | `pi-rs --continue` |
+| 从列表选择历史会话 | `pi-rs --resume` |
+| 逐行输出 JSON 事件 | `pi-rs --mode json "解释项目目录结构"` |
+| 通过标准输入和输出提供 RPC 接口 | `pi-rs --mode rpc` |
+| 将已保存的会话导出为 HTML | `pi-rs --export session.jsonl session.html` |
+| 检查或更新到最新发行版 | `pi-rs self-update`（支持 `--check`、`--tag vX.Y.Z`、`--force`） |
 
 ### 交互命令
 
@@ -93,7 +93,7 @@ pi
 
 ## 配置
 
-默认配置目录为 `~/.pi/agent`。通过 `--agent-dir` 或环境变量 `PI_CODING_AGENT_DIR` 可以指定其他目录。如果同时使用原版 pi，建议指定独立目录，避免两个版本共用设置和会话。
+默认配置目录为 `~/.pi-rs/agent`（与原版 `~/.pi/agent` 独立隔离）。通过 `--agent-dir` 或环境变量 `PI_RS_AGENT_DIR` 可以指定其他目录（未设置时兼容回退 `PI_CODING_AGENT_DIR`）。仓库内的项目级目录仍兼容读取 `.pi/`，可直接复用已有项目的技能、提示模板与 MCP 配置。
 
 | 配置目录下的路径 | 用途 |
 | --- | --- |
@@ -110,7 +110,7 @@ pi
 **打开不熟悉的仓库前**，请先检查项目配置、扩展和 MCP 服务器。助手可以使用当前用户的权限修改文件、执行命令。如果只想查看代码，可以限制内置工具，并跳过项目资源、扩展和 MCP：
 
 ```sh
-pi --no-project --no-extensions --no-mcp --tools read,grep,find,ls
+pi-rs --no-project --no-extensions --no-mcp --tools read,grep,find,ls
 ```
 
 该命令只限制可用工具，不提供操作系统级沙箱。分享会话导出文件前，请检查其中是否包含敏感信息。
@@ -123,7 +123,7 @@ pi --no-project --no-extensions --no-mcp --tools read,grep,find,ls
 | [pi-agent](crates/pi-agent/) | Agent 循环、状态管理和工具校验 |
 | [pi-tui](crates/pi-tui/) | 终端渲染、编辑器和键盘输入 |
 | [pi-mcp](crates/pi-mcp/) | MCP 客户端、JSON-RPC 和传输层 |
-| [pi-coding-agent](crates/pi-coding-agent/) | `pi` 可执行程序、会话、配置和扩展 |
+| [pi-coding-agent](crates/pi-coding-agent/) | `pi-rs` 可执行程序、会话、配置和扩展 |
 
 ```sh
 cargo fmt --all -- --check
@@ -136,7 +136,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 ## 参与贡献
 
-报告问题时，请提供操作系统、终端、`pi --version` 输出、复现步骤、预期结果和实际结果，并移除凭据和私密会话内容。修改代码时，请补充回归测试并运行上述检查。
+报告问题时，请提供操作系统、终端、`pi-rs --version` 输出、复现步骤、预期结果和实际结果，并移除凭据和私密会话内容。修改代码时，请补充回归测试并运行上述检查。
 
 ## 许可证与致谢
 

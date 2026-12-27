@@ -76,16 +76,25 @@ pub struct ReleaseTarget {
     pub triple: &'static str,
     pub archive_ext: &'static str,
     pub bin_name: &'static str,
+    pub legacy_bin_name: &'static str,
     pub kind: ArchiveKind,
 }
 
 impl ReleaseTarget {
     pub fn archive_name(&self, tag: &str) -> String {
+        format!("pi-rs-{tag}-{}.{}", self.triple, self.archive_ext)
+    }
+
+    pub fn legacy_archive_name(&self, tag: &str) -> String {
         format!("pi-{tag}-{}.{}", self.triple, self.archive_ext)
     }
 
     pub fn expected_entry_path(&self, tag: &str) -> String {
-        format!("pi-{tag}-{}/{}", self.triple, self.bin_name)
+        format!("pi-rs-{tag}-{}/{}", self.triple, self.bin_name)
+    }
+
+    pub fn legacy_entry_path(&self, tag: &str) -> String {
+        format!("pi-{tag}-{}/{}", self.triple, self.legacy_bin_name)
     }
 }
 
@@ -96,7 +105,8 @@ pub fn current_target() -> Option<ReleaseTarget> {
         Some(ReleaseTarget {
             triple: "x86_64-unknown-linux-gnu",
             archive_ext: "tar.gz",
-            bin_name: "pi",
+            bin_name: "pi-rs",
+            legacy_bin_name: "pi",
             kind: ArchiveKind::TarGz,
         })
     }
@@ -105,7 +115,8 @@ pub fn current_target() -> Option<ReleaseTarget> {
         Some(ReleaseTarget {
             triple: "x86_64-pc-windows-msvc",
             archive_ext: "zip",
-            bin_name: "pi.exe",
+            bin_name: "pi-rs.exe",
+            legacy_bin_name: "pi.exe",
             kind: ArchiveKind::Zip,
         })
     }
@@ -114,7 +125,8 @@ pub fn current_target() -> Option<ReleaseTarget> {
         Some(ReleaseTarget {
             triple: "aarch64-apple-darwin",
             archive_ext: "tar.gz",
-            bin_name: "pi",
+            bin_name: "pi-rs",
+            legacy_bin_name: "pi",
             kind: ArchiveKind::TarGz,
         })
     }
@@ -758,7 +770,7 @@ pub async fn run_cli(opts: SelfUpdateOptions, agent_dir: &Path) -> i32 {
     let exe_path = match std::env::current_exe() {
         Ok(p) => std::fs::canonicalize(&p).unwrap_or(p),
         Err(e) => {
-            eprintln!("Failed to locate current pi executable: {e}");
+            eprintln!("Failed to locate current pi-rs executable: {e}");
             return 1;
         }
     };
@@ -780,15 +792,17 @@ pub async fn run_cli(opts: SelfUpdateOptions, agent_dir: &Path) -> i32 {
     .await
     {
         Ok(UpdateOutcome::AlreadyUpToDate { current, latest }) => {
-            println!("pi v{current} is already up to date (latest: v{latest}).");
+            println!("pi-rs v{current} is already up to date (latest: v{latest}).");
             0
         }
         Ok(UpdateOutcome::UpdateAvailable { current, latest }) => {
-            println!("Update available: v{current} -> v{latest}. Run `pi self-update` to install.");
+            println!(
+                "Update available: v{current} -> v{latest}. Run `pi-rs self-update` to install."
+            );
             0
         }
         Ok(UpdateOutcome::Updated { from, to, exe_path }) => {
-            println!("Updated pi: v{from} -> v{to} ({}).", exe_path.display());
+            println!("Updated pi-rs: v{from} -> v{to} ({}).", exe_path.display());
             0
         }
         Err(e) => {
@@ -861,18 +875,22 @@ async fn perform_update(
         });
     }
 
-    let archive_name = target.archive_name(&target_tag);
-    let archive_asset = release
-        .assets
-        .iter()
-        .find(|a| a.name == archive_name)
-        .ok_or_else(|| {
-            anyhow!(
-                "Release {target_tag} does not include {archive_name}. \
-                 Update from source with: cargo install --locked --git https://github.com/{}.git --tag {target_tag} pi-coding-agent --force",
-                endpoint.repo
-            )
-        })?;
+    let primary_archive = target.archive_name(&target_tag);
+    let legacy_archive = target.legacy_archive_name(&target_tag);
+    let (archive_asset, archive_name, expected_entry) = if let Some(a) =
+        release.assets.iter().find(|a| a.name == primary_archive)
+    {
+        (a, primary_archive, target.expected_entry_path(&target_tag))
+    } else if let Some(a) = release.assets.iter().find(|a| a.name == legacy_archive) {
+        // 兼容 v0.1.0–v0.1.2 改名前以 `pi-v*` 命名的历史发行包。
+        (a, legacy_archive, target.legacy_entry_path(&target_tag))
+    } else {
+        bail!(
+            "Release {target_tag} does not include {primary_archive}. \
+             Update from source with: cargo install --locked --git https://github.com/{}.git --tag {target_tag} pi-coding-agent --force",
+            endpoint.repo
+        );
+    };
     let checksums_asset = release
         .assets
         .iter()
@@ -903,7 +921,6 @@ async fn perform_update(
         "SHA-256 verification failed for {archive_name} (expected {expected_sha}, got {actual_sha})"
     );
 
-    let expected_entry = target.expected_entry_path(&target_tag);
     let exe_owned = exe_path.to_path_buf();
     let dest_dir = exe_owned
         .parent()
@@ -1156,7 +1173,8 @@ mod tests {
         let target = ReleaseTarget {
             triple: "x86_64-pc-windows-msvc",
             archive_ext: "zip",
-            bin_name: "pi.exe",
+            bin_name: "pi-rs.exe",
+            legacy_bin_name: "pi.exe",
             kind: ArchiveKind::Zip,
         };
         let archive_name = target.archive_name("v0.1.2");
@@ -1399,5 +1417,76 @@ mod tests {
             chain.contains("Blocked redirect to untrusted host"),
             "{chain}"
         );
+    }
+
+    #[tokio::test]
+    async fn updates_from_legacy_pi_archive_name() {
+        let target = ReleaseTarget {
+            triple: "x86_64-pc-windows-msvc",
+            archive_ext: "zip",
+            bin_name: "pi-rs.exe",
+            legacy_bin_name: "pi.exe",
+            kind: ArchiveKind::Zip,
+        };
+        let legacy_archive = target.legacy_archive_name("v0.1.2");
+        let legacy_entry = target.legacy_entry_path("v0.1.2");
+        let archive_bytes = make_zip(&[(&legacy_entry, b"LEGACY-0.1.2")]);
+        let sums = format!("{}  {legacy_archive}\n", sha256_hex(&archive_bytes));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let release_json = serde_json::json!({
+            "tag_name": "v0.1.2",
+            "assets": [
+                { "name": legacy_archive, "browser_download_url": format!("{base}/dl/{legacy_archive}") },
+                { "name": CHECKSUMS_ASSET_NAME, "browser_download_url": format!("{base}/dl/{CHECKSUMS_ASSET_NAME}") }
+            ]
+        })
+        .to_string();
+        let mut routes: HashMap<String, (u16, String, Vec<u8>)> = HashMap::new();
+        routes.insert(
+            format!("/repos/{DEFAULT_REPO}/releases/tags/v0.1.2"),
+            (200, "application/json".into(), release_json.into_bytes()),
+        );
+        routes.insert(
+            format!("/dl/{legacy_archive}"),
+            (200, "application/octet-stream".into(), archive_bytes),
+        );
+        routes.insert(
+            format!("/dl/{CHECKSUMS_ASSET_NAME}"),
+            (200, "text/plain".into(), sums.into_bytes()),
+        );
+        let (base, _) = spawn_mock_server_on(listener, routes).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("pi-rs.exe");
+        std::fs::write(&exe, b"OLD").unwrap();
+        let ep = UpdateEndpoint {
+            api_base: base,
+            repo: DEFAULT_REPO.into(),
+            allow_http_host: Some("127.0.0.1".into()),
+        };
+        let outcome = perform_update(
+            &SelfUpdateOptions {
+                tag: Some("v0.1.2".into()),
+                ..Default::default()
+            },
+            "0.1.1",
+            target,
+            &exe,
+            &dir.path().join("agent"),
+            &ep,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            UpdateOutcome::Updated {
+                from: "0.1.1".into(),
+                to: "0.1.2".into(),
+                exe_path: exe.clone(),
+            }
+        );
+        assert_eq!(std::fs::read(&exe).unwrap(), b"LEGACY-0.1.2");
     }
 }

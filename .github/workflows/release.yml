@@ -64,15 +64,15 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive_ext: tar.gz
-            bin_name: pi
+            bin_name: pi-rs
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive_ext: zip
-            bin_name: pi.exe
+            bin_name: pi-rs.exe
           - os: macos-latest
             target: aarch64-apple-darwin
             archive_ext: tar.gz
-            bin_name: pi
+            bin_name: pi-rs
 
     steps:
       - name: Checkout repository
@@ -106,7 +106,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          pkg_name="pi-${TAG}-${TARGET}"
+          pkg_name="pi-rs-${TAG}-${TARGET}"
           stage_dir="dist/${pkg_name}"
           mkdir -p "$stage_dir"
           cp "target/${TARGET}/release/${BIN_NAME}" "${stage_dir}/${BIN_NAME}"
@@ -125,7 +125,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $pkgName = "pi-$env:TAG-$env:TARGET"
+          $pkgName = "pi-rs-$env:TAG-$env:TARGET"
           $stageDir = Join-Path "dist" $pkgName
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
           Copy-Item "target/$env:TARGET/release/$env:BIN_NAME" (Join-Path $stageDir $env:BIN_NAME)
@@ -138,7 +138,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
-          path: dist/pi-*.${{ matrix.archive_ext }}
+          path: dist/pi-rs-*.${{ matrix.archive_ext }}
           if-no-files-found: error
           retention-days: 7
 
@@ -164,7 +164,7 @@ jobs:
           set -euo pipefail
           cd release-assets
           shopt -s nullglob
-          files=(pi-*.tar.gz pi-*.zip)
+          files=(pi-rs-*.tar.gz pi-rs-*.zip)
           if [[ ${#files[@]} -eq 0 ]]; then
             echo "No release archives found" >&2
             exit 1

@@ -20,10 +20,12 @@ impl Sandbox {
         self.dir.path().join("work")
     }
     fn cmd(&self, script: Option<Value>) -> Command {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_pi"));
+        let mut c = Command::new(env!("CARGO_BIN_EXE_pi-rs"));
         c.current_dir(self.work())
             .env("HOME", self.dir.path())
-            .env("PI_CODING_AGENT_DIR", self.dir.path().join("agent"))
+            .env("USERPROFILE", self.dir.path())
+            .env("PI_RS_AGENT_DIR", self.dir.path().join("agent"))
+            .env_remove("PI_CODING_AGENT_DIR")
             .env_remove("PI_FAUX_SCRIPT");
         for k in [
             "OPENAI_API_KEY",
@@ -643,7 +645,7 @@ fn self_update_help_invalid_flag_and_prompt_passthrough() {
     let o = sb.run(None, &["self-update", "--help"], None);
     assert!(o.status.success(), "{}", s(&o.stderr));
     let help = s(&o.stdout);
-    assert!(help.contains("pi self-update"), "{help}");
+    assert!(help.contains("pi-rs self-update"), "{help}");
     assert!(help.contains("--check"), "{help}");
     assert!(help.contains("--tag"), "{help}");
 
@@ -658,4 +660,27 @@ fn self_update_help_invalid_flag_and_prompt_passthrough() {
     );
     assert!(o.status.success(), "{}", s(&o.stderr));
     assert_eq!(s(&o.stdout).trim(), "faux: self-update");
+}
+
+#[test]
+fn pi_rs_agent_dir_overrides_legacy_env() {
+    let sb = Sandbox::new();
+    let legacy = sb.dir.path().join("legacy-agent");
+    let primary = sb.dir.path().join("primary-agent");
+    std::fs::create_dir_all(legacy.join("prompts")).unwrap();
+    std::fs::create_dir_all(primary.join("prompts")).unwrap();
+    std::fs::write(legacy.join("prompts/who.md"), "from-legacy").unwrap();
+    std::fs::write(primary.join("prompts/who.md"), "from-primary").unwrap();
+
+    let mut c = Command::new(env!("CARGO_BIN_EXE_pi-rs"));
+    let o = c
+        .current_dir(sb.work())
+        .env("PI_RS_AGENT_DIR", &primary)
+        .env("PI_CODING_AGENT_DIR", &legacy)
+        .env_remove("PI_FAUX_SCRIPT")
+        .args(["--model", "faux/faux-1", "--no-session", "-p", "/who"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", s(&o.stderr));
+    assert_eq!(s(&o.stdout).trim(), "faux: from-primary");
 }

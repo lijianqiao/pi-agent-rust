@@ -133,7 +133,7 @@ pub const BUILTIN_COMMANDS: &[(&str, &str)] = &[
         "reload",
         "Reload keybindings, extensions, skills, prompts, themes, and context files",
     ),
-    ("quit", "Quit pi"),
+    ("quit", "Quit pi-rs"),
 ];
 
 /// Options for [`run_interactive_mode`].
@@ -2245,7 +2245,7 @@ fn header_text(t: &Theme) -> String {
 fn header_text_with_update(t: &Theme, available_update: Option<&str>) -> String {
     let mut title = format!(
         "{} {}",
-        t.bold(&t.fg("accent", "pi")),
+        t.bold(&t.fg("accent", "pi-rs")),
         t.fg("dim", &format!("v{VERSION}"))
     );
     if let Some(latest) = available_update {
@@ -2253,7 +2253,7 @@ fn header_text_with_update(t: &Theme, available_update: Option<&str>) -> String 
             "  {}",
             t.fg(
                 "warning",
-                &format!("↑ v{latest} available · run pi self-update")
+                &format!("↑ v{latest} available · run pi-rs self-update")
             )
         ));
     }
@@ -3040,7 +3040,7 @@ mod tests {
         ui.start(InteractiveOptions::default()).unwrap();
         ui.handle_msg(UiMsg::UpdateAvailable("9.9.9".into()));
         ui.step(Duration::ZERO);
-        let expected = "↑ v9.9.9 available · run pi self-update";
+        let expected = "↑ v9.9.9 available · run pi-rs self-update";
         assert!(screen(&term).contains(expected), "{}", screen(&term));
 
         // 切换主题后顶部更新提示依然保留。
