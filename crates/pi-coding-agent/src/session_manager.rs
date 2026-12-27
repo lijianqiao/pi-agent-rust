@@ -477,15 +477,19 @@ fn text_blocks(b: &[Content]) -> String {
 
 /// Summary of one session file for listings.
 pub fn build_session_info(path: &Path) -> Option<SessionInfo> {
-    let text = std::fs::read_to_string(path).ok()?;
+    session_info(path, true)
+}
+fn session_info(path: &Path, full: bool) -> Option<SessionInfo> {
+    use std::io::BufRead;
+    let reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
     let mut header: Option<SessionHeader> = None;
     let mut name = None;
     let mut count = 0;
     let mut first = String::new();
     let mut all: Vec<String> = vec![];
     let mut last_activity: Option<i64> = None;
-    for line in text.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
+    for line in reader.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(&line.ok()?) else {
             continue;
         };
         if header.is_none() {
@@ -506,7 +510,7 @@ pub fn build_session_info(path: &Path) -> Option<SessionInfo> {
             continue;
         }
         count += 1;
-        let Ok(entry) = serde_json::from_value::<SessionEntry>(v.clone()) else {
+        let Ok(entry) = serde_json::from_value::<SessionEntry>(v) else {
             continue;
         };
         let Some(msg) = entry.message() else { continue };
@@ -526,7 +530,9 @@ pub fn build_session_info(path: &Path) -> Option<SessionInfo> {
         if first.is_empty() && matches!(msg, AgentMessage::User(_)) {
             first = text.clone();
         }
-        all.push(text);
+        if full {
+            all.push(text);
+        }
     }
     let h = header?;
     let modified = last_activity
@@ -636,6 +642,10 @@ pub fn build_context_entries<'a>(
 ) -> Vec<&'a SessionEntry> {
     let by_id = index(entries);
     let path = build_session_path(entries, leaf_id, &by_id);
+    compact_path(path)
+}
+
+fn compact_path(path: Vec<&SessionEntry>) -> Vec<&SessionEntry> {
     let Some(ci) = path
         .iter()
         .rposition(|e| matches!(e.kind, EntryKind::Compaction { .. }))
@@ -712,7 +722,9 @@ pub fn build_session_projection(
     entries: &[SessionEntry],
     leaf_id: Option<Option<&str>>,
 ) -> SessionProjection {
-    let ctx_entries = build_context_entries(entries, leaf_id);
+    project(build_context_entries(entries, leaf_id), true)
+}
+fn project(ctx_entries: Vec<&SessionEntry>, include_sources: bool) -> SessionProjection {
     let mut edits: HashMap<&str, &Option<ContextReplacement>> = HashMap::new();
     for e in &ctx_entries {
         if let EntryKind::ContextEdit {
@@ -734,6 +746,10 @@ pub fn build_session_projection(
                 edits.get(e.id.as_str()).copied(),
             )
         };
+        if !include_sources {
+            messages.extend(visible);
+            continue;
+        }
         messages.extend_from_slice(&visible);
         projected.push(ProjectedEntry {
             source: e.clone(),
@@ -776,7 +792,7 @@ pub fn build_session_context(
             _ => {}
         }
     }
-    let messages = build_session_projection(entries, leaf_id).messages;
+    let messages = project(compact_path(path), false).messages;
     SessionContext {
         messages,
         thinking_level: thinking,
@@ -1002,11 +1018,14 @@ impl SessionManager {
 
     /// Sessions of the cwd, most recently active first.
     pub fn list(cwd: &str, session_dir: Option<&Path>) -> Vec<SessionInfo> {
+        Self::list_info(cwd, session_dir, true)
+    }
+    pub(crate) fn list_info(cwd: &str, session_dir: Option<&Path>, full: bool) -> Vec<SessionInfo> {
         let (dir, filter) = Self::lookup_dir(cwd, session_dir);
         let rc = resolve_abs(cwd);
         let mut v: Vec<SessionInfo> = jsonl_files(&dir)
             .iter()
-            .filter_map(|p| build_session_info(p))
+            .filter_map(|p| session_info(p, full))
             .filter(|s| !filter || session_cwd_matches(&s.cwd, &rc))
             .collect();
         v.sort_by_key(|a| std::cmp::Reverse(a.modified_ms));
@@ -1230,6 +1249,10 @@ impl SessionManager {
             timestamp: now_iso(),
             kind,
         };
+        self.commit_entry(entry)
+    }
+    fn commit_entry(&mut self, entry: SessionEntry) -> Result<String, String> {
+        let id = entry.id.clone();
         let prev = self.leaf_id.clone();
         self.entries.push(entry.clone());
         self.ids.insert(id.clone());
@@ -1319,17 +1342,7 @@ impl SessionManager {
                 system_message,
             },
         };
-        let prev = self.leaf_id.clone();
-        self.entries.push(entry.clone());
-        self.ids.insert(id.clone());
-        self.leaf_id = Some(id.clone());
-        if let Err(e) = self.persist_entry(&entry) {
-            self.entries.pop();
-            self.ids.remove(&id);
-            self.leaf_id = prev;
-            return Err(e.to_string());
-        }
-        Ok(id)
+        self.commit_entry(entry)
     }
 
     pub fn append_custom_entry(

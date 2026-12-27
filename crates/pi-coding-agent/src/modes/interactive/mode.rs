@@ -62,6 +62,7 @@ pub enum UiMsg {
     PromptDone,
     /// 后台检测到更新的发布版本，用于在顶部标题行展示提示。
     UpdateAvailable(String),
+    Sessions(u64, Vec<crate::session_manager::SessionInfo>),
 }
 
 /// App-level key actions (`app.*` keybindings), queued by the input listener.
@@ -168,6 +169,7 @@ pub struct InteractiveUi {
     footer: Rc<RefCell<Footer>>,
 
     actions: Rc<RefCell<VecDeque<Action>>>,
+    session_list_generation: u64,
     picker_open: Rc<Cell<bool>>,
     picker: Option<(PickerKind, Rc<RefCell<Picker>>)>,
 
@@ -274,6 +276,7 @@ impl InteractiveUi {
             footer,
             actions,
             picker_open,
+            session_list_generation: 0,
             picker: None,
             streaming: None,
             pending_tools: HashMap::new(),
@@ -838,6 +841,14 @@ impl InteractiveUi {
                 self.show_status("Navigated to selected point");
             }
             UiMsg::PromptDone => {}
+            UiMsg::Sessions(generation, items) => {
+                if generation == self.session_list_generation
+                    && matches!(self.picker, Some((PickerKind::Session, _)))
+                {
+                    self.close_picker();
+                    self.show_sessions(items);
+                }
+            }
             UiMsg::UpdateAvailable(latest) => {
                 self.available_update = Some(latest);
                 self.refresh_header();
@@ -1436,6 +1447,7 @@ impl InteractiveUi {
 
     /// After new/resume/fork/clone: the chat, footer and completions follow the new session.
     fn after_session_switch(&mut self) {
+        self.session_list_generation += 1;
         let s = self.session();
         let settings = s.settings.read();
         let mut warnings = Vec::new();
@@ -1655,6 +1667,7 @@ impl InteractiveUi {
     }
 
     fn close_picker(&mut self) {
+        self.session_list_generation += 1;
         {
             let mut slot = self.editor_slot.borrow_mut();
             slot.clear();
@@ -1769,8 +1782,20 @@ impl InteractiveUi {
                 sm.session_file().map(|p| p.to_path_buf()),
             )
         };
-        let mut sessions = SessionManager::list(&cwd, dir.as_deref());
-        sessions.retain(|i| Some(&i.path) != current.as_ref() && i.message_count > 0);
+        self.session_list_generation += 1;
+        let generation = self.session_list_generation;
+        let tx = self.tx.clone();
+        self.open_picker(
+            PickerKind::Session,
+            Picker::new(&self.theme, "Loading sessions…", vec![]),
+        );
+        self.handle.spawn_blocking(move || {
+            let mut sessions = SessionManager::list_info(&cwd, dir.as_deref(), false);
+            sessions.retain(|i| Some(&i.path) != current.as_ref() && i.message_count > 0);
+            let _ = tx.send(UiMsg::Sessions(generation, sessions));
+        });
+    }
+    fn show_sessions(&mut self, sessions: Vec<crate::session_manager::SessionInfo>) {
         if sessions.is_empty() {
             self.show_status("No other sessions in this directory");
             return;
