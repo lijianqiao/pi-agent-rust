@@ -336,20 +336,19 @@ fn validate_links(rows: &[Value]) -> Result<(), String> {
             }
         }
     }
-    let mut done = HashSet::new();
-    let mut path = HashSet::new();
+    let mut visited = HashMap::new();
     for &id in parents.keys() {
         let mut current = Some(id);
         while let Some(key) = current {
-            if done.contains(key) {
+            if let Some(&origin) = visited.get(key) {
+                if origin == id {
+                    return Err("Cycle in session entries".into());
+                }
                 break;
             }
-            if !path.insert(key) {
-                return Err("Cycle in session entries".into());
-            }
+            visited.insert(key, id);
             current = parents.get(key).copied().flatten();
         }
-        done.extend(path.drain());
     }
     Ok(())
 }
