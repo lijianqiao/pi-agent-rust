@@ -306,10 +306,12 @@ fn execute() -> Result<()> {
     );
     let all = plan.is_some();
     if let Some(data) = plan {
+        let _progress = crate::cli_feedback::Progress::new("Removing local data…");
         data.remove()
             .context("Cleanup incomplete. Program kept. Check remaining files before retrying.")?
     }
     drop(id);
+    let _progress = crate::cli_feedback::Progress::new("Removing pi-rs…");
     #[cfg(windows)]
     remove_program(&exe, &digest)?;
     #[cfg(not(windows))]

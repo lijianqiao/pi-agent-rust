@@ -12,6 +12,7 @@
 //! 5. **24 小时更新检查缓存**：交互模式启动时在后台检查 `<agent_dir>/update-check.json`，缓存未过期直接比对，
 //!    过期则以 5 秒超时异步查询并在发现新版本时通知界面，网络失败静默忽略。
 
+use crate::cli_feedback::Progress;
 use crate::config::{get_update_check_path, VERSION};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use futures::StreamExt;
@@ -478,6 +479,12 @@ async fn download_archive_with_sha256(
         );
     }
 
+    let size = resp
+        .content_length()
+        .map(|n| format!(" / {:.1}", n as f64 / 1e6))
+        .unwrap_or_default();
+    let progress = Progress::new("Downloading update…");
+    let mut last = 0;
     let temp = NamedTempFile::new().context("Failed to create temporary download file")?;
     let mut async_file = tokio::fs::File::from_std(temp.reopen()?);
     let mut hasher = Sha256::new();
@@ -490,6 +497,13 @@ async fn download_archive_with_sha256(
             total <= max_bytes,
             "Release archive exceeds size limit ({max_bytes} bytes)"
         );
+        if total - last >= 131072 {
+            last = total;
+            progress.update(format!(
+                "Downloading update… {:.1}{size} MB",
+                total as f64 / 1e6
+            ));
+        }
         hasher.update(&chunk);
         tokio::io::AsyncWriteExt::write_all(&mut async_file, &chunk).await?;
     }
@@ -869,7 +883,9 @@ async fn perform_update(
     };
 
     let client = build_http_client(DOWNLOAD_TIMEOUT, endpoint.allow_http_host.clone())?;
+    let check = Progress::new("Checking for updates…");
     let release = fetch_release(&client, endpoint, requested_tag.as_deref()).await?;
+    drop(check);
     if let Some(tag) = &requested_tag {
         ensure!(
             release.tag_name == *tag,
@@ -960,6 +976,7 @@ async fn perform_update(
         .find(|a| a.name == CHECKSUMS_ASSET_NAME)
         .ok_or_else(|| anyhow!("Release {target_tag} is missing {CHECKSUMS_ASSET_NAME}"))?;
 
+    let verify = Progress::new("Fetching checksums…");
     let checksums_bytes = fetch_bounded_bytes(
         &client,
         &checksums_asset.browser_download_url,
@@ -972,6 +989,7 @@ async fn perform_update(
         String::from_utf8(checksums_bytes).context("SHA256SUMS.txt is not valid UTF-8")?;
     let expected_sha = parse_sha256sums(&checksums_text, &archive_name)?;
 
+    drop(verify);
     let (downloaded_archive, actual_sha) = download_archive_with_sha256(
         &client,
         &archive_asset.browser_download_url,
@@ -981,9 +999,10 @@ async fn perform_update(
     .await?;
     ensure!(
         actual_sha == expected_sha,
-        "SHA-256 verification failed for {archive_name} (expected {expected_sha}, got {actual_sha})"
+        "Checksum mismatch. Nothing was installed. SHA-256 verification failed for {archive_name} (expected {expected_sha}, got {actual_sha})"
     );
 
+    let _install = Progress::new("Installing update…");
     let exe_owned = exe_path.to_path_buf();
     let dest_dir = exe_owned
         .parent()

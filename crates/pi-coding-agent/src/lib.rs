@@ -19,6 +19,7 @@ pub mod model_resolver;
 pub mod modes;
 mod oauth;
 pub use oauth::{login, AuthEvent, DeviceCode};
+mod cli_feedback;
 mod packages;
 pub mod prompt_templates;
 pub mod resolve_config;
