@@ -85,65 +85,84 @@ fn search_file(
     display: &str,
     re: &regex::Regex,
     context: usize,
+    cancel: &CancellationToken,
     out: &mut dyn FnMut(Event) -> bool,
-) -> bool {
-    let Ok(bytes) = std::fs::read(path) else {
-        return true;
+) -> anyhow::Result<bool> {
+    use std::io::{BufRead, BufReader, Read};
+    let Ok(file) = std::fs::File::open(path) else {
+        return Ok(true);
     };
+    let mut reader = BufReader::with_capacity(8192, file);
     // rg skips binary files (NUL byte) when searching a directory.
-    if bytes[..bytes.len().min(8192)].contains(&0) {
-        return true;
+    if reader.fill_buf()?.contains(&0) {
+        return Ok(true);
     }
-    let text = String::from_utf8_lossy(&bytes);
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let matches: Vec<bool> = lines
-        .iter()
-        .map(|l| re.is_match(l.trim_end_matches('\n').trim_end_matches('\r')))
-        .collect();
-    let mut emitted_until = 0usize; // next line index not yet emitted
-    for (i, &m) in matches.iter().enumerate() {
-        if !m {
-            continue;
+    let mut previous = std::collections::VecDeque::<(usize, String)>::new();
+    let mut buffered = 0;
+    let mut row = 0usize;
+    let mut until = 0;
+    let mut bytes = Vec::new();
+    loop {
+        if cancel.is_cancelled() {
+            return Ok(false);
         }
-        let from = i.saturating_sub(context).max(emitted_until);
-        for (j, line) in lines.iter().enumerate().take(i).skip(from) {
+        bytes.clear();
+        let n = reader
+            .by_ref()
+            .take(16 * 1024 * 1024 + 1)
+            .read_until(b'\n', &mut bytes)?;
+        if n == 0 {
+            break;
+        }
+        anyhow::ensure!(
+            n <= 16 * 1024 * 1024,
+            "Search line exceeds 16 MiB in {display}"
+        );
+        row += 1;
+        let text = String::from_utf8_lossy(&bytes);
+        let hit = re.is_match(text.trim_end_matches('\n').trim_end_matches('\r'));
+        if hit {
+            for (line_number, text) in previous.drain(..) {
+                if !out(Event {
+                    file: display.into(),
+                    line_number,
+                    text,
+                    is_match: false,
+                }) {
+                    return Ok(false);
+                }
+            }
+            buffered = 0;
+            until = row.saturating_add(context);
+        }
+        if row <= until {
+            // trailing context (stops early at the next match, which is emitted by its own iteration)
             if !out(Event {
                 file: display.into(),
-                line_number: j + 1,
-                text: line.to_string(),
-                is_match: matches[j],
+                line_number: row,
+                text: text.into_owned(),
+                is_match: hit,
             }) {
-                return false;
+                return Ok(false);
             }
-        }
-        if i >= emitted_until
-            && !out(Event {
-                file: display.into(),
-                line_number: i + 1,
-                text: lines[i].to_string(),
-                is_match: true,
-            })
-        {
-            return false;
-        }
-        // trailing context (stops early at the next match, which is emitted by its own iteration)
-        let mut j = i + 1;
-        while j < lines.len() && j <= i.saturating_add(context) && !matches[j] {
-            if !out(Event {
-                file: display.into(),
-                line_number: j + 1,
-                text: lines[j].to_string(),
-                is_match: false,
-            }) {
-                return false;
+        } else if context > 0 {
+            if previous.len() == context {
+                if let Some((_, s)) = previous.pop_front() {
+                    buffered -= s.len() + std::mem::size_of::<(usize, String)>();
+                }
             }
-            j += 1;
+            buffered += text.len() + std::mem::size_of::<(usize, String)>();
+            anyhow::ensure!(
+                buffered <= 16 * 1024 * 1024,
+                "Search context exceeds 16 MiB in {display}"
+            );
+            previous.push_back((row, text.into_owned()));
         }
-        emitted_until = j.max(i + 1);
     }
-    true
+    Ok(true)
 }
 
+#[async_trait]
 #[async_trait]
 impl AgentTool for GrepTool {
     fn name(&self) -> &str {
@@ -266,10 +285,11 @@ fn grep_blocking(
             } else {
                 format!("{}-{}- {t}", ev.file, ev.line_number)
             };
+            let len = line.len();
             if output_bytes as i64 - 1 <= DEFAULT_MAX_BYTES as i64 {
-                output_lines.push(line.clone());
+                output_lines.push(line);
             }
-            output_bytes += line.len() + 1;
+            output_bytes += len + 1;
             output_line_count += 1;
         };
         if !limit_hit {
@@ -321,7 +341,7 @@ fn grep_blocking(
                 .unwrap_or(entry.path())
                 .to_string_lossy()
                 .replace('\\', "/");
-            if !search_file(entry.path(), &rel, &re, context, &mut on_event) {
+            if !search_file(entry.path(), &rel, &re, context, cancel, &mut on_event)? {
                 break;
             }
         }
@@ -330,7 +350,7 @@ fn grep_blocking(
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        search_file(&search_path, &name, &re, context, &mut on_event);
+        search_file(&search_path, &name, &re, context, cancel, &mut on_event)?;
     }
     if cancel.is_cancelled() {
         anyhow::bail!("Operation aborted");
@@ -395,6 +415,14 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn large_context_is_bounded_by_input() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("x"), "one\ntwo\nthree\nfour").unwrap();
+        let t = GrepTool::new(d.path());
+        let a = run(&t, json!({"path":"x","pattern":"two","context":1e20})).await;
+        assert!(a.contains("four") && a.contains("one"));
+    }
     #[tokio::test]
     async fn greps_with_context_glob_and_gitignore() {
         let d = tempfile::tempdir().unwrap();
