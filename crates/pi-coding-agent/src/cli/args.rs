@@ -18,7 +18,7 @@ fn thinking(value: &str) -> Result<ThinkingLevel, String> {
     name = "pi-rs",
     version,
     about = "Terminal coding agent",
-    after_help = "Packages: pi-rs install|remove|update|list [-l] [source]\nLogin: pi-rs login <provider>\nSelf-update: pi-rs self-update [--check] [--tag <tag>] [--force]"
+    after_help = "Packages: pi-rs install|remove|update|list [-l] [source]\nLogin: pi-rs login <provider>\nUninstall: pi-rs uninstall\nSelf-update: pi-rs self-update [--check] [--tag <tag>] [--force]"
 )]
 pub struct Args {
     /// Manage packages in the project .pi directory

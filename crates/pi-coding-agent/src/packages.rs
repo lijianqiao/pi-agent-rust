@@ -65,6 +65,14 @@ fn run(cmd: &mut Command) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn is_managed_cache(root: &Path, dir: &Path) -> bool {
+    let marker = dir.join(".pi-source");
+    marker
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() < 16384)
+        && fs::read_to_string(marker).is_ok_and(|s| remote(&s) && cache(root, &s) == dir)
+}
+
 fn managed(dir: &Path, src: &str) -> Result<()> {
     ensure!(
         !dir.is_symlink() && fs::read_to_string(dir.join(".pi-source"))? == src,

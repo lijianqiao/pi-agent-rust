@@ -742,3 +742,12 @@ fn resume_requires_interaction() {
         );
     }
 }
+
+#[test]
+fn uninstall_never_runs_without_terminal() {
+    let sb = Sandbox::new();
+    let out = sb.run(None, &["uninstall"], None);
+    assert!(!out.status.success() && s(&out.stderr).contains("interactive terminal"));
+    let out = sb.run(None, &["uninstall", "--help"], None);
+    assert!(out.status.success() && s(&out.stdout).contains("pi-rs uninstall"));
+}

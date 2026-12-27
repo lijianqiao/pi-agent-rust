@@ -61,6 +61,21 @@ enum AppMode {
 
 /// Run `pi` with `args` (without the program name). Returns the exit code.
 pub async fn run(args: Vec<String>, env: Env) -> i32 {
+    if args.first().is_some_and(|s| s == "uninstall") {
+        return crate::uninstall::run(&args[1..], &env);
+    }
+    let exclusive =
+        args.first().is_some_and(|s| s == "self-update") && !args.iter().any(|s| s == "--check");
+    let _install_guard = match std::env::current_exe()
+        .map_err(anyhow::Error::from)
+        .and_then(|p| crate::uninstall::installation_lock(&p, exclusive))
+    {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
     crate::self_update::cleanup_old_binary();
     if args.first().map(String::as_str) == Some("self-update") {
         let parsed = match SelfUpdateArgs::try_parse_from(

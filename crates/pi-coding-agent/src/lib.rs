@@ -33,3 +33,4 @@ pub mod skills;
 pub mod system_prompt;
 pub mod tools;
 mod trust;
+mod uninstall;

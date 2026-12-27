@@ -568,8 +568,11 @@ fn extract_binary_to_dir(
         ArchiveKind::TarGz => {
             let file = std::fs::File::open(archive_path)?;
             let decoder = flate2::read::GzDecoder::new(file);
-            let mut archive = tar::Archive::new(decoder);
-            for entry in archive.entries()? {
+            let mut archive = tar::Archive::new(
+                decoder.take(max_bytes.saturating_mul(2).saturating_add(1024 * 1024)),
+            );
+            for (idx, entry) in archive.entries()?.enumerate() {
+                ensure!(idx < 4096, "Too many archive entries");
                 let mut entry = entry?;
                 let path = entry.path()?;
                 let Some(norm) = normalize_archive_entry_path(&path) else {
@@ -590,6 +593,7 @@ fn extract_binary_to_dir(
         ArchiveKind::Zip => {
             let file = std::fs::File::open(archive_path)?;
             let mut archive = zip::ZipArchive::new(file)?;
+            ensure!(archive.len() <= 4096, "Too many archive entries");
             for i in 0..archive.len() {
                 let mut entry = archive.by_index(i)?;
                 let Some(enclosed) = entry.enclosed_name() else {
@@ -638,6 +642,11 @@ fn replace_executable(exe_path: &Path, staged: NamedTempFile) -> Result<()> {
         let backup = exe_path.with_file_name(name);
         std::fs::rename(exe_path, &backup).context("无法为当前程序创建更新备份")?;
         if let Err(err) = staged.persist_noclobber(exe_path) {
+            ensure!(
+                !exe_path.try_exists()?,
+                "Installation target changed. Backup kept at {}",
+                backup.display()
+            );
             std::fs::rename(&backup, exe_path).with_context(|| {
                 format!(
                     "安装失败（{}），无法回滚，原程序保留在 {}",
@@ -664,16 +673,17 @@ pub fn cleanup_old_binary() {
 }
 
 #[cfg(windows)]
-fn cleanup_old_binary_at(exe_path: &Path) {
+pub(crate) fn backup_markers(exe_path: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
     let Some(parent) = exe_path.parent() else {
-        return;
+        return out;
     };
     let Some(base) = exe_path.file_name().and_then(|n| n.to_str()) else {
-        return;
+        return out;
     };
     let prefix = format!("{base}.pi-rs-update.");
     let Ok(entries) = std::fs::read_dir(parent) else {
-        return;
+        return out;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -689,7 +699,14 @@ fn cleanup_old_binary_at(exe_path: &Path) {
         {
             continue;
         }
-        let marker = entry.path();
+        out.push(entry.path());
+    }
+    out
+}
+
+#[cfg(windows)]
+fn cleanup_old_binary_at(exe_path: &Path) {
+    for marker in backup_markers(exe_path) {
         match std::fs::remove_file(marker.with_extension("old")) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => continue,
             _ => {
