@@ -156,23 +156,33 @@ impl AgentTool for EditTool {
             };
             let shown = candidate.spelling.clone();
             let raw = tokio::fs::read(&candidate.absolute_path).await?;
-            let raw = String::from_utf8_lossy(&raw).into_owned();
+            let (final_content, diff) = if let Ok(raw) = std::str::from_utf8(&raw) {
+                check()?;
+                let (bom, content) = split_bom(raw);
+                let normalized = normalize_to_lf(content);
+                let applied = apply_edits_to_normalized_content(&normalized, &edits, &shown)?;
+                let diff = generate_edit_diff(&shown, &applied.base_content, &applied.new_content);
+                check()?;
+                let final_content = format!(
+                    "{bom}{}",
+                    if content == normalized {
+                        applied.new_content
+                    } else {
+                        apply_replacements_to_original(content, &applied.replacements)
+                    }
+                );
+                (final_content.into_bytes(), diff)
+            } else {
+                let bytes = edit_mixed(&raw, &edits)?;
+                let diff = generate_edit_diff(
+                    &shown,
+                    &String::from_utf8_lossy(&raw),
+                    &String::from_utf8_lossy(&bytes),
+                );
+                (bytes, diff)
+            };
             check()?;
-            let (bom, content) = split_bom(&raw);
-            let normalized = normalize_to_lf(content);
-            let applied = apply_edits_to_normalized_content(&normalized, &edits, &shown)?;
-            let diff = generate_edit_diff(&shown, &applied.base_content, &applied.new_content);
-            check()?;
-            let final_content = format!(
-                "{bom}{}",
-                if content == normalized {
-                    applied.new_content.clone()
-                } else {
-                    apply_replacements_to_original(content, &applied.replacements)
-                }
-            );
-            tokio::fs::write(&candidate.absolute_path, final_content.as_bytes()).await?;
-            check()?;
+            tokio::fs::write(&candidate.absolute_path, final_content).await?;
             let mut details = json!({ "diff": diff.diff, "patch": diff.patch });
             if let Some(l) = diff.first_changed_line {
                 details["firstChangedLine"] = json!(l);
@@ -185,6 +195,59 @@ impl AgentTool for EditTool {
         })
         .await
     }
+}
+
+// 非 UTF-8 文件只允许在完整有效片段内精确匹配，不能用替换字符推算字节偏移。
+fn edit_mixed(raw: &[u8], edits: &[Edit]) -> anyhow::Result<Vec<u8>> {
+    let mut spans = Vec::new();
+    for edit in edits {
+        anyhow::ensure!(!edit.old_text.is_empty(), "Empty search text");
+        let mut offset = 0;
+        let mut found = None;
+        for chunk in raw.utf8_chunks() {
+            for (i, _) in chunk.valid().match_indices(&edit.old_text) {
+                anyhow::ensure!(found.is_none(), "Ambiguous match in non-UTF-8 file");
+                found = Some(offset + i);
+            }
+            offset += chunk.valid().len() + chunk.invalid().len();
+        }
+        let start = found.ok_or_else(|| {
+            anyhow::anyhow!("Non-UTF-8 file requires an exact match inside valid text")
+        })?;
+        spans.push((start, start + edit.old_text.len(), edit.new_text.as_bytes()));
+    }
+    spans.sort_unstable_by_key(|s| s.0);
+    let mut out = Vec::with_capacity(raw.len());
+    let mut at = 0;
+    for (start, end, new) in spans {
+        anyhow::ensure!(start >= at, "Overlapping edits");
+        out.extend_from_slice(&raw[at..start]);
+        out.extend_from_slice(new);
+        at = end;
+    }
+    out.extend_from_slice(&raw[at..]);
+    anyhow::ensure!(out != raw, "No changes made");
+    Ok(out)
+}
+
+#[test]
+fn invalid_bytes_are_never_reencoded() {
+    let edit = |old: &str| Edit {
+        old_text: old.into(),
+        new_text: "ONE".into(),
+    };
+    assert_eq!(
+        edit_mixed(b"one\r\n\xffthree", &[edit("one")]).unwrap(),
+        b"ONE\r\n\xffthree"
+    );
+    assert!(edit_mixed(b"x\xffy", &[edit("x�y")]).is_err());
+    assert!(edit_mixed(b"x\xffx", &[edit("x")]).is_err());
+    assert_eq!(
+        apply_edits_to_normalized_content("aaa", &[edit("aa")], "p")
+            .unwrap()
+            .new_content,
+        "ONEa"
+    );
 }
 
 #[cfg(test)]
