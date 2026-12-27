@@ -287,8 +287,20 @@ impl Extension for ProcessExtension {
         let r = tokio::select! {
             r = &mut call => r,
             _ = cancel.cancelled() => {
-                self.notify("tool/cancel", json!({"toolCallId": tool_call_id})).await;
-                call.await
+                match tokio::time::timeout(Duration::from_secs(2), async {
+                    self.notify("tool/cancel", json!({"toolCallId": tool_call_id})).await;
+                    call.await
+                }).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        if let Some(mut child) = self.child.lock().unwrap().take() {
+                            let _ = child.start_kill();
+                        }
+                        self.pending.lock().unwrap().clear();
+                        self.updates.lock().unwrap().clear();
+                        Err(anyhow::anyhow!("Extension did not respond to cancellation"))
+                    }
+                }
             }
         };
         self.updates.lock().unwrap().remove(tool_call_id);
