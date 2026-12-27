@@ -102,17 +102,20 @@ impl SseParser {
                     continue;
                 }
             }
-            self.event_bytes = self.event_bytes.saturating_add(ch.len_utf8());
-            if self.event_bytes > self.max_event_bytes.saturating_add(1024) {
-                return Err(McpError::other("MCP SSE frame exceeds byte budget"));
-            }
             match ch {
                 '\r' | '\n' => {
                     self.skip_lf = ch == '\r';
                     let line = std::mem::take(&mut self.line);
                     self.process(&line, &mut out)?;
                 }
-                c => self.line.push(c),
+                c => {
+                    if self.line.len().saturating_add(c.len_utf8())
+                        > self.max_event_bytes.saturating_add(1024)
+                    {
+                        return Err(McpError::other("MCP SSE frame exceeds byte budget"));
+                    }
+                    self.line.push(c);
+                }
             }
         }
         Ok(out)
@@ -136,6 +139,13 @@ impl SseParser {
         }
         if line.starts_with(':') {
             return Ok(());
+        }
+        self.event_bytes = self
+            .event_bytes
+            .saturating_add(line.len())
+            .saturating_add(1);
+        if self.event_bytes > self.max_event_bytes.saturating_add(1024) {
+            return Err(McpError::other("MCP SSE frame exceeds byte budget"));
         }
         let (field, value) = match line.find(':') {
             Some(i) => (
@@ -707,7 +717,12 @@ mod tests {
         assert_eq!(p.feed("data: new\n\n").unwrap()[0].data, "new");
         assert!(p.feed(&"x".repeat(2049)).is_err());
         p.reconnect();
-        assert!(p.feed(&": comment\n".repeat(300)).is_err());
+        p.feed("data: hello\r").unwrap();
+        assert!(p.feed(&"\n: 心跳\r".repeat(300)).unwrap().is_empty());
+        assert_eq!(p.feed("\ndata: world\n\n").unwrap()[0].data, "hello\nworld");
+        assert!(p.feed(&format!(":{}", "中".repeat(700))).is_err());
+        p.reconnect();
+        assert!(p.feed(&"event: abc\n: ping\n".repeat(200)).is_err());
         let mut small = SseParser::new(4);
         assert!(small.feed("data: 12345\n").is_err());
     }
