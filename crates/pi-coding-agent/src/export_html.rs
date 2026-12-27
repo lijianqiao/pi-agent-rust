@@ -266,7 +266,7 @@ pub fn export_from_file(
     if !path.exists() {
         return Err(format!("File not found: {}", path.display()));
     }
-    let sm = SessionManager::open(&path, None, None).map_err(|e| e.to_string())?;
+    let sm = SessionManager::open_readonly(&path)?;
     let html = generate_html(&session_data(&sm, None, None), &theme());
     let out = output_path
         .map(|p| PathBuf::from(normalize_path(p)))
@@ -319,4 +319,18 @@ fn export_protects_source_and_aliases() {
     }
     assert_eq!(std::fs::read(&src).unwrap(), b"session");
     write_export_html(&src, &dir.path().join("new"), "ok").unwrap();
+}
+
+#[test]
+fn export_never_repairs_input() {
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("s.jsonl");
+    let raw = br#"{"type":"session","id":"s","timestamp":"t","cwd":"cwd","version":2}
+{broken"#;
+    std::fs::write(&src, raw).unwrap();
+    SessionManager::open_readonly(&src).unwrap();
+    assert_eq!(std::fs::read(&src).unwrap(), raw);
+    std::fs::write(&src, "").unwrap();
+    assert!(SessionManager::open_readonly(&src).is_err());
+    assert_eq!(src.metadata().unwrap().len(), 0);
 }

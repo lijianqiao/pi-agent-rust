@@ -315,26 +315,41 @@ pub fn migrate_session_entries(entries: &mut [Value]) -> bool {
 /// Raw JSON lines of a session file; malformed lines are skipped. Returns `[]` when the
 /// first line is not a session header.
 pub fn load_raw_entries(path: &Path) -> Vec<Value> {
-    let Ok(bytes) = std::fs::read(path) else {
-        return vec![];
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    let entries: Vec<Value> = text
-        .split('\n')
-        .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect();
-    match entries.first() {
-        Some(h) if h["type"] == "session" && h["id"].is_string() => {}
-        _ => return vec![],
-    }
-    // Repair a file whose last line has no newline, so the next append starts a new line.
-    if !text.is_empty() && !text.ends_with('\n') {
-        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(path) {
-            let _ = f.write_all(b"\n");
+    read_rows(path).map(|v| v.0).unwrap_or_default()
+}
+
+fn read_rows(path: &Path) -> Result<(Vec<Value>, usize, bool), String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mut skipped = 0;
+    let mut entries = vec![];
+    for line in bytes
+        .strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(&bytes)
+        .split(|b| *b == b'\n')
+    {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        match serde_json::from_slice::<Value>(line) {
+            Ok(v) => entries.push(v),
+            Err(_) => skipped += 1,
         }
     }
-    entries
+    if !bytes.is_empty()
+        && !entries
+            .first()
+            .is_some_and(|h| h["type"] == "session" && h["id"].is_string())
+    {
+        return Err(format!(
+            "Session file is not a valid {APP_NAME} session: {}",
+            path.display()
+        ));
+    }
+    Ok((
+        entries,
+        skipped,
+        !bytes.is_empty() && !bytes.ends_with(b"\n"),
+    ))
 }
 
 /// First parsed entry of a file if it is a session header.
@@ -1008,12 +1023,38 @@ impl SessionManager {
         v
     }
 
+    pub(crate) fn open_readonly(file: &Path) -> Result<Self, String> {
+        let (mut rows, skipped, _) = read_rows(file)?;
+        if rows.is_empty() {
+            return Err("Empty session".into());
+        }
+        migrate_session_entries(&mut rows);
+        let n = rows.len() - 1;
+        let h: SessionHeader =
+            serde_json::from_value(rows[0].clone()).map_err(|e| e.to_string())?;
+        let mut sm = Self::in_memory(&h.cwd, Default::default());
+        sm.load_raw(rows);
+        let skipped = skipped + n - sm.entries.len();
+        if skipped > 0 {
+            eprintln!("Warning: skipped {skipped} invalid session entries");
+        }
+        Ok(sm)
+    }
+
     /// Switch to another session file (resume, branching).
     pub fn set_session_file(&mut self, file: &Path) -> Result<(), String> {
         let path = PathBuf::from(resolve_abs(&file.to_string_lossy()));
         self.session_file = Some(path.clone());
         if path.exists() {
-            let mut raw = load_raw_entries(&path);
+            let (mut raw, _, missing) = read_rows(&path)?;
+            // Repair a file whose last line has no newline, so the next append starts a new line.
+            if missing {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .and_then(|mut f| f.write_all(b"\n"))
+                    .map_err(|e| e.to_string())?;
+            }
             if raw.is_empty() {
                 // An empty file becomes a fresh session; a non-empty non-session file is an error.
                 if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 0 {
