@@ -1206,9 +1206,13 @@ impl SessionManager {
             save_session(&f, &self.file_text(), true)?;
             self.flushed = true;
         } else {
-            let mut file = std::fs::OpenOptions::new().append(true).open(&f)?;
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&f)?;
             file.lock()?;
-            let len = file.metadata()?.len();
+            use std::io::{Seek, SeekFrom};
+            let len = file.seek(SeekFrom::End(0))?;
             if let Err(err) = file.write_all((serde_json::to_string(entry)? + "\n").as_bytes()) {
                 file.set_len(len)?;
                 return Err(err);
