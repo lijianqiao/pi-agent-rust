@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/pi-ai", "crates/pi-agent", "crates/pi-tui", "crates/pi-mcp", "crates/pi-coding-agent"]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 license = "LicenseRef-MITNC-1.0"
 rust-version = "1.89"
