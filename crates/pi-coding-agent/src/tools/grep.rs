@@ -128,7 +128,7 @@ fn search_file(
         }
         // trailing context (stops early at the next match, which is emitted by its own iteration)
         let mut j = i + 1;
-        while j < lines.len() && j <= i + context && !matches[j] {
+        while j < lines.len() && j <= i.saturating_add(context) && !matches[j] {
             if !out(Event {
                 file: display.into(),
                 line_number: j + 1,
@@ -280,7 +280,7 @@ fn grep_blocking(
             match_count += 1;
             if match_count >= limit {
                 limit_hit = true;
-                trailing_end = ev.line_number + context;
+                trailing_end = ev.line_number.saturating_add(context);
             }
             return true;
         }
