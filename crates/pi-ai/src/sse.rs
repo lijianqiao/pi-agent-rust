@@ -24,17 +24,31 @@ impl SseParser {
     }
 
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
-        self.buf.extend_from_slice(chunk);
         let mut out = vec![];
-        while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
-            let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
+        let mut tail = chunk;
+        while let Some(pos) = tail.iter().position(|&b| b == b'\n') {
+            let line = &tail[..pos];
+            tail = &tail[pos + 1..];
+            if self.buf.is_empty() {
+                self.line(
+                    &String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line)),
+                    &mut out,
+                );
+            } else {
+                let mut buf = std::mem::take(&mut self.buf);
+                buf.extend_from_slice(line);
+                self.line(
+                    &String::from_utf8_lossy(buf.strip_suffix(b"\r").unwrap_or(&buf)),
+                    &mut out,
+                );
+                buf.clear();
+                if buf.capacity() > 65536 {
+                    buf.shrink_to(65536);
+                }
+                self.buf = buf;
             }
-            let line = String::from_utf8_lossy(&line).into_owned();
-            self.line(&line, &mut out);
         }
+        self.buf.extend_from_slice(tail);
         out
     }
 
@@ -135,6 +149,33 @@ mod tests {
         assert_eq!(ev[0].data, "{\"a\":1}");
         assert_eq!(ev[1].data, "x\ny");
     }
+    #[test]
+    fn fragmented_events_match_whole_input() {
+        let mut bytes = ": comment\r\nid: 42\r\nevent: go\ndata: 中文🙂\r\ndata: x\n\n\n\n"
+            .as_bytes()
+            .to_vec();
+        bytes.extend_from_slice(b"data: bad\xff\n\ndata: end");
+        let mut whole = SseParser::new();
+        let mut expected = whole.feed(&bytes);
+        expected.extend(whole.finish());
+        for mut seed in 1..64usize {
+            let mut p = SseParser::new();
+            let mut out = vec![];
+            let mut rest = bytes.as_slice();
+            while !rest.is_empty() {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let (head, tail) = rest.split_at((1 + seed % 13).min(rest.len()));
+                out.extend(p.feed(head));
+                rest = tail;
+            }
+            out.extend(p.finish());
+            assert_eq!(out, expected);
+        }
+        whole.feed(&vec![b'x'; 262144]);
+        whole.feed(b"\n");
+        assert!(whole.buf.capacity() <= 65536);
+    }
+
     #[test]
     fn finish_flushes() {
         let mut p = SseParser::new();
