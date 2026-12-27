@@ -80,6 +80,10 @@ impl AgentTool for ReadTool {
         let path = args["path"].as_str().unwrap_or_default().to_string();
         let offset = args.get("offset").and_then(|v| v.as_f64());
         let limit = args.get("limit").and_then(|v| v.as_f64());
+        anyhow::ensure!(
+            offset.into_iter().chain(limit).all(f64::is_finite),
+            "Invalid range"
+        );
         let candidate = find_file(&read_candidates(&path, &self.cwd))?;
         let abs = candidate.absolute_path.clone();
 
@@ -135,7 +139,7 @@ impl AgentTool for ReadTool {
             Some(o) if o != 0.0 => (o - 1.0).max(0.0) as usize,
             _ => 0,
         };
-        let start_display = start_line + 1;
+        let start_display = start_line.saturating_add(1);
         if start_line >= total {
             anyhow::bail!(
                 "Offset {} is beyond end of file ({total} lines total)",
@@ -143,7 +147,7 @@ impl AgentTool for ReadTool {
             );
         }
         let end_line = match limit {
-            Some(l) if l >= 0.0 => (start_line + l as usize).min(total),
+            Some(l) if l >= 0.0 => start_line.saturating_add(l as usize).min(total),
             Some(l) => total.saturating_sub((-l) as usize).max(start_line), // JS slice with negative end
             None => total,
         };
@@ -207,6 +211,19 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn huge_range_is_clamped() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a"), "one\ntwo").unwrap();
+        let t = ReadTool::new(d.path());
+        assert_eq!(
+            run(&t, json!({"path":"a","offset":2,"limit":1e20}))
+                .await
+                .unwrap(),
+            "two"
+        );
+        assert!(run(&t, json!({"path":"a","offset":1e20})).await.is_err());
+    }
     #[tokio::test]
     async fn reads_with_offset_limit_and_truncation() {
         let dir = tempfile::tempdir().unwrap();
