@@ -9,7 +9,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::Mutex as AsyncMutex;
 
-static QUEUES: Lazy<Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> =
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum Key {
+    Path(PathBuf),
+    File(Arc<same_file::Handle>),
+}
+
+static QUEUES: Lazy<Mutex<HashMap<Key, Arc<AsyncMutex<()>>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 fn queue_key(path: &Path) -> PathBuf {
@@ -31,24 +37,43 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = T>,
 {
-    let key = queue_key(path);
-    let lock = {
-        let mut map = QUEUES.lock().unwrap();
-        map.entry(key.clone())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
-            .clone()
+    let path_lock = Queue::get(Key::Path(queue_key(path)));
+    let _path_guard = path_lock.lock.lock().await;
+    let file = same_file::Handle::from_path(path)
+        .ok()
+        .map(|h| Queue::get(Key::File(Arc::new(h))));
+    let _file_guard = match &file {
+        Some(q) => Some(q.lock.lock().await),
+        None => None,
     };
-    let guard = lock.lock().await;
-    let out = f().await;
-    drop(guard);
-    // Drop the entry when nobody else holds or waits on it.
-    let mut map = QUEUES.lock().unwrap();
-    if let Some(l) = map.get(&key) {
-        if Arc::strong_count(l) <= 2 {
-            map.remove(&key);
+    f().await
+}
+
+struct Queue {
+    key: Key,
+    lock: Arc<AsyncMutex<()>>,
+}
+
+impl Queue {
+    fn get(key: Key) -> Self {
+        let lock = QUEUES
+            .lock()
+            .unwrap()
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        Self { key, lock }
+    }
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        // Drop the entry when nobody else holds or waits on it.
+        let mut map = QUEUES.lock().unwrap();
+        if Arc::strong_count(&self.lock) == 2 {
+            map.remove(&self.key);
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -60,11 +85,15 @@ mod tests {
     async fn same_file_is_serialized() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("f.txt");
+        std::fs::write(&p, "").unwrap();
+        let alias = dir.path().join("alias.txt");
+        std::fs::hard_link(&p, &alias).unwrap();
         let active = Arc::new(AtomicUsize::new(0));
         let max = Arc::new(AtomicUsize::new(0));
         let mut handles = vec![];
-        for _ in 0..5 {
-            let (p, active, max) = (p.clone(), active.clone(), max.clone());
+        for i in 0..5 {
+            let p = if i % 2 == 0 { &alias } else { &p };
+            let (p, active, max) = ((*p).clone(), active.clone(), max.clone());
             handles.push(tokio::spawn(async move {
                 with_file_mutation_queue(&p, || async {
                     let n = active.fetch_add(1, Ordering::SeqCst) + 1;
