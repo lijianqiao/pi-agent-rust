@@ -1,7 +1,8 @@
 //! Built-in model catalog.
 //!
 //! The data files are copied from the published `@earendil-works/pi-ai@1.10.0` npm
-//! package (`dist/providers/data/*.json`, MIT licensed) and embedded at compile time.
+//! package (dist/providers/data/*.json, MIT licensed) and embedded at compile time.
+//! Anthropic 目录同步至 1.11.0。
 
 use crate::types::Model;
 use once_cell::sync::Lazy;

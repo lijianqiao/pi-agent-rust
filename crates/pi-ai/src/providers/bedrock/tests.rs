@@ -16,6 +16,16 @@ fn model(base: &str, id: &str) -> Model {
     m
 }
 
+#[test]
+fn claude_56_regional_aliases_use_adaptive_effort() {
+    for family in ["opus", "sonnet"] {
+        let m = model("", &format!("us.anthropic.claude-{family}-5-6-20261221"));
+        let fields = additional_fields(&m, Some(ThinkingLevel::Xhigh), None).unwrap();
+        assert_eq!(fields["thinking"]["type"], "adaptive");
+        assert_eq!(fields["output_config"]["effort"], "xhigh");
+    }
+}
+
 fn tool() -> Tool {
     Tool {
         name: "read".into(),

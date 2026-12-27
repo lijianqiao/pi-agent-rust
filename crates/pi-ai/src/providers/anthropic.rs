@@ -76,6 +76,12 @@ struct Compat {
 }
 
 fn get_compat(model: &Model) -> Compat {
+    // 自定义端点的日期别名可能没有目录中的能力标记。
+    static CLAUDE_55_56: once_cell::sync::Lazy<regex::Regex> = once_cell::sync::Lazy::new(|| {
+        regex::Regex::new(r"^(?:anthropic/)?claude-(?:opus|sonnet)-5[.-][56](?:-[0-9]{8})?$")
+            .unwrap()
+    });
+    let adaptive = CLAUDE_55_56.is_match(&model.id);
     let is_openrouter = model.provider == "openrouter" || model.base_url.contains("openrouter.ai");
     let b = |k: &str, d: bool| model.compat_bool(k).unwrap_or(d);
     Compat {
@@ -90,8 +96,8 @@ fn get_compat(model: &Model) -> Compat {
         supports_cache_control_on_tools: b("supportsCacheControlOnTools", true),
         supports_temperature: b("supportsTemperature", true),
         allow_empty_signature: b("allowEmptySignature", false),
-        force_adaptive_thinking: b("forceAdaptiveThinking", false),
-        supports_mid_convo_effort: b("supportsMidConvoEffort", false),
+        force_adaptive_thinking: b("forceAdaptiveThinking", adaptive),
+        supports_mid_convo_effort: b("supportsMidConvoEffort", adaptive),
         allowed_fallback_models: model
             .compat_value("allowedFallbackModels")
             .and_then(|v| v.as_array())
@@ -1213,6 +1219,44 @@ mod tests {
         assert_eq!(h["x-api-key"], "sk-ant-api-test");
         assert_eq!(h["anthropic-version"], "2023-06-01");
         assert_eq!(h["anthropic-beta"], INTERLEAVED_THINKING_BETA);
+    }
+
+    #[test]
+    fn claude_56_effort_and_cost() {
+        use ThinkingLevel::*;
+        let ctx = normalize_context("", &[], vec![Message::User(UserMessage::new("hi"))]);
+        for (family, price) in [("opus", 4.0), ("sonnet", 2.0)] {
+            let mut m =
+                crate::models::get_model("anthropic", &format!("claude-{family}-5-6")).unwrap();
+            assert_eq!((m.context_window, m.max_tokens), (1_000_000, 128_000));
+            assert_eq!(
+                (
+                    m.cost.input,
+                    m.cost.output,
+                    m.cost.cache_read,
+                    m.cost.cache_write
+                ),
+                (price, price * 5.0, price / 20.0, price * 1.25)
+            );
+            assert_eq!(
+                m.supported_thinking_levels(),
+                [Low, Medium, High, Xhigh, Max]
+            );
+            for flag in [
+                "supportsMidConvoSystemMessages",
+                "supportsMidConvoToolChanges",
+            ] {
+                assert_eq!(m.compat_bool(flag), Some(true));
+            }
+            let req = build_request(&m, &ctx, &opts()).unwrap();
+            assert_eq!(req.body["thinking"]["type"], "adaptive");
+            m.id = format!("claude-{family}-5.6-20261221");
+            m.compat = None;
+            let mut o = opts();
+            o.reasoning = Some(Max);
+            let req = build_request(&m, &ctx, &o).unwrap();
+            assert_eq!(req.provider_thinking_level.as_deref(), Some("max"));
+        }
     }
 
     #[test]
