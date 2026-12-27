@@ -67,7 +67,6 @@ impl AgentTool for WriteTool {
             }
             check()?;
             tokio::fs::write(&abs, content.as_bytes()).await?;
-            check()?;
             Ok(
                 AgentToolResult::text(format!("Successfully wrote to {path}"))
                     .with_details(Value::Null),

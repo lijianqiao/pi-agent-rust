@@ -13,7 +13,16 @@ static QUEUES: Lazy<Mutex<HashMap<PathBuf, Arc<AsyncMutex<()>>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 fn queue_key(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| super::path_utils::lexical_normalize(path))
+    for parent in path.ancestors() {
+        if let Ok(base) = parent.canonicalize() {
+            return if path == parent {
+                base
+            } else {
+                base.join(path.strip_prefix(parent).unwrap())
+            };
+        }
+    }
+    super::path_utils::lexical_normalize(path)
 }
 
 /// Run `f` once every earlier mutation of the same file has finished.

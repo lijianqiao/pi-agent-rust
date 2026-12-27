@@ -136,7 +136,16 @@ impl AgentTool for EditTool {
         }
         let candidates = read_candidates(&path, &self.cwd);
         // Queue on the path as written (the common case); the found spelling is usually the same file.
-        let queue_path = candidates[0].absolute_path.clone();
+        // 先解析备用拼写，使读写操作锁定同一个目标。
+        let candidate = match find_file(&candidates) {
+            Ok(c) => c,
+            Err(e) => anyhow::bail!(
+                "Could not edit file: {}. {}.",
+                candidates[0].spelling,
+                access_error_text(&e)
+            ),
+        };
+        let queue_path = candidate.absolute_path.clone();
         with_file_mutation_queue(&queue_path, || async {
             let check = || {
                 if cancel.is_cancelled() {
@@ -146,14 +155,6 @@ impl AgentTool for EditTool {
                 }
             };
             check()?;
-            let candidate = match find_file(&candidates) {
-                Ok(c) => c,
-                Err(e) => anyhow::bail!(
-                    "Could not edit file: {}. {}.",
-                    candidates[0].spelling,
-                    access_error_text(&e)
-                ),
-            };
             let shown = candidate.spelling.clone();
             let raw = tokio::fs::read(&candidate.absolute_path).await?;
             let (final_content, diff) = if let Ok(raw) = std::str::from_utf8(&raw) {
