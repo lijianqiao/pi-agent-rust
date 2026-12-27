@@ -261,15 +261,6 @@ pub fn fuzzy_find_text(content: &str, old_text: &str) -> FuzzyMatchResult {
     }
 }
 
-fn count_occurrences(content: &str, old_text: &str) -> usize {
-    let fc = normalize_for_fuzzy_match(content);
-    let fo = normalize_for_fuzzy_match(old_text);
-    if fo.is_empty() {
-        return 0;
-    }
-    fc.matches(&fo).count()
-}
-
 /// Apply one or more replacements to LF-normalized content; all edits match the original.
 pub fn apply_edits_to_normalized_content(
     normalized: &str,
@@ -292,25 +283,34 @@ pub fn apply_edits_to_normalized_content(
             anyhow::bail!("edits[{i}].oldText must not be empty in {path}.");
         }
     }
-    let used_fuzzy = edits
-        .iter()
-        .any(|e| fuzzy_find_text(normalized, &e.old_text).used_fuzzy_match);
-    let base_for_replacement = if used_fuzzy {
-        normalize_for_fuzzy_match(normalized)
+    let fuzzy = std::cell::LazyCell::new(|| normalize_for_fuzzy_match(normalized));
+    let used_fuzzy = edits.iter().any(|e| {
+        !normalized.contains(&e.old_text) && fuzzy.contains(&normalize_for_fuzzy_match(&e.old_text))
+    });
+    let base = if used_fuzzy {
+        fuzzy.as_str()
     } else {
-        normalized.to_string()
+        normalized
     };
 
     let mut matched: Vec<(usize, TextReplacement)> = vec![];
     for (i, e) in edits.iter().enumerate() {
-        let m = fuzzy_find_text(&base_for_replacement, &e.old_text);
-        if !m.found {
+        let needle = normalize_for_fuzzy_match(&e.old_text);
+        let Some((index, len)) = base
+            .find(&e.old_text)
+            .map(|i| (i, e.old_text.len()))
+            .or_else(|| fuzzy.find(&needle).map(|i| (i, needle.len())))
+        else {
             if n == 1 {
                 anyhow::bail!("Could not find the exact text in {path}. The old text must match exactly including all whitespace and newlines.");
             }
             anyhow::bail!("Could not find edits[{i}] in {path}. The oldText must match exactly including all whitespace and newlines.");
-        }
-        let occ = count_occurrences(&base_for_replacement, &e.old_text);
+        };
+        let occ = if needle.is_empty() {
+            0
+        } else {
+            fuzzy.matches(&needle).count()
+        };
         if occ > 1 {
             if n == 1 {
                 anyhow::bail!("Found {occ} occurrences of the text in {path}. The text must be unique. Please provide more context to make it unique.");
@@ -320,8 +320,8 @@ pub fn apply_edits_to_normalized_content(
         matched.push((
             i,
             TextReplacement {
-                match_index: m.index,
-                match_length: m.match_length,
+                match_index: index,
+                match_length: len,
                 new_text: e.new_text.clone(),
             },
         ));
@@ -336,7 +336,7 @@ pub fn apply_edits_to_normalized_content(
     }
     let reps: Vec<TextReplacement> = matched.into_iter().map(|(_, r)| r).collect();
     let replacements = if used_fuzzy {
-        widen_replacements_to_lines(normalized, &base_for_replacement, &reps)?
+        widen_replacements_to_lines(normalized, base, &reps)?
     } else {
         reps
     };
