@@ -215,7 +215,8 @@ pub struct StdinBuffer {
     escape_timeout: Duration,
     paste_mode: bool,
     paste_buffer: String,
-    paste_tail: String,
+    paste_overflow: bool,
+    paste_rejected: bool,
     pending_kitty_printable: Option<u32>,
     /// Incomplete UTF-8 bytes from a previous `process_bytes` call.
     utf8_remainder: Vec<u8>,
@@ -239,7 +240,8 @@ impl StdinBuffer {
             escape_timeout,
             paste_mode: false,
             paste_buffer: String::new(),
-            paste_tail: String::new(),
+            paste_overflow: false,
+            paste_rejected: false,
             pending_kitty_printable: None,
             utf8_remainder: Vec::new(),
         }
@@ -292,58 +294,58 @@ impl StdinBuffer {
         }
         self.buffer.push_str(data);
 
-        if self.paste_mode {
-            let searched = format!("{}{}", self.paste_tail, self.buffer);
-            let found = searched.find(PASTE_END);
-            let end_index = found.map(|f| self.paste_buffer.len() - self.paste_tail.len() + f);
-            let buf = std::mem::take(&mut self.buffer);
-            self.paste_buffer.push_str(&buf);
-            self.paste_tail = tail_of(&searched, PASTE_END.len() - 1);
-            if let Some(end) = end_index {
-                self.finish_paste(end, out);
-            }
-            return;
-        }
-
-        if let Some(start) = self.buffer.find(PASTE_START) {
-            if start > 0 {
-                let before = self.buffer[..start].to_string();
-                let (seqs, _) = extract_complete_sequences(&before);
+        const LIMIT: usize = 16 * 1024 * 1024;
+        let input = std::mem::take(&mut self.buffer);
+        let mut rest = input.as_str();
+        while !rest.is_empty() {
+            if self.paste_mode {
+                let end = rest.find(PASTE_END);
+                let tail = if end.is_none() {
+                    tail_of(rest, PASTE_END.len() - 1)
+                } else {
+                    ""
+                };
+                let content = &rest[..end.unwrap_or(rest.len() - tail.len())];
+                if self.paste_buffer.len().saturating_add(content.len()) > LIMIT {
+                    self.paste_overflow = true;
+                    self.paste_buffer = String::new();
+                }
+                if !self.paste_overflow {
+                    self.paste_buffer.push_str(content);
+                }
+                let Some(end) = end else {
+                    self.buffer.push_str(tail);
+                    return;
+                };
+                if self.paste_overflow {
+                    self.paste_rejected = true;
+                } else {
+                    out.push(Key::paste(&self.paste_buffer));
+                }
+                self.paste_mode = false;
+                self.paste_overflow = false;
+                self.paste_buffer = String::new();
+                rest = &rest[end + PASTE_END.len()..];
+            } else {
+                let start = rest.find(PASTE_START);
+                let (seqs, remainder) =
+                    extract_complete_sequences(&rest[..start.unwrap_or(rest.len())]);
                 for s in seqs {
                     self.emit_data(&s, out);
                 }
+                let Some(start) = start else {
+                    self.buffer = remainder;
+                    return;
+                };
+                self.pending_kitty_printable = None;
+                self.paste_mode = true;
+                rest = &rest[start + PASTE_START.len()..];
             }
-            self.pending_kitty_printable = None;
-            let rest = self.buffer[start + PASTE_START.len()..].to_string();
-            self.buffer.clear();
-            self.paste_mode = true;
-            self.paste_tail = tail_of(&rest, PASTE_END.len() - 1);
-            self.paste_buffer = rest;
-            if let Some(end) = self.paste_buffer.find(PASTE_END) {
-                self.finish_paste(end, out);
-            }
-            return;
-        }
-
-        let buf = std::mem::take(&mut self.buffer);
-        let (seqs, remainder) = extract_complete_sequences(&buf);
-        self.buffer = remainder;
-        for s in seqs {
-            self.emit_data(&s, out);
         }
     }
 
-    fn finish_paste(&mut self, end: usize, out: &mut Vec<Key>) {
-        let content = self.paste_buffer[..end].to_string();
-        let remaining = self.paste_buffer[end + PASTE_END.len()..].to_string();
-        self.paste_mode = false;
-        self.paste_buffer.clear();
-        self.paste_tail.clear();
-        self.pending_kitty_printable = None;
-        out.push(Key::paste(&content));
-        if !remaining.is_empty() {
-            self.process_into(&remaining, out);
-        }
+    pub fn take_paste_rejected(&mut self) -> bool {
+        std::mem::take(&mut self.paste_rejected)
     }
 
     fn emit_data(&mut self, seq: &str, out: &mut Vec<Key>) {
@@ -419,8 +421,8 @@ impl StdinBuffer {
         self.buffer.clear();
         self.paste_mode = false;
         self.paste_buffer.clear();
-        self.paste_tail.clear();
-        self.pending_kitty_printable = None;
+        self.paste_overflow = false;
+        self.paste_rejected = false;
         self.utf8_remainder.clear();
     }
 
@@ -431,12 +433,11 @@ impl StdinBuffer {
 }
 
 /// The last `n` chars (approximately; by chars) of `s`.
-fn tail_of(s: &str, n: usize) -> String {
-    let count = s.chars().count();
-    if count <= n {
-        return s.to_string();
+fn tail_of(s: &str, n: usize) -> &str {
+    match s.char_indices().rev().nth(n - 1) {
+        Some((i, _)) => &s[i..],
+        None => s,
     }
-    s.chars().skip(count - n).collect()
 }
 
 #[cfg(test)]
@@ -482,6 +483,21 @@ mod tests {
         // WezTerm: raw ESC press followed by kitty release
         let keys = b.process("\x1b\x1b[27;1:3u");
         assert_eq!(raw(&keys), vec!["\x1b", "\x1b[27;1:3u"]);
+    }
+
+    #[test]
+    fn repeated_and_oversize_paste() {
+        let mut b = StdinBuffer::new();
+        assert_eq!(
+            b.process(&format!("{PASTE_START}x{PASTE_END}").repeat(10_000))
+                .len(),
+            10_000
+        );
+        b.process(PASTE_START);
+        assert!(b.process(&"x".repeat(16 * 1024 * 1024 + 1)).is_empty());
+        assert!(b.process("\r\x1b[20").is_empty());
+        assert_eq!(raw(&b.process("1~a")), vec!["a"]);
+        assert!(b.take_paste_rejected());
     }
 
     #[test]

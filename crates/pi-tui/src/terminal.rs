@@ -459,6 +459,9 @@ fn input_loop(
             for key in buffer.process_bytes(&bytes) {
                 shared.handle_key(key);
             }
+            if buffer.take_paste_rejected() {
+                write_stdout("\x07\r\nPaste exceeds 16 MiB and was discarded.\r\n");
+            }
             pending_since = buffer.pending_timeout().map(|_| Instant::now());
         } else if let (Some(t), Some(since)) = (buffer.pending_timeout(), pending_since) {
             if since.elapsed() >= t {
