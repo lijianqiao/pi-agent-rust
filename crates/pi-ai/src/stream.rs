@@ -168,15 +168,15 @@ impl AssistantStream {
 
     /// Drain the stream and return the final message.
     pub async fn result(mut self) -> AssistantMessage {
-        let mut last: Option<AssistantMessage> = None;
+        let mut last = None;
         while let Some(ev) = self.next().await {
-            last = Some(ev.message().clone());
+            last = Some(ev);
         }
         if let Some(m) = self.final_message.take() {
             return m;
         }
         // The writer vanished without a terminal event: report an error.
-        let mut m = last.unwrap_or_default();
+        let mut m = last.map(|ev| ev.message().clone()).unwrap_or_default();
         m.stop_reason = StopReason::Error;
         m.error_message = Some("Stream ended without a final message".into());
         m

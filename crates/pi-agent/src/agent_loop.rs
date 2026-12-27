@@ -525,22 +525,7 @@ async fn stream_assistant_response(
             }
             // 结束（done / error）：用最终消息替换部分消息，发出 message_end。
             AssistantMessageEvent::Done { .. } | AssistantMessageEvent::Error { .. } => {
-                let final_message = finalize(event.message().clone());
-                if added_partial {
-                    let last = context.messages.len() - 1;
-                    context.messages[last] = AgentMessage::Assistant(final_message.clone());
-                } else {
-                    context
-                        .messages
-                        .push(AgentMessage::Assistant(final_message.clone()));
-                    emit(&AgentEvent::MessageStart {
-                        message: AgentMessage::Assistant(final_message.clone()),
-                    });
-                }
-                emit(&AgentEvent::MessageEnd {
-                    message: AgentMessage::Assistant(final_message.clone()),
-                });
-                return final_message;
+                break;
             }
             // 文本 / 思考 / 工具调用的增量：更新部分消息并发出 message_update。
             _ => {
@@ -550,7 +535,7 @@ async fn stream_assistant_response(
                     context.messages[last] = AgentMessage::Assistant(partial.clone());
                     emit(&AgentEvent::MessageUpdate {
                         message: AgentMessage::Assistant(partial),
-                        assistant_message_event: event.clone(),
+                        assistant_message_event: event,
                     });
                 }
             }
