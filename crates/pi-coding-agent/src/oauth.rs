@@ -10,7 +10,11 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::time::{sleep, timeout};
 
-pub const PROVIDERS: &str = "anthropic, openai-codex, github-copilot";
+pub const PROVIDERS: &str = "radius, anthropic, openai-codex, github-copilot";
+pub(crate) const RADIUS: &str = "https://radius.pi.dev";
+const RADIUS_TOKEN: &str = "https://radius.pi.dev/v1/oauth/token";
+const RADIUS_ID: &str = "pi-gateway";
+const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const GITHUB_ID: &str = "Iv1.b507a08c87ecfe98";
 const COPILOT_TOKEN: &str = "https://api.github.com/copilot_internal/v2/token";
 
@@ -71,16 +75,22 @@ async fn request(req: reqwest::RequestBuilder) -> Result<Value> {
 }
 
 async fn exchange(provider: &str, endpoint: &str, params: Value) -> Result<Credential> {
-    let req = client()?.post(endpoint);
+    let req = client()?
+        .post(endpoint)
+        .header("User-Agent", pi_ai::provider::user_agent(endpoint));
     let data = request(if provider == "anthropic" {
         req.json(&params)
     } else {
         req.form(&params)
     })
     .await?;
-    let access = field(&data, "access_token")?.to_string();
-    let refresh = field(&data, "refresh_token")
-        .or_else(|_| field(&params, "refresh_token"))?
+    token_credential(provider, &data, &params)
+}
+
+fn token_credential(provider: &str, data: &Value, params: &Value) -> Result<Credential> {
+    let access = field(data, "access_token")?.to_string();
+    let refresh = field(data, "refresh_token")
+        .or_else(|_| field(params, "refresh_token"))?
         .to_string();
     let ttl = data["expires_in"]
         .as_i64()
@@ -90,6 +100,12 @@ async fn exchange(provider: &str, endpoint: &str, params: Value) -> Result<Crede
         .timestamp_millis()
         .saturating_add(ttl.saturating_mul(1000));
     let mut extra = Map::new();
+    if provider == "radius" {
+        extra.insert("gateway".into(), json!(RADIUS));
+        if let Some(scope) = data["scope"].as_str() {
+            extra.insert("scope".into(), json!(scope));
+        }
+    }
     if provider == "openai-codex" {
         let account = pi_ai::providers::openai_codex_responses::extract_account_id(&access)
             .map_err(anyhow::Error::msg)?;
@@ -137,7 +153,7 @@ async fn callback(listener: TcpListener, path: &str, state: &str) -> Result<Stri
     }
 }
 
-async fn browser(provider: &str, notify: impl Fn(String)) -> Result<Credential> {
+async fn browser(provider: &str, notify: impl Fn(AuthEvent)) -> Result<Credential> {
     let f = flow(provider)?;
     let redirect = Url::parse(f.redirect)?;
     let listener = TcpListener::bind((
@@ -171,7 +187,7 @@ async fn browser(provider: &str, notify: impl Fn(String)) -> Result<Credential> 
     } else {
         url.query_pairs_mut().append_pair("code", "true");
     }
-    notify(format!("Open this link to sign in:\n{url}"));
+    notify(AuthEvent::AuthUrl { url: url.into() });
     let code = callback(listener, redirect.path(), &state).await?;
     let mut params = json!({"grant_type":"authorization_code", "client_id":f.client_id, "redirect_uri":f.redirect, "code":code, "code_verifier":verifier});
     if provider == "anthropic" {
@@ -217,45 +233,169 @@ async fn copilot(refresh: &str) -> Result<Credential> {
     })
 }
 
-async fn device(notify: impl Fn(String)) -> Result<Credential> {
-    let http = client()?;
-    let data = request(
-        http.post("https://github.com/login/device/code")
-            .form(&[("client_id", GITHUB_ID), ("scope", "read:user")]),
-    )
-    .await?;
-    let code = field(&data, "device_code")?;
-    notify(format!(
-        "Open https://github.com/login/device and enter {}",
-        field(&data, "user_code")?
-    ));
-    let mut interval = data["interval"].as_u64().unwrap_or(5).max(1);
-    loop {
-        sleep(Duration::from_secs(interval)).await;
-        let token = request(
-            http.post("https://github.com/login/oauth/access_token")
-                .form(&[
-                    ("client_id", GITHUB_ID),
-                    ("device_code", code),
-                    ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-                ]),
-        )
-        .await?;
-        match token["error"].as_str() {
-            Some("authorization_pending") => continue,
-            Some("slow_down") => interval = interval.saturating_add(5),
-            Some(_) => bail!("GitHub device authorization failed or expired"),
-            None => return copilot(field(&token, "access_token")?).await,
+#[derive(serde::Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum AuthEvent {
+    AuthUrl { url: String },
+    DeviceCode(DeviceCode),
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceCode {
+    pub user_code: String,
+    pub verification_uri: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification_uri_complete: Option<String>,
+    pub interval_seconds: u64,
+    pub expires_in_seconds: u64,
+}
+
+impl std::fmt::Display for AuthEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AuthUrl { url } => write!(f, "请打开以下链接登录：\n{url}"),
+            Self::DeviceCode(DeviceCode {
+                user_code,
+                verification_uri,
+                verification_uri_complete,
+                ..
+            }) => {
+                if let Some(url) = verification_uri_complete {
+                    writeln!(f, "打开预填链接登录：{url}")?;
+                    write!(f, "也可在 {verification_uri} 输入验证码 {user_code}")
+                } else {
+                    write!(f, "请在 {verification_uri} 输入验证码 {user_code}")
+                }
+            }
         }
     }
 }
 
-pub async fn login(storage: &AuthStorage, provider: &str, notify: impl Fn(String)) -> Result<()> {
-    let cred = timeout(Duration::from_secs(900), async {
-        if provider == "github-copilot" {
-            device(notify).await
+fn trusted_http_url(value: &Value) -> Option<Url> {
+    let url = Url::parse(value.as_str()?).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
+}
+
+fn device_event(data: &Value, radius: bool) -> Result<DeviceCode> {
+    let user_code = field(data, "user_code")?;
+    ensure!(!user_code.chars().any(char::is_control), "设备验证码无效");
+    let uri = if radius {
+        trusted_http_url(&data["verification_uri"]).context("设备验证地址不可信")?
+    } else {
+        Url::parse("https://github.com/login/device")?
+    };
+    let complete =
+        trusted_http_url(&data["verification_uri_complete"]).filter(|u| u.origin() == uri.origin());
+    let expires = data["expires_in"]
+        .as_u64()
+        .unwrap_or(if radius { 0 } else { 900 });
+    ensure!(expires > 0, "设备验证码有效期无效");
+    Ok(DeviceCode {
+        user_code: user_code.into(),
+        verification_uri: uri.into(),
+        verification_uri_complete: complete.map(Into::into),
+        interval_seconds: data["interval"].as_u64().unwrap_or(5).clamp(1, 900),
+        expires_in_seconds: expires,
+    })
+}
+
+async fn device(
+    endpoint: &str,
+    token_endpoint: &str,
+    id: &str,
+    notify: impl Fn(AuthEvent),
+) -> Result<Credential> {
+    let http = client()?;
+    let radius = id == RADIUS_ID;
+    let scope = if radius {
+        "gateway offline_access"
+    } else {
+        "read:user"
+    };
+    let post = |url: &str| {
+        let req = http.post(url);
+        if radius {
+            req.header("User-Agent", pi_ai::provider::user_agent(url))
         } else {
-            browser(provider, notify).await
+            req
+        }
+    };
+    let data = request(post(endpoint).form(&[("client_id", id), ("scope", scope)])).await?;
+    let code = field(&data, "device_code")?;
+    let event = device_event(&data, radius)?;
+    let mut interval = event.interval_seconds;
+    let expires_in = Duration::from_secs(event.expires_in_seconds.min(900));
+    notify(AuthEvent::DeviceCode(event));
+    timeout(expires_in, async {
+        loop {
+            sleep(Duration::from_secs(interval)).await;
+            let resp = post(token_endpoint)
+                .header("Accept", "application/json")
+                .form(&[
+                    ("client_id", id),
+                    ("device_code", code),
+                    ("grant_type", DEVICE_GRANT),
+                ])
+                .send()
+                .await?;
+            let status = resp.status();
+            ensure!(
+                status.is_success() || status.as_u16() == 400,
+                "设备授权请求失败（{status}）"
+            );
+            let token: Value = resp.json().await?;
+            match token["error"].as_str() {
+                Some("authorization_pending") => continue,
+                Some("slow_down") => interval = interval.saturating_add(5),
+                None if status.is_success() && radius => {
+                    return token_credential("radius", &token, &Value::Null)
+                }
+                None if status.is_success() => {
+                    return copilot(field(&token, "access_token")?).await
+                }
+                _ => bail!("设备授权失败或验证码已过期"),
+            }
+        }
+    })
+    .await
+    .context("设备验证码已过期")?
+}
+
+pub async fn login(
+    storage: &AuthStorage,
+    provider: &str,
+    notify: impl Fn(AuthEvent),
+) -> Result<()> {
+    let cred = timeout(Duration::from_secs(900), async {
+        match provider {
+            "radius" => {
+                device(
+                    "https://radius.pi.dev/v1/oauth/device",
+                    RADIUS_TOKEN,
+                    RADIUS_ID,
+                    notify,
+                )
+                .await
+            }
+            "github-copilot" => {
+                device(
+                    "https://github.com/login/device/code",
+                    "https://github.com/login/oauth/access_token",
+                    GITHUB_ID,
+                    notify,
+                )
+                .await
+            }
+            _ => browser(provider, notify).await,
         }
     })
     .await
@@ -268,16 +408,32 @@ pub async fn refresh_if_needed(storage: &AuthStorage, provider: &str) -> Result<
         return Ok(());
     };
     let Credential::OAuth {
-        refresh, expires, ..
+        refresh,
+        expires,
+        extra,
+        ..
     } = &old
     else {
         return Ok(());
     };
+    if provider == "radius" {
+        ensure!(
+            extra.get("gateway").is_none_or(|v| v == RADIUS),
+            "Radius 凭据与网关不匹配"
+        );
+    }
     if *expires > chrono::Utc::now().timestamp_millis() + 60_000 {
         return Ok(());
     }
     let mut next = if provider == "github-copilot" {
         copilot(refresh).await?
+    } else if provider == "radius" {
+        exchange(
+            provider,
+            RADIUS_TOKEN,
+            json!({"grant_type":"refresh_token","client_id":RADIUS_ID,"refresh_token":refresh}),
+        )
+        .await?
     } else {
         let f = flow(provider)?;
         exchange(
@@ -303,6 +459,131 @@ pub async fn refresh_if_needed(storage: &AuthStorage, provider: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_prefilled_link_is_omitted_without_losing_manual_login() {
+        let mut data = json!({"user_code":"ABCD", "verification_uri":"https://example.org/pair", "expires_in":60});
+        for url in [
+            "",
+            "bad",
+            "javascript:alert(0)",
+            "file:///x",
+            "https://example.org.fake/pair",
+            "https://user@example.org/pair",
+        ] {
+            data["verification_uri_complete"] = json!(url);
+            let event = AuthEvent::DeviceCode(device_event(&data, true).unwrap());
+            let fields = serde_json::to_value(&event).unwrap();
+            assert!(fields.get("verificationUriComplete").is_none());
+            assert_eq!(fields["verificationUri"], "https://example.org/pair");
+            assert!(event.to_string().contains("ABCD"));
+        }
+        data["verification_uri"] = json!("file:///x");
+        assert!(device_event(&data, true).is_err());
+        let github = device_event(&data, false).unwrap();
+        assert_eq!(github.verification_uri, "https://github.com/login/device");
+    }
+
+    #[tokio::test]
+    async fn radius_device_login_reports_safe_link_and_polls_until_authorized() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (path, status, data) in [
+                (
+                    "/device",
+                    "200 OK",
+                    json!({"user_code":"ABCD", "device_code":"internal", "expires_in":60,
+                  "interval":1, "verification_uri":"https://example.org/pair", "verification_uri_complete":"https://example.org/pair?code=ABCD"}),
+                ),
+                (
+                    "/token",
+                    "400 Bad Request",
+                    json!({"error":"authorization_pending"}),
+                ),
+                (
+                    "/token",
+                    "200 OK",
+                    json!({"access_token":"test", "refresh_token":"test", "expires_in":600}),
+                ),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with(&format!("POST {path} ")));
+                let mut len = 0;
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(s) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = s.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).await.unwrap();
+                assert!(String::from_utf8_lossy(&body).contains("client_id=pi-gateway"));
+                socket.write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{data}", data.to_string().len()).as_bytes()).await.unwrap();
+            }
+        });
+        let credential = device(
+            &format!("{base}/device"),
+            &format!("{base}/token"),
+            RADIUS_ID,
+            |event| {
+                let fields = serde_json::to_value(event).unwrap();
+                assert_eq!(fields["type"], "device_code");
+                assert_eq!(
+                    fields["verificationUriComplete"],
+                    "https://example.org/pair?code=ABCD"
+                );
+                assert_eq!(fields["userCode"], "ABCD");
+                assert_eq!(fields["intervalSeconds"], 1);
+                assert!(!fields.to_string().contains("internal"));
+            },
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        let storage = std::sync::Arc::new(AuthStorage::in_memory(Default::default()));
+        storage.set("radius", credential).unwrap();
+        let registry = crate::model_registry::ModelRegistry::new(storage, None);
+        let mut model = pi_ai::Model::new("test", "pi-messages", "radius", RADIUS);
+        assert!(matches!(
+            registry.request_auth(&model),
+            crate::model_registry::RequestAuth::Ok {
+                api_key: Some(_),
+                ..
+            }
+        ));
+        model.base_url = "https://other.example".into();
+        assert!(matches!(
+            registry.request_auth(&model),
+            crate::model_registry::RequestAuth::Err(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn radius_rejects_foreign_gateway_before_refresh_or_use() {
+        let storage = std::sync::Arc::new(AuthStorage::in_memory(Default::default()));
+        storage
+            .set(
+                "radius",
+                Credential::OAuth {
+                    access: "test".into(),
+                    refresh: "test".into(),
+                    expires: 0,
+                    extra: Map::from_iter([("gateway".into(), json!("https://other.example"))]),
+                },
+            )
+            .unwrap();
+        assert!(refresh_if_needed(&storage, "radius").await.is_err());
+        let registry = crate::model_registry::ModelRegistry::new(storage, None);
+        assert!(registry.api_key_for_provider("radius").is_none());
+    }
 
     #[tokio::test]
     async fn valid_credentials_do_not_trigger_a_refresh() {

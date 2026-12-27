@@ -1589,7 +1589,7 @@ impl InteractiveUi {
                 let tx = self.tx.clone();
                 self.handle.spawn(async move {
                     let result = crate::oauth::login(s.registry.auth_storage(), &provider, |msg| {
-                        let _ = tx.send(UiMsg::Status(msg));
+                        let _ = tx.send(UiMsg::Status(msg.to_string()));
                     })
                     .await;
                     let _ =

@@ -458,19 +458,45 @@ impl ModelRegistry {
 
     /// The API key to send for `provider`, resolving the sources in order.
     pub fn api_key_for_provider(&self, provider: &str) -> Option<String> {
+        self.resolve_api_key(provider, None).ok().flatten()
+    }
+
+    fn resolve_api_key(
+        &self,
+        provider: &str,
+        target: Option<&Model>,
+    ) -> Result<Option<String>, String> {
         let g = self.inner.read().unwrap();
         if let Some(k) = g.runtime_keys.get(provider) {
-            return Some(k.clone());
+            return Ok(Some(k.clone()));
         }
         match self.auth.read(provider) {
-            Some(Credential::ApiKey { key: Some(k), .. }) => return Some(k),
-            Some(Credential::OAuth { access, .. }) => return Some(access),
+            Some(Credential::ApiKey { key: Some(k), .. }) => return Ok(Some(k)),
+            Some(Credential::OAuth { access, extra, .. }) => {
+                // 校验实际使用的这份凭据，避免登录刷新期间再次读取到另一网关的令牌。
+                if provider == "radius" {
+                    let foreign = extra
+                        .get("gateway")
+                        .is_some_and(|v| v != crate::oauth::RADIUS);
+                    if foreign
+                        || target.is_some_and(|m| {
+                            m.api != "pi-messages"
+                                || !reqwest::Url::parse(&m.base_url).is_ok_and(|u| {
+                                    u.origin().ascii_serialization() == crate::oauth::RADIUS
+                                })
+                        })
+                    {
+                        return Err("Radius 凭据与网关不匹配".into());
+                    }
+                }
+                return Ok(Some(access));
+            }
             _ => {}
         }
         if let Some(k) = g.providers.get(provider).and_then(|p| p.api_key.as_ref()) {
-            return resolve_config_value(k, None);
+            return Ok(resolve_config_value(k, None));
         }
-        pi_ai::env_keys::get_env_api_key(provider)
+        Ok(pi_ai::env_keys::get_env_api_key(provider))
     }
 
     /// Key and headers for one request.
@@ -502,7 +528,10 @@ impl ModelRegistry {
                     Err(e) => return RequestAuth::Err(e.to_string()),
                 }
             }
-            _ => self.api_key_for_provider(&model.provider),
+            _ => match self.resolve_api_key(&model.provider, Some(model)) {
+                Ok(key) => key,
+                Err(e) => return RequestAuth::Err(e),
+            },
         };
         let mut headers = resolve_headers(cfg.as_ref().and_then(|c| c.headers.as_ref()), None)
             .unwrap_or_default();
