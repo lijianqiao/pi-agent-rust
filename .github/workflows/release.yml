@@ -164,6 +164,12 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout release notes and history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -198,6 +204,32 @@ jobs:
             echo "Release $TAG already exists" >&2
             exit 1
           fi
+          notes=".github/releases/$TAG.md"
+          if [[ -s "$notes" ]]; then
+            title="$(head -n 1 "$notes" | sed 's/^# //')"
+            tail -n +2 "$notes" > release.md
+          else
+            title="$TAG · pi-rs 更新"
+            previous="$(git describe --abbrev=0 --tags --match 'v*' "$TAG^" 2>/dev/null || true)"
+            echo '## 本版改动' > release.md
+            git log --no-merges --format='- %s' "${previous:+$previous..}$TAG" >> release.md
+            printf '\n运行 `pi-rs self-update --tag %s` 升级。也可按下方说明手动安装。\n' "$TAG" >> release.md
+          fi
+          base="https://github.com/$GH_REPO/releases/download/$TAG"
+          {
+            printf '\n## 下载与校验\n\n'
+            printf '| 平台 | 安装包 | SHA-256 |\n| --- | --- | --- |\n'
+            while read -r hash file; do
+              case "$file" in
+                *windows*) platform='Windows x64' ;;
+                *linux*) platform='Linux x64 (glibc)' ;;
+                *darwin*) platform='macOS Apple Silicon' ;;
+                *) platform="$file" ;;
+              esac
+              printf '| %s | [%s](%s/%s) | `%s` |\n' "$platform" "$file" "$base" "$file" "$hash"
+            done < release-assets/SHA256SUMS.txt
+            printf '\n下载对应压缩包并核对 [SHA256SUMS.txt](%s/SHA256SUMS.txt)。Windows 可用 `Get-FileHash -Algorithm SHA256`，Linux 可用 `sha256sum`，macOS 可用 `shasum -a 256`。\n' "$base"
+            printf '\n解压后将 `pi-rs.exe` 或 `pi-rs` 放入 PATH 目录，运行 `pi-rs --version` 确认版本为 `%s`。压缩包内含许可证和中英文 README。\n' "${TAG#v}"
+          } >> release.md
           gh release create "$TAG" release-assets/* \
-            --title "$TAG" \
-            --generate-notes
+            --verify-tag --title "$title" --notes-file release.md
