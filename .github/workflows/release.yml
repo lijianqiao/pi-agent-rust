@@ -96,6 +96,19 @@ jobs:
           set -euo pipefail
           cargo build --locked --release --target "$TARGET"
 
+      - name: Check release binary before packaging
+        env:
+          TAG: ${{ needs.verify-version.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          BIN_NAME: ${{ matrix.bin_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${TARGET}/release/${BIN_NAME}"
+          test "v$("$bin" --version)" = "$TAG"
+          "$bin" uninstall --help
+          "$bin" self-update --help
+
       - name: Package archive (Unix)
         if: runner.os != 'Windows'
         env:
