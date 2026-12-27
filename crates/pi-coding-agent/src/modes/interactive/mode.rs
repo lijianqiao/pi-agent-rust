@@ -2216,7 +2216,8 @@ fn flatten_tree(
     leaf: Option<&str>,
     out: &mut Vec<SelectItem>,
 ) {
-    for n in nodes {
+    let mut stack: Vec<_> = nodes.iter().rev().map(|n| (n, depth)).collect();
+    while let Some((n, depth)) = stack.pop() {
         let e = &n.entry;
         let text = match e.message() {
             Some(AgentMessage::User(u)) => Some(format!("user: {}", u.content.text())),
@@ -2258,7 +2259,7 @@ fn flatten_tree(
         } else {
             depth
         };
-        flatten_tree(t, &n.children, child_depth, leaf, out);
+        stack.extend(n.children.iter().rev().map(|n| (n, child_depth)));
     }
 }
 

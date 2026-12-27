@@ -275,7 +275,9 @@ async fn handle_command(rt: &Arc<RpcRuntime>, cmd: &Value) -> Result<Option<Valu
         }
         "get_tree" => {
             let sm = s.session_manager.lock().unwrap();
-            ok(Some(json!({ "tree": sm.tree(), "leafId": sm.leaf_id() })))
+            ok(Some(
+                json!({ "tree": sm.rpc_tree()?, "leafId": sm.leaf_id() }),
+            ))
         }
         "get_last_assistant_text" => ok(Some(json!({ "text": s.last_assistant_text() }))),
         "set_session_name" => {

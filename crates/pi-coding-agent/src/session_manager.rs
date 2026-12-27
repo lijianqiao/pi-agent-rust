@@ -195,6 +195,15 @@ pub struct SessionTreeNode {
     pub label_timestamp: Option<String>,
 }
 
+impl Drop for SessionTreeNode {
+    fn drop(&mut self) {
+        let mut pending = std::mem::take(&mut self.children);
+        while let Some(mut node) = pending.pop() {
+            pending.append(&mut node.children);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionInfo {
     pub path: PathBuf,
@@ -318,6 +327,33 @@ pub fn load_raw_entries(path: &Path) -> Vec<Value> {
     read_rows(path).map(|v| v.0).unwrap_or_default()
 }
 
+fn validate_links(rows: &[Value]) -> Result<(), String> {
+    let mut parents = HashMap::new();
+    for row in rows {
+        if let Some(id) = row["id"].as_str() {
+            if parents.insert(id, row["parentId"].as_str()).is_some() {
+                return Err("Duplicate session entry ID".into());
+            }
+        }
+    }
+    let mut done = HashSet::new();
+    let mut path = HashSet::new();
+    for &id in parents.keys() {
+        let mut current = Some(id);
+        while let Some(key) = current {
+            if done.contains(key) {
+                break;
+            }
+            if !path.insert(key) {
+                return Err("Cycle in session entries".into());
+            }
+            current = parents.get(key).copied().flatten();
+        }
+        done.extend(path.drain());
+    }
+    Ok(())
+}
+
 fn read_rows(path: &Path) -> Result<(Vec<Value>, usize, bool), String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let mut skipped = 0;
@@ -344,6 +380,14 @@ fn read_rows(path: &Path) -> Result<(Vec<Value>, usize, bool), String> {
             "Session file is not a valid {APP_NAME} session: {}",
             path.display()
         ));
+    }
+    if entries
+        .first()
+        .and_then(|h| h["version"].as_u64())
+        .unwrap_or(1)
+        >= 2
+    {
+        validate_links(&entries[1..])?;
     }
     Ok((
         entries,
@@ -574,14 +618,13 @@ fn build_session_path<'a>(
     };
     let mut path = vec![];
     let mut cur = leaf;
-    let mut guard = 0;
+    let mut visited = HashSet::new();
     while let Some(e) = cur {
-        path.push(e);
-        cur = e.parent_id.as_deref().and_then(|p| by_id.get(p).copied());
-        guard += 1;
-        if guard > entries.len() {
+        if !visited.insert(&e.id) {
             break; // cycle protection
         }
+        path.push(e);
+        cur = e.parent_id.as_deref().and_then(|p| by_id.get(p).copied());
     }
     path.reverse();
     path
@@ -1487,12 +1530,13 @@ impl SessionManager {
         let start = from_id.or(self.leaf_id.as_deref());
         let mut path = vec![];
         let mut cur = start.and_then(|s| by_id.get(s).copied());
+        let mut visited = HashSet::new();
         while let Some(e) = cur {
-            path.push(e);
-            cur = e.parent_id.as_deref().and_then(|p| by_id.get(p).copied());
-            if path.len() > self.entries.len() {
+            if !visited.insert(&e.id) {
                 break;
             }
+            path.push(e);
+            cur = e.parent_id.as_deref().and_then(|p| by_id.get(p).copied());
         }
         path.reverse();
         path
@@ -1536,29 +1580,40 @@ impl SessionManager {
                 _ => roots.push(e),
             }
         }
-        fn build(
-            e: &SessionEntry,
-            children: &HashMap<&str, Vec<&SessionEntry>>,
-            labels: &HashMap<String, (String, String)>,
-        ) -> SessionTreeNode {
-            let mut kids: Vec<&SessionEntry> =
-                children.get(e.id.as_str()).cloned().unwrap_or_default();
-            kids.sort_by_key(|k| iso_to_ms(&k.timestamp).unwrap_or(0));
-            let label = labels.get(&e.id);
-            SessionTreeNode {
-                entry: e.clone(),
-                children: kids
-                    .into_iter()
-                    .map(|k| build(k, children, labels))
-                    .collect(),
-                label: label.map(|l| l.0.clone()),
-                label_timestamp: label.map(|l| l.1.clone()),
+        let mut todo: Vec<_> = roots.into_iter().rev().map(|e| (e, None)).collect();
+        let mut built = Vec::new();
+        while let Some((e, start)) = todo.pop() {
+            if let Some(start) = start {
+                let label = self.labels.get(&e.id);
+                let kids = built.split_off(start);
+                built.push(SessionTreeNode {
+                    entry: e.clone(),
+                    children: kids,
+                    label: label.map(|l| l.0.clone()),
+                    label_timestamp: label.map(|l| l.1.clone()),
+                });
+            } else {
+                todo.push((e, Some(built.len())));
+                if let Some(mut kids) = children.remove(e.id.as_str()) {
+                    kids.sort_by_key(|k| iso_to_ms(&k.timestamp).unwrap_or(0));
+                    todo.extend(kids.into_iter().rev().map(|k| (k, None)));
+                }
             }
         }
-        roots
-            .into_iter()
-            .map(|r| build(r, &children, &self.labels))
-            .collect()
+        built
+    }
+
+    // RPC 的嵌套 JSON 编码器仍使用调用栈，超深历史请用平铺条目读取。
+    pub(crate) fn rpc_tree(&self) -> Result<Vec<SessionTreeNode>, String> {
+        let tree = self.tree();
+        let mut pending: Vec<_> = tree.iter().map(|n| (n, 1)).collect();
+        while let Some((node, depth)) = pending.pop() {
+            if depth > 128 {
+                return Err("Session tree too deep for nested JSON".into());
+            }
+            pending.extend(node.children.iter().map(|n| (n, depth + 1)));
+        }
+        Ok(tree)
     }
 
     // --- branching ------------------------------------------------------------------
@@ -1833,4 +1888,23 @@ fn failed_switch_keeps_previous_session() {
     assert!(sm.set_session_file(&bad).is_err());
     assert_eq!(sm.session_file().unwrap(), before);
     assert_eq!(std::fs::read(&bad).unwrap(), b"broken");
+}
+
+#[test]
+fn rejects_invalid_links_and_handles_deep_history() {
+    use serde_json::json;
+    for rows in [
+        json!([{"id":"a"},{"id":"a"}]),
+        json!([{"id":"a","parentId":"a"}]),
+        json!([{"id":"a","parentId":"b"},{"id":"b","parentId":"a"}]),
+    ] {
+        assert!(validate_links(rows.as_array().unwrap()).is_err());
+    }
+    let mut sm = SessionManager::in_memory(".", Default::default());
+    for _ in 0..10000 {
+        sm.append_thinking_level_change("high").unwrap();
+    }
+    assert_eq!(sm.branch(None).len(), 10000);
+    assert_eq!(sm.tree().len(), 1);
+    assert!(sm.rpc_tree().is_err());
 }
