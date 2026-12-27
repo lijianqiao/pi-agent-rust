@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -84,14 +84,7 @@ fn acquire_lock(path: &Path) -> anyhow::Result<DirLock> {
             Ok(()) => return Ok(DirLock(lock)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 // A lock older than the stale window belongs to a dead process.
-                let stale = std::fs::metadata(&lock)
-                    .and_then(|m| m.modified())
-                    .map(|t| SystemTime::now().duration_since(t).unwrap_or_default() > STALE)
-                    .unwrap_or(false);
-                if stale {
-                    let _ = std::fs::remove_dir(&lock);
-                    continue;
-                }
+                // 旧策略只按时间判断；无法确认所有者时不能抢锁。
                 if std::time::Instant::now() > deadline {
                     anyhow::bail!("Lock file is already being held");
                 }
@@ -109,7 +102,7 @@ fn parse_data(content: Option<&str>) -> anyhow::Result<Data> {
         Some(c) => Ok(serde_json::from_str::<Value>(strip_bom(c))?
             .as_object()
             .cloned()
-            .unwrap_or_default()),
+            .ok_or_else(|| anyhow::anyhow!("Expected an object in auth.json"))?),
     }
 }
 
@@ -155,11 +148,12 @@ impl AuthStorage {
                         }
                     }
                 }
-                if !path.exists() {
-                    write_private(path, "{}")?;
-                }
                 let _lock = acquire_lock(path)?;
-                let current = std::fs::read_to_string(path).ok();
+                let current = match std::fs::read_to_string(path) {
+                    Ok(text) => Some(text),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e.into()),
+                };
                 let (r, next) = f(current.as_deref())?;
                 if let Some(n) = next {
                     write_private(path, &n)?;
@@ -252,22 +246,23 @@ impl AuthStorage {
 }
 
 fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let target = match path.symlink_metadata() {
+        Ok(_) => path.canonicalize()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_owned(),
+        Err(e) => return Err(e),
+    };
+    let mut tmp = tempfile::NamedTempFile::new_in(target.parent().unwrap_or(Path::new(".")))?;
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)?;
-        f.write_all(content.as_bytes())
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, content)
-    }
+    tmp.write_all(content.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(target)?;
+    Ok(())
 }
 
 /// One-off read of a stored credential without resolving key values.
@@ -285,6 +280,17 @@ pub fn read_stored_credential(provider: &str, auth_path: Option<&Path>) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn malformed_auth_is_not_overwritten() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("auth.json");
+        let s = AuthStorage::create(Some(p.clone()));
+        for bad in ["[]", "null", "{"] {
+            std::fs::write(&p, bad).unwrap();
+            assert!(s.delete("x").is_err());
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), bad);
+        }
+    }
     #[test]
     fn file_roundtrip_and_resolution() {
         let d = tempfile::tempdir().unwrap();
