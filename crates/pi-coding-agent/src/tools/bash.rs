@@ -437,7 +437,10 @@ impl AgentTool for BashTool {
                     ));
                 };
                 let wall = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
-                let (full, full_truncated) = output.read_full_output(STRUCTURED_OUTPUT_MAX_BYTES);
+                let (full, full_truncated) = tokio::task::spawn_blocking(move || {
+                    output.read_full_output(STRUCTURED_OUTPUT_MAX_BYTES)
+                })
+                .await?;
                 let mut structured = json!({ "output": full, "truncated": full_truncated, "exit_code": code, "wall_time_seconds": wall });
                 if full_truncated {
                     match &snapshot.full_output_file {

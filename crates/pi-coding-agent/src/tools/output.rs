@@ -7,7 +7,7 @@ use super::truncate::{
     truncate_tail, TruncatedBy, TruncationOptions, TruncationResult, DEFAULT_MAX_BYTES,
     DEFAULT_MAX_LINES,
 };
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,6 +65,49 @@ pub fn write_output_file(prefix: &str, extension: &str, data: &[u8]) -> std::io:
     let mut f = open_private(&path)?;
     f.write_all(data)?;
     Ok(path)
+}
+
+// 只在切点确实位于合法字符内部时退让，原始坏字节仍由 lossy 解码处理。
+fn split_char(bytes: &[u8], cut: usize) -> (usize, usize) {
+    for start in cut.saturating_sub(3)..cut {
+        let width = match bytes[start] {
+            0xc2..=0xdf => 2,
+            0xe0..=0xef => 3,
+            0xf0..=0xf4 => 4,
+            _ => continue,
+        };
+        let end = start + width;
+        if end > cut && end <= bytes.len() && std::str::from_utf8(&bytes[start..end]).is_ok() {
+            return (start, end);
+        }
+    }
+    (cut, cut)
+}
+
+fn read_window(mut file: impl Read + Seek, limit: usize) -> std::io::Result<(String, bool)> {
+    let len = file.seek(SeekFrom::End(0))?;
+    file.rewind()?;
+    if len <= limit as u64 {
+        let mut buf = vec![0; len as usize];
+        file.read_exact(&mut buf)?;
+        return Ok((String::from_utf8_lossy(&buf).into_owned(), false));
+    }
+    let head_n = limit / 2;
+    let tail_n = limit - head_n;
+    let mut head = vec![0; len.min(head_n as u64 + 3) as usize];
+    let mut tail = vec![0; len.min(tail_n as u64 + 3) as usize];
+    file.read_exact(&mut head)?;
+    file.seek(SeekFrom::Start(len - tail.len() as u64))?;
+    file.read_exact(&mut tail)?;
+    let head = &head[..split_char(&head, head_n).0];
+    let tail = &tail[split_char(&tail, tail.len() - tail_n).1..];
+    let omitted = len - head.len() as u64 - tail.len() as u64;
+    let head = String::from_utf8_lossy(head);
+    let tail = String::from_utf8_lossy(tail);
+    Ok((
+        format!("{head}\n\n[... {omitted} bytes omitted ...]\n\n{tail}"),
+        true,
+    ))
 }
 
 impl OutputAccumulator {
@@ -203,45 +246,27 @@ impl OutputAccumulator {
 
     /// Full output up to `max_bytes` (head + tail with an omission marker beyond that).
     pub fn read_full_output(&self, max_bytes: usize) -> (String, bool) {
-        match self.temp_file.as_ref().map(|(_, r)| r) {
-            None => (
-                String::from_utf8_lossy(&self.raw_chunks.concat()).into_owned(),
-                false,
-            ),
-            Some(OutputFileResult::Failed(_)) => {
-                let bytes = self.retained_text().into_bytes();
-                let mut start = bytes.len().saturating_sub(max_bytes);
-                while start < bytes.len() && (bytes[start] & 0xc0) == 0x80 {
-                    start += 1;
-                }
-                let tail = String::from_utf8_lossy(&bytes[start..]).into_owned();
-                let omitted = self.total_decoded_bytes - (bytes.len() - start);
-                if omitted == 0 {
-                    (tail, false)
-                } else {
-                    (format!("[... {omitted} bytes omitted ...]\n\n{tail}"), true)
-                }
+        let result = match self.temp_file.as_ref().map(|(_, r)| r) {
+            None => read_window(std::io::Cursor::new(self.raw_chunks.concat()), max_bytes).ok(),
+            Some(OutputFileResult::Saved(path)) => std::fs::File::open(path)
+                .and_then(|file| read_window(file, max_bytes))
+                .ok(),
+            Some(OutputFileResult::Failed(_)) => None,
+        };
+        result.unwrap_or_else(|| {
+            let text = self.retained_text();
+            let mut start = text.len().saturating_sub(max_bytes);
+            while !text.is_char_boundary(start) {
+                start += 1;
             }
-            Some(OutputFileResult::Saved(path)) => {
-                let data = std::fs::read(path).unwrap_or_default();
-                if data.len() <= max_bytes {
-                    return (String::from_utf8_lossy(&data).into_owned(), false);
-                }
-                let head_n = max_bytes / 2;
-                let tail_n = max_bytes - head_n;
-                let head = String::from_utf8_lossy(&data[..head_n]).into_owned();
-                let mut ts = data.len() - tail_n;
-                while ts < data.len() && (data[ts] & 0xc0) == 0x80 {
-                    ts += 1;
-                }
-                let tail = String::from_utf8_lossy(&data[ts..]).into_owned();
-                let omitted = data.len() - head_n - tail_n;
-                (
-                    format!("{head}\n\n[... {omitted} bytes omitted ...]\n\n{tail}"),
-                    true,
-                )
+            let tail = &text[start..];
+            let omitted = self.total_decoded_bytes.saturating_sub(tail.len());
+            if omitted == 0 {
+                (tail.to_owned(), false)
+            } else {
+                (format!("[... {omitted} bytes omitted ...]\n\n{tail}"), true)
             }
-        }
+        })
     }
 
     fn append_decoded(&mut self, text: &str) {
@@ -351,6 +376,45 @@ mod tests {
             a.snapshot(true).full_output_file,
             Some(OutputFileResult::Failed(_))
         ));
+    }
+
+    #[test]
+    fn full_output_counts_only_retained_utf8_bytes() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut a = OutputAccumulator::new("pi-test");
+        a.temp_file = Some((None, OutputFileResult::Saved(file.path().into())));
+        std::fs::write(file.path(), "ab中123😀cd").unwrap();
+        assert_eq!(
+            a.read_full_output(7),
+            ("ab\n\n[... 10 bytes omitted ...]\n\ncd".into(), true)
+        );
+        assert_eq!(a.read_full_output(14), ("ab中123😀cd".into(), false));
+        assert_eq!(
+            a.read_full_output(0),
+            ("\n\n[... 14 bytes omitted ...]\n\n".into(), true)
+        );
+        std::fs::write(file.path(), b"a\xffxy\x80z").unwrap();
+        assert_eq!(
+            a.read_full_output(4),
+            ("a�\n\n[... 2 bytes omitted ...]\n\n�z".into(), true)
+        );
+    }
+
+    #[test]
+    fn sparse_output_is_bounded_and_missing_file_uses_tail() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(128 * 1024 * 1024).unwrap();
+        let (out, truncated) = read_window(file.as_file(), 5).unwrap();
+        assert!(truncated && out.contains("134217723 bytes omitted"));
+        let mut a = OutputAccumulator::new("pi-test");
+        a.append(b"retained");
+        a.finish();
+        a.temp_file = Some((None, OutputFileResult::Saved(file.path().into())));
+        file.close().unwrap();
+        assert_eq!(
+            a.read_full_output(4),
+            ("[... 4 bytes omitted ...]\n\nined".into(), true)
+        );
     }
 
     #[test]
