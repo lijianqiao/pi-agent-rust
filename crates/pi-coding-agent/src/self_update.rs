@@ -353,7 +353,7 @@ fn build_http_client(timeout: Duration, allow_http_host: Option<String>) -> Resu
         attempt.follow()
     });
     let mut builder = Client::builder()
-        .user_agent(format!("pi-agent-rust/{VERSION}"))
+        .user_agent(pi_ai::provider::user_agent(DEFAULT_API_BASE))
         .connect_timeout(Duration::from_secs(10))
         .timeout(timeout)
         .redirect(policy);
@@ -1057,6 +1057,33 @@ mod tests {
     ) -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         spawn_mock_server_on(listener, routes).await
+    }
+
+    #[tokio::test]
+    async fn release_requests_use_the_external_provider_user_agent() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut lines = tokio::io::AsyncBufReadExt::lines(tokio::io::BufReader::new(socket));
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((key, value)) = line.split_once(':') {
+                    if key.eq_ignore_ascii_case("user-agent") {
+                        return value.trim().to_owned();
+                    }
+                }
+            }
+            panic!("缺少 User-Agent");
+        });
+        let client = build_http_client(CHECK_TIMEOUT, Some("127.0.0.1".into())).unwrap();
+        let _ = client.get(format!("http://{addr}/")).send().await;
+        assert_eq!(
+            task.await.unwrap(),
+            pi_ai::provider::user_agent(DEFAULT_API_BASE)
+        );
     }
 
     #[test]
