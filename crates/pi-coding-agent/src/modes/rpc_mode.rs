@@ -363,6 +363,7 @@ pub async fn run_rpc_mode(template: SessionOptions, session: AgentSession) -> i3
         let id = cmd.get("id").cloned();
         let rt2 = rt.clone();
         // Long commands (compact, bash) run concurrently so `abort` and queries still work.
+        let concurrent = matches!(ty.as_str(), "compact" | "bash");
         let fut = async move {
             match handle_command(&rt2, &cmd).await {
                 Ok(Some(resp)) => output(&resp),
@@ -370,7 +371,7 @@ pub async fn run_rpc_mode(template: SessionOptions, session: AgentSession) -> i3
                 Err(e) => output(&error(&id, &ty, &e)),
             }
         };
-        if matches!(cmd_type_of(line).as_deref(), Some("compact") | Some("bash")) {
+        if concurrent {
             tokio::spawn(fut);
         } else {
             fut.await;
@@ -381,12 +382,4 @@ pub async fn run_rpc_mode(template: SessionOptions, session: AgentSession) -> i3
     s.abort();
     s.abort_bash();
     0
-}
-
-fn cmd_type_of(line: &str) -> Option<String> {
-    serde_json::from_str::<Value>(line)
-        .ok()?
-        .get("type")?
-        .as_str()
-        .map(String::from)
 }
