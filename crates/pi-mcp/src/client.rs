@@ -875,23 +875,33 @@ impl McpClient {
         let (tx, rx) = oneshot::channel();
         let send_cancel = CancellationToken::new();
         let rearm = Arc::new(Notify::new());
-        self.inner.pending.lock().unwrap().insert(
-            id.clone(),
-            Pending {
-                tx,
-                send_cancel: send_cancel.clone(),
-                rearm: rearm.clone(),
-                on_progress: options.on_progress.clone(),
-                progress_token: progress_token.clone(),
-            },
-        );
-        if let Some(t) = &progress_token {
-            self.inner
-                .progress
-                .lock()
-                .unwrap()
-                .insert(t.clone(), id.clone());
+        {
+            let mut pending = self.inner.pending.lock().unwrap();
+            pending.insert(
+                id.clone(),
+                Pending {
+                    tx,
+                    send_cancel: send_cancel.clone(),
+                    rearm: rearm.clone(),
+                    on_progress: options.on_progress.clone(),
+                    progress_token: progress_token.clone(),
+                },
+            );
+            if let Some(t) = &progress_token {
+                self.inner
+                    .progress
+                    .lock()
+                    .unwrap()
+                    .insert(t.clone(), id.clone());
+            }
         }
+        struct PendingGuard<'a>(&'a Inner, &'a JsonRpcId);
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.settle(self.1, Err(McpError::aborted()));
+            }
+        }
+        let _guard = PendingGuard(&self.inner, &id);
 
         // 3. Send in the background; a failed send fails the request.
         let message = JsonRpcMessage::request(id.clone(), method, params);
