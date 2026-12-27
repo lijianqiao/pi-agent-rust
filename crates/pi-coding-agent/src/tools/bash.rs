@@ -131,14 +131,14 @@ pub async fn exec_shell(
     let started = tokio::time::Instant::now();
     let deadline = timeout_ms.map(|ms| started + Duration::from_millis(ms as u64));
     let pid = child.id();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
     let mut readers = vec![];
     if let Some(mut out) = child.stdout.take() {
         let tx = tx.clone();
         readers.push(tokio::spawn(async move {
             let mut buf = vec![0u8; 8192];
             while let Ok(n) = out.read(&mut buf).await {
-                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                if n == 0 || tx.send(buf[..n].to_vec()).await.is_err() {
                     break;
                 }
             }
@@ -149,7 +149,7 @@ pub async fn exec_shell(
         readers.push(tokio::spawn(async move {
             let mut buf = vec![0u8; 8192];
             while let Ok(n) = err.read(&mut buf).await {
-                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                if n == 0 || tx.send(buf[..n].to_vec()).await.is_err() {
                     break;
                 }
             }

@@ -39,7 +39,7 @@ pub struct OutputAccumulator {
     current_line_bytes: usize,
     has_open_line: bool,
     finished: bool,
-    temp_file: Option<(std::fs::File, OutputFileResult)>,
+    temp_file: Option<(Option<std::fs::File>, OutputFileResult)>,
 }
 
 /// Create a private temp file path `<tmp>/<prefix>-<16 hex>.<ext>`.
@@ -126,8 +126,13 @@ impl OutputAccumulator {
         self.append_decoded(&text);
         if self.temp_file.is_some() || self.should_use_temp_file() {
             self.ensure_temp_file();
-            if let Some((f, OutputFileResult::Saved(_))) = &mut self.temp_file {
-                let _ = f.write_all(data);
+            if let Some((Some(f), result)) = &mut self.temp_file {
+                if let OutputFileResult::Saved(path) = result {
+                    if let Err(e) = f.write_all(data) {
+                        let _ = std::fs::remove_file(path);
+                        self.temp_file = Some((None, OutputFileResult::Failed(e.to_string())));
+                    }
+                }
             }
         } else if !data.is_empty() {
             self.raw_chunks.push(data.to_vec());
@@ -189,7 +194,7 @@ impl OutputAccumulator {
     }
 
     pub fn close_temp_file(&mut self) {
-        if let Some((f, _)) = &mut self.temp_file {
+        if let Some((Some(f), _)) = &mut self.temp_file {
             let _ = f.flush();
         }
     }
@@ -320,36 +325,35 @@ impl OutputAccumulator {
                     }
                 }
                 self.raw_chunks.clear();
-                self.temp_file = Some((f, result));
+                self.temp_file = Some((Some(f), result));
             }
             Err(e) => {
                 // keep a dummy handle-less state
-                self.temp_file = Some((tempfile_sink(), OutputFileResult::Failed(e.to_string())));
+                self.temp_file = Some((None, OutputFileResult::Failed(e.to_string())));
             }
         }
-    }
-}
-
-fn tempfile_sink() -> std::fs::File {
-    #[cfg(unix)]
-    {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open("/dev/null")
-            .expect("open /dev/null")
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open("NUL")
-            .expect("open NUL")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_append_never_reports_saved() {
+        let mut a = OutputAccumulator::new("pi-test");
+        let file = tempfile::NamedTempFile::new().unwrap();
+        a.temp_file = Some((
+            Some(std::fs::File::open(file.path()).unwrap()),
+            OutputFileResult::Saved(file.path().into()),
+        ));
+        a.append(b"test");
+        a.finish();
+        assert!(matches!(
+            a.snapshot(true).full_output_file,
+            Some(OutputFileResult::Failed(_))
+        ));
+    }
 
     #[test]
     fn small_output_not_truncated() {
