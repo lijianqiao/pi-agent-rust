@@ -8,7 +8,7 @@
 //! 3. **完整性校验**：同步下载同版本的 `SHA256SUMS.txt`，边流式写入临时文件边计算 SHA-256；校验不通过立即中止。
 //! 4. **安全解压与原子替换**：仅提取归档内预期路径下的单个 `pi` / `pi.exe` 到当前可执行文件同目录的临时文件，
 //!    拒绝路径穿越、符号链接与超限解压。Unix 上设置 `0755` 后原子 `rename`；Windows 上先将运行中的旧 exe
-//!    重命名为 `.old`，再移入新 exe（失败自动回滚），并在下次启动时静默清理 `.old`。
+//!    移到独立备份，再安装新 exe。失败时回滚，仅为成功安装后仍被占用的备份登记清理标记。
 //! 5. **24 小时更新检查缓存**：交互模式启动时在后台检查 `<agent_dir>/update-check.json`，缓存未过期直接比对，
 //!    过期则以 5 秒超时异步查询并在发现新版本时通知界面，网络失败静默忽略。
 
@@ -599,12 +599,6 @@ fn extract_binary_to_dir(
     }
 }
 
-fn old_backup_path(exe_path: &Path) -> PathBuf {
-    let mut name = exe_path.file_name().unwrap_or_default().to_os_string();
-    name.push(".old");
-    exe_path.with_file_name(name)
-}
-
 /// 将同目录下的临时二进制替换到 `exe_path`。
 fn replace_executable(exe_path: &Path, staged: NamedTempFile) -> Result<()> {
     #[cfg(unix)]
@@ -622,63 +616,70 @@ fn replace_executable(exe_path: &Path, staged: NamedTempFile) -> Result<()> {
     }
     #[cfg(windows)]
     {
-        let mut backup = old_backup_path(exe_path);
-        if backup.exists() && std::fs::remove_file(&backup).is_err() {
-            let mut alt = exe_path.file_name().unwrap_or_default().to_os_string();
-            alt.push(format!(".old.{}", std::process::id()));
-            backup = exe_path.with_file_name(alt);
-        }
-        let staged_path = staged.into_temp_path();
-        if exe_path.exists() {
-            std::fs::rename(exe_path, &backup).with_context(|| {
+        let mut name = exe_path
+            .file_name()
+            .context("无法确定当前程序文件名")?
+            .to_owned();
+        name.push(format!(".pi-rs-update.{}.old", uuid::Uuid::new_v4()));
+        let backup = exe_path.with_file_name(name);
+        std::fs::rename(exe_path, &backup).context("无法为当前程序创建更新备份")?;
+        if let Err(err) = staged.persist_noclobber(exe_path) {
+            std::fs::rename(&backup, exe_path).with_context(|| {
                 format!(
-                    "Failed to move current executable {} aside before update",
-                    exe_path.display()
+                    "安装失败（{}），无法回滚，原程序保留在 {}",
+                    err.error,
+                    backup.display()
                 )
             })?;
+            bail!("安装失败，已恢复原程序：{}", err.error);
         }
-        if let Err(err) = staged_path.persist(exe_path) {
-            if backup.exists() {
-                let _ = std::fs::rename(&backup, exe_path);
-            }
-            bail!(
-                "Failed to install new executable to {}: {}",
-                exe_path.display(),
-                err.error
-            );
+        // 只有安装成功才允许清理旧程序。未完成的更新保留备份以便手动恢复。
+        if std::fs::remove_file(&backup).is_err() {
+            let _ = std::fs::File::create_new(backup.with_extension("cleanup"));
         }
-        // 运行中的旧文件可能仍被操作系统占用，清理失败属正常，留待下次启动清理。
-        let _ = std::fs::remove_file(&backup);
         Ok(())
     }
 }
 
-/// 清理上次 Windows 自更新遗留的 `.old` 备份文件（最佳努力，忽略任何错误）。
+/// 仅清理 Windows 更新成功后记录的备份，保留所有来源不明的 .old 文件。
 pub fn cleanup_old_binary() {
+    #[cfg(windows)]
     if let Ok(exe) = std::env::current_exe() {
-        let real = std::fs::canonicalize(&exe).unwrap_or(exe);
-        cleanup_old_binary_at(&real);
+        cleanup_old_binary_at(&std::fs::canonicalize(&exe).unwrap_or(exe));
     }
 }
 
+#[cfg(windows)]
 fn cleanup_old_binary_at(exe_path: &Path) {
-    let default_old = old_backup_path(exe_path);
-    let _ = std::fs::remove_file(&default_old);
     let Some(parent) = exe_path.parent() else {
         return;
     };
     let Some(base) = exe_path.file_name().and_then(|n| n.to_str()) else {
         return;
     };
-    let prefix = format!("{base}.old.");
-    if let Ok(entries) = std::fs::read_dir(parent) {
-        for entry in entries.flatten() {
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|n| n.starts_with(&prefix))
-            {
-                let _ = std::fs::remove_file(entry.path());
+    let prefix = format!("{base}.pi-rs-update.");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix(&prefix))
+            .and_then(|n| n.strip_suffix(".cleanup"))
+        else {
+            continue;
+        };
+        if !uuid::Uuid::try_parse(id).is_ok_and(|u| u.to_string() == id)
+            || !entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            continue;
+        }
+        let marker = entry.path();
+        match std::fs::remove_file(marker.with_extension("old")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => continue,
+            _ => {
+                let _ = std::fs::remove_file(marker);
             }
         }
     }
@@ -1329,15 +1330,30 @@ mod tests {
                 latest: "0.1.2".into(),
             }
         );
+    }
 
-        // 模拟遗留 .old 文件被启动清理逻辑删除。
-        let leftover = dir.path().join("pi.exe.old");
-        let leftover_pid = dir.path().join("pi.exe.old.9999");
-        std::fs::write(&leftover, b"old").unwrap();
-        std::fs::write(&leftover_pid, b"old").unwrap();
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_preserves_untracked_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("pi-rs.exe");
+        for suffix in [".old", ".old.manual", ".old.9999"] {
+            let user_file = dir.path().join(format!("pi-rs.exe{suffix}"));
+            std::fs::write(&user_file, b"user").unwrap();
+            cleanup_old_binary_at(&exe);
+            assert_eq!(std::fs::read(user_file).unwrap(), b"user");
+        }
+        let backup = dir.path().join(format!(
+            "pi-rs.exe.pi-rs-update.{}.old",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&backup, b"original").unwrap();
         cleanup_old_binary_at(&exe);
-        assert!(!leftover.exists());
-        assert!(!leftover_pid.exists());
+        assert!(backup.exists());
+        let marker = backup.with_extension("cleanup");
+        std::fs::File::create_new(&marker).unwrap();
+        cleanup_old_binary_at(&exe);
+        assert!(!backup.exists() && !marker.exists());
     }
 
     #[tokio::test]
