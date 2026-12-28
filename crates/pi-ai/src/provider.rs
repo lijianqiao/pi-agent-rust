@@ -48,6 +48,11 @@ pub const fn supports_codex_zstd() -> bool {
     cfg!(feature = "codex-zstd")
 }
 
+/// 当前构建是否编入了 Codex WebSocket 增量传输能力。
+pub const fn supports_codex_ws() -> bool {
+    cfg!(feature = "codex-ws")
+}
+
 pub type PayloadHook = Arc<dyn Fn(&serde_json::Value) -> Option<serde_json::Value> + Send + Sync>;
 
 /// Options for one provider request (union of TS `StreamOptions` + `SimpleStreamOptions`).

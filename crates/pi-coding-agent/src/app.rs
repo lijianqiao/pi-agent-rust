@@ -543,7 +543,10 @@ impl ResourcePolicy {
         let (cwd, agent_dir, trusted) = (&o.cwd, &o.agent_dir, o.project_trusted);
         let (mut configured, resources) = {
             let settings = o.settings.read();
-            if !matches!(settings.transport().as_str(), "auto" | "sse") {
+            let transport = settings.transport();
+            let supported = matches!(transport.as_str(), "auto" | "sse")
+                || (transport == "websocket" && pi_ai::supports_codex_ws());
+            if !supported {
                 eprintln!("当前版本不支持所配置的 transport，使用提供商默认 HTTP 流式传输");
             }
             let configured = if self.no_extensions {

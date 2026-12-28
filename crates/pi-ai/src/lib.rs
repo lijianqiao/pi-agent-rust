@@ -20,8 +20,8 @@ pub mod transcript;
 pub mod types;
 
 pub use provider::{
-    complete_simple, get_provider, register_provider, stream_simple, supports_codex_zstd,
-    ApiProvider, CacheRetention, StreamOptions, ToolChoice, Transport,
+    complete_simple, get_provider, register_provider, stream_simple, supports_codex_ws,
+    supports_codex_zstd, ApiProvider, CacheRetention, StreamOptions, ToolChoice, Transport,
 };
 pub use stream::{AssistantMessageEvent, AssistantStream, StreamWriter};
 pub use tokio_util::sync::CancellationToken;

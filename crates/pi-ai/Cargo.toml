@@ -27,6 +27,7 @@ sha2 = "0.10"
 hex = "0.4"
 crc32fast = "1"
 zstd = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = "3"
@@ -34,3 +35,4 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 codex-zstd = ["dep:zstd"]
+codex-ws = ["dep:tokio-tungstenite"]

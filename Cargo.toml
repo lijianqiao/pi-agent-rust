@@ -30,6 +30,7 @@ tar = "0.4.47"
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
 yaml-rust2 = { version = "0.13.2", default-features = false }
 zstd = { version = "0.14.6", default-features = false }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 pi-ai = { path = "crates/pi-ai" }
 pi-agent = { path = "crates/pi-agent" }
 pi-tui = { path = "crates/pi-tui" }

@@ -1,10 +1,11 @@
 //! `openai-codex-responses` API: the ChatGPT backend (`chatgpt.com/backend-api/codex/responses`)
 //! used with a ChatGPT (Plus/Pro) OAuth sign-in.
 //!
-//! Port of `packages/ai/src/api/openai-codex-responses.ts`, SSE transport only. The WebSocket
-//! transport of the TypeScript version (an optimisation with SSE fallback) is not ported; zstd
-//! request compression and the service-tier option are not ported either (the backend accepts
-//! plain JSON bodies).
+//! 实现流程：
+//! 1. 构造与上游一致的 Responses 请求体与鉴权头，支持 Grammar 自定义工具声明与回放。
+//! 2. 可选 `codex-zstd` 特性：在 SSE 通道达到阈值且显式开启时于阻塞线程池按等级 3 压缩正文。
+//! 3. 可选 `codex-ws` 特性：仅在显式 `Transport::WebSocket` 时按 `(url, account_id, session_id)` 复用连接，
+//!    严格验证增量前缀不变量后携带 `previous_response_id` 仅发后缀；仅在尚未派发任何流事件前允许安全回退 SSE。
 
 use super::common::*;
 use super::openai_responses::{
@@ -102,6 +103,7 @@ pub struct CodexRequest {
     pub body: Value,
     pub provider_thinking_level: Option<String>,
     pub grammar_inputs: std::collections::HashMap<String, String>,
+    pub account_id: String,
 }
 
 fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: Option<String>) {
@@ -223,7 +225,7 @@ pub fn build_request(
         "Authorization",
         Some(format!("Bearer {token}")),
     );
-    set_header(&mut headers, "chatgpt-account-id", Some(account_id));
+    set_header(&mut headers, "chatgpt-account-id", Some(account_id.clone()));
     set_header(
         &mut headers,
         "OpenAI-Beta",
@@ -246,6 +248,7 @@ pub fn build_request(
         body: Value::Object(body),
         provider_thinking_level: configuration_update_effort,
         grammar_inputs,
+        account_id,
     })
 }
 
@@ -383,16 +386,346 @@ async fn encode_sse_body(
     Ok((raw, false))
 }
 
-async fn run(
+/// WebSocket 增量发送前缀状态：记录除 input/previous_response_id/max_output_tokens/stream 外的请求不变部分、
+/// 上一轮已确认完整前缀（上次输入 + 上次响应输出项）及 `previous_response_id`。
+#[cfg(any(feature = "codex-ws", test))]
+#[derive(Clone, Debug, PartialEq)]
+struct WsIncrementalState {
+    invariant_body: Map<String, Value>,
+    confirmed_prefix: Vec<Value>,
+    previous_response_id: String,
+}
+
+#[cfg(any(feature = "codex-ws", test))]
+fn ws_invariant_body(body: &Value) -> Map<String, Value> {
+    let mut map = body.as_object().cloned().unwrap_or_default();
+    map.remove("input");
+    map.remove("previous_response_id");
+    map.remove("max_output_tokens");
+    map.remove("stream");
+    map
+}
+
+/// 构造 WebSocket `response.create` 帧：仅在除 input / previous_response_id / max_output_tokens 外
+/// 请求体一致，且新 input 严格以上一轮已确认前缀开头时才发送增量并附带 `previous_response_id`。
+#[cfg(any(feature = "codex-ws", test))]
+fn build_ws_create_frame(full_body: &Value, prev: Option<&WsIncrementalState>) -> (Value, bool) {
+    let mut frame = full_body.as_object().cloned().unwrap_or_default();
+    frame.remove("stream");
+    frame.insert("type".into(), json!("response.create"));
+    let current_input = full_body
+        .get("input")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let current_invariant = ws_invariant_body(full_body);
+    if let Some(prev) = prev {
+        if !prev.previous_response_id.is_empty()
+            && prev.invariant_body == current_invariant
+            && current_input.len() >= prev.confirmed_prefix.len()
+            && current_input[..prev.confirmed_prefix.len()] == prev.confirmed_prefix[..]
+        {
+            frame.insert(
+                "input".into(),
+                Value::Array(current_input[prev.confirmed_prefix.len()..].to_vec()),
+            );
+            frame.insert(
+                "previous_response_id".into(),
+                json!(prev.previous_response_id),
+            );
+            return (Value::Object(frame), true);
+        }
+    }
+    frame.remove("previous_response_id");
+    (Value::Object(frame), false)
+}
+
+#[cfg(feature = "codex-ws")]
+mod ws_transport {
+    use super::*;
+    use futures::{SinkExt, StreamExt};
+    use once_cell::sync::Lazy;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::{Duration, Instant};
+    use tokio::net::TcpStream;
+    use tokio::sync::Mutex as AsyncMutex;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+    const WS_IDLE_TTL: Duration = Duration::from_secs(300);
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct PoolKey {
+        url: String,
+        account_id: String,
+        session_id: String,
+    }
+
+    struct PooledConn {
+        stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
+        last_used: Instant,
+        incremental: Option<WsIncrementalState>,
+    }
+
+    type Slot = Arc<AsyncMutex<Option<PooledConn>>>;
+
+    static WS_POOL: Lazy<StdMutex<HashMap<PoolKey, Slot>>> =
+        Lazy::new(|| StdMutex::new(HashMap::new()));
+
+    fn pool_slot(key: &PoolKey) -> Slot {
+        let mut map = WS_POOL.lock().unwrap();
+        map.entry(key.clone())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
+            .clone()
+    }
+
+    fn to_ws_url(http_url: &str) -> Result<String, String> {
+        if let Some(rest) = http_url.strip_prefix("https://") {
+            Ok(format!("wss://{rest}"))
+        } else if let Some(rest) = http_url.strip_prefix("http://") {
+            Ok(format!("ws://{rest}"))
+        } else if http_url.starts_with("wss://") || http_url.starts_with("ws://") {
+            Ok(http_url.to_string())
+        } else {
+            Err(format!("Unsupported WebSocket scheme for URL: {http_url}"))
+        }
+    }
+
+    pub(super) enum WsAttempt {
+        Completed(StopReason),
+        /// 尚未派发任何流事件前连接/首包失败，允许安全回退到 SSE。
+        FallbackToSse,
+        /// 已派发业务事件后失败或被用户取消，严禁回退重发。
+        Error(String),
+    }
+
+    async fn connect(
+        url: &str,
+        headers: &[(String, String)],
+        options: &StreamOptions,
+    ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, String> {
+        let ws_url = to_ws_url(url)?;
+        let mut request = ws_url
+            .into_client_request()
+            .map_err(|e| format!("Invalid WebSocket request: {e}"))?;
+        let hdrs = request.headers_mut();
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("accept") || k.eq_ignore_ascii_case("content-type") {
+                continue;
+            }
+            if let (Ok(name), Ok(val)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(v),
+            ) {
+                hdrs.insert(name, val);
+            }
+        }
+        let connect_fut = tokio_tungstenite::connect_async(request);
+        let res = match options.timeout {
+            Some(t) => tokio::select! {
+                _ = options.cancel.cancelled() => return Err(ABORTED.into()),
+                r = tokio::time::timeout(t, connect_fut) => match r {
+                    Ok(inner) => inner.map_err(|e| format!("WebSocket connect failed: {e}"))?,
+                    Err(_) => return Err("WebSocket connect timed out".into()),
+                },
+            },
+            None => tokio::select! {
+                _ = options.cancel.cancelled() => return Err(ABORTED.into()),
+                r = connect_fut => r.map_err(|e| format!("WebSocket connect failed: {e}"))?,
+            },
+        };
+        Ok(res.0)
+    }
+
+    pub(super) async fn run_ws(
+        model: &Model,
+        req: &CodexRequest,
+        body: &Value,
+        options: &StreamOptions,
+        w: &mut StreamWriter,
+    ) -> WsAttempt {
+        let slot = options.session_id.as_ref().map(|sid| {
+            pool_slot(&PoolKey {
+                url: req.url.clone(),
+                account_id: req.account_id.clone(),
+                session_id: sid.clone(),
+            })
+        });
+
+        let mut pooled_guard = match &slot {
+            Some(s) => Some(s.lock().await),
+            None => None,
+        };
+
+        // 取出既有活跃连接（过期则丢弃并重建，增量状态一并清空）。
+        let mut conn = pooled_guard
+            .as_mut()
+            .and_then(|g| g.take())
+            .filter(|c| c.last_used.elapsed() < WS_IDLE_TTL);
+
+        if conn.is_none() {
+            match connect(&req.url, &req.headers, options).await {
+                Ok(stream) => {
+                    conn = Some(PooledConn {
+                        stream,
+                        last_used: Instant::now(),
+                        incremental: None,
+                    });
+                }
+                Err(e) => {
+                    if options.cancel.is_cancelled() || e == ABORTED {
+                        return WsAttempt::Error(ABORTED.into());
+                    }
+                    return WsAttempt::FallbackToSse;
+                }
+            }
+        }
+        let mut conn = conn.unwrap();
+        let (frame, _used_incremental) = build_ws_create_frame(body, conn.incremental.as_ref());
+        let payload = match serde_json::to_string(&frame) {
+            Ok(s) => s,
+            Err(e) => return WsAttempt::Error(format!("Failed to serialize WS frame: {e}")),
+        };
+
+        let send_res = tokio::select! {
+            _ = options.cancel.cancelled() => return WsAttempt::Error(ABORTED.into()),
+            r = conn.stream.send(WsMessage::Text(payload.into())) => r,
+        };
+        if send_res.is_err() {
+            // 尚未收到任何服务端事件，安全回退 SSE（连接已丢弃）。
+            return WsAttempt::FallbackToSse;
+        }
+
+        let mut state = StreamState::with_grammar(model, req.grammar_inputs.clone());
+        let mut emitted_any_event = false;
+        let mut completed_response: Option<Value> = None;
+
+        loop {
+            let next_msg = tokio::select! {
+                _ = options.cancel.cancelled() => {
+                    let _ = conn.stream.close(None).await;
+                    return WsAttempt::Error(ABORTED.into());
+                }
+                m = conn.stream.next() => m,
+            };
+            let msg = match next_msg {
+                Some(Ok(m)) => m,
+                Some(Err(e)) => {
+                    return if !emitted_any_event {
+                        WsAttempt::FallbackToSse
+                    } else {
+                        WsAttempt::Error(format!("WebSocket stream error: {e}"))
+                    };
+                }
+                None => {
+                    return if !emitted_any_event {
+                        WsAttempt::FallbackToSse
+                    } else {
+                        WsAttempt::Error("WebSocket closed before terminal response event".into())
+                    };
+                }
+            };
+
+            match msg {
+                WsMessage::Text(text) => {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let event: Value = match serde_json::from_str(trimmed) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return WsAttempt::Error(format!("Invalid Codex WS JSON: {e}"));
+                        }
+                    };
+                    match map_codex_event(event) {
+                        Ok(None) => continue,
+                        Ok(Some((ev, terminal))) => {
+                            if !emitted_any_event {
+                                emitted_any_event = true;
+                                w.start();
+                            }
+                            if terminal {
+                                completed_response = ev.get("response").cloned();
+                            }
+                            if let Err(e) = state.handle(w, &ev) {
+                                return WsAttempt::Error(e);
+                            }
+                            if terminal {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            // 若服务端在派发任何内容前返回 previous_response_id 失效类错误，安全回退 SSE。
+                            if !emitted_any_event
+                                && e.to_ascii_lowercase().contains("previous_response_id")
+                            {
+                                return WsAttempt::FallbackToSse;
+                            }
+                            return WsAttempt::Error(e);
+                        }
+                    }
+                }
+                WsMessage::Ping(p) => {
+                    let _ = conn.stream.send(WsMessage::Pong(p)).await;
+                }
+                WsMessage::Pong(_) => {}
+                WsMessage::Close(_) => {
+                    return if !emitted_any_event {
+                        WsAttempt::FallbackToSse
+                    } else {
+                        WsAttempt::Error("WebSocket closed before terminal response event".into())
+                    };
+                }
+                WsMessage::Binary(_) | WsMessage::Frame(_) => {}
+            }
+        }
+
+        match state.finish(w, "Codex WebSocket stream ended without a stop reason") {
+            Ok(reason) => {
+                // 仅在完整成功结束时更新增量状态并归还连接池。
+                if let Some(resp) = completed_response {
+                    if let Some(resp_id) = resp.get("id").and_then(Value::as_str) {
+                        let mut prefix = body
+                            .get("input")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        if let Some(out) = resp.get("output").and_then(Value::as_array) {
+                            prefix.extend(out.iter().cloned());
+                        }
+                        conn.incremental = Some(WsIncrementalState {
+                            invariant_body: ws_invariant_body(body),
+                            confirmed_prefix: prefix,
+                            previous_response_id: resp_id.to_string(),
+                        });
+                    } else {
+                        conn.incremental = None;
+                    }
+                } else {
+                    conn.incremental = None;
+                }
+                conn.last_used = Instant::now();
+                if let Some(mut guard) = pooled_guard {
+                    *guard = Some(conn);
+                }
+                WsAttempt::Completed(reason)
+            }
+            Err(e) => WsAttempt::Error(e),
+        }
+    }
+}
+
+async fn run_sse(
     model: &Model,
     req: CodexRequest,
+    body: Value,
     options: &StreamOptions,
     w: &mut StreamWriter,
 ) -> Result<StopReason, String> {
-    if options.cancel.is_cancelled() {
-        return Err(ABORTED.into());
-    }
-    let body = crate::provider::finalize_payload(req.body.clone(), options);
     let (payload_bytes, is_zstd) = encode_sse_body(&body, &req.url, options.codex_zstd).await?;
     let mut headers = reqwest::header::HeaderMap::new();
     for (k, v) in &req.headers {
@@ -441,6 +774,27 @@ async fn run(
     };
     drive_sse(resp, &options.cancel, &mut on_event).await?;
     state.finish(w, "Codex stream ended without a stop reason")
+}
+
+async fn run(
+    model: &Model,
+    req: CodexRequest,
+    options: &StreamOptions,
+    w: &mut StreamWriter,
+) -> Result<StopReason, String> {
+    if options.cancel.is_cancelled() {
+        return Err(ABORTED.into());
+    }
+    let body = crate::provider::finalize_payload(req.body.clone(), options);
+    #[cfg(feature = "codex-ws")]
+    if options.transport == crate::provider::Transport::WebSocket {
+        match ws_transport::run_ws(model, &req, &body, options, w).await {
+            ws_transport::WsAttempt::Completed(reason) => return Ok(reason),
+            ws_transport::WsAttempt::Error(e) => return Err(e),
+            ws_transport::WsAttempt::FallbackToSse => {}
+        }
+    }
+    run_sse(model, req, body, options, w).await
 }
 
 /// The `openai-codex-responses` provider.
@@ -823,5 +1177,215 @@ pub(crate) mod tests {
             assert!(!rec_big.headers.contains_key("content-encoding"));
             assert_eq!(rec_big.body, expected_body);
         }
+    }
+
+    #[test]
+    fn ws_incremental_frame_enforces_prefix_and_invariant_fields() {
+        let b1 = json!({
+            "model": "gpt-6",
+            "stream": true,
+            "max_output_tokens": 1000,
+            "tools": [{"type": "function", "name": "read"}],
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
+        });
+        let (f1, inc1) = build_ws_create_frame(&b1, None);
+        assert!(!inc1);
+        assert_eq!(f1["type"], "response.create");
+        assert!(f1.get("previous_response_id").is_none());
+
+        let prev = WsIncrementalState {
+            invariant_body: ws_invariant_body(&b1),
+            confirmed_prefix: vec![
+                json!({"role": "user", "content": [{"type": "input_text", "text": "hi"}]}),
+                json!({"type": "message", "role": "assistant", "id": "m1", "status": "completed", "content": [{"type": "output_text", "text": "ok", "annotations": []}]}),
+            ],
+            previous_response_id: "resp_1".into(),
+        };
+
+        // 仅 input 追加后缀且 max_output_tokens 变化 -> 允许增量发送
+        let b2 = json!({
+            "model": "gpt-6",
+            "stream": true,
+            "max_output_tokens": 2000,
+            "tools": [{"type": "function", "name": "read"}],
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+                {"type": "message", "role": "assistant", "id": "m1", "status": "completed", "content": [{"type": "output_text", "text": "ok", "annotations": []}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "next"}]}
+            ]
+        });
+        let (f2, inc2) = build_ws_create_frame(&b2, Some(&prev));
+        assert!(inc2);
+        assert_eq!(f2["previous_response_id"], "resp_1");
+        assert_eq!(f2["input"].as_array().unwrap().len(), 1);
+
+        // 工具列表变化或压缩/切分支导致前缀不一致 -> 退回完整发送且不带 previous_response_id
+        let mut b3 = b2.clone();
+        b3["tools"] = json!([]);
+        let (f3, inc3) = build_ws_create_frame(&b3, Some(&prev));
+        assert!(!inc3);
+        assert!(f3.get("previous_response_id").is_none());
+        assert_eq!(f3["input"].as_array().unwrap().len(), 3);
+
+        let b_compacted = json!({
+            "model": "gpt-6",
+            "stream": true,
+            "tools": [{"type": "function", "name": "read"}],
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "summary"}]}]
+        });
+        let (f4, inc4) = build_ws_create_frame(&b_compacted, Some(&prev));
+        assert!(!inc4);
+        assert!(f4.get("previous_response_id").is_none());
+    }
+
+    #[cfg(feature = "codex-ws")]
+    #[tokio::test]
+    async fn ws_streams_incrementally_and_falls_back_safely_only_before_events() {
+        use futures::{SinkExt, StreamExt};
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+        // 1. 本地 WebSocket 模拟服务端：验证第 1 轮全量、第 2 轮增量、第 3 轮压缩重置全量
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let rec_clone = received.clone();
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            for turn in 1..=3 {
+                let Some(Ok(WsMsg::Text(txt))) = ws.next().await else {
+                    break;
+                };
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                rec_clone.lock().unwrap().push(v);
+                let msg_id = format!("msg_{turn}");
+                let resp_id = format!("resp_{turn}");
+                let text = format!("reply-{turn}");
+                let item = json!({
+                    "type": "message",
+                    "role": "assistant",
+                    "id": msg_id,
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": text, "annotations": []}]
+                });
+                let events = [
+                    json!({"type": "response.output_item.added", "output_index": 0, "item": {"type": "message", "id": msg_id, "content": []}}),
+                    json!({"type": "response.output_text.delta", "output_index": 0, "delta": text}),
+                    json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+                    json!({"type": "response.completed", "response": {"id": resp_id, "status": "completed", "output": [item]}}),
+                ];
+                for ev in events {
+                    ws.send(WsMsg::Text(ev.to_string().into())).await.unwrap();
+                }
+            }
+        });
+
+        let m = model(&format!("http://{addr}"));
+        let mut o = opts();
+        o.transport = crate::provider::Transport::WebSocket;
+        o.session_id = Some(format!("ws-sess-{}", uuid::Uuid::new_v4()));
+
+        // Turn 1: 全量
+        let ctx1 = normalize_context("", &[], vec![Message::User(UserMessage::new("one"))]);
+        let r1 = OpenAICodexResponsesProvider
+            .stream(&m, &ctx1, &o)
+            .result()
+            .await;
+        assert_eq!(r1.stop_reason, StopReason::Stop);
+        assert_eq!(r1.text(), "reply-1");
+
+        // Turn 2: 接续 Turn 1 -> 携带 previous_response_id="resp_1" 且仅发新增 user("two")
+        let ctx2 = normalize_context(
+            "",
+            &[],
+            vec![
+                Message::User(UserMessage::new("one")),
+                Message::Assistant(r1),
+                Message::User(UserMessage::new("two")),
+            ],
+        );
+        let r2 = OpenAICodexResponsesProvider
+            .stream(&m, &ctx2, &o)
+            .result()
+            .await;
+        assert_eq!(r2.stop_reason, StopReason::Stop);
+        assert_eq!(r2.text(), "reply-2");
+
+        // Turn 3: 模拟压缩后前缀重置 -> 重新发全量，无 previous_response_id
+        let ctx3 = normalize_context("", &[], vec![Message::User(UserMessage::new("compacted"))]);
+        let r3 = OpenAICodexResponsesProvider
+            .stream(&m, &ctx3, &o)
+            .result()
+            .await;
+        assert_eq!(r3.stop_reason, StopReason::Stop);
+
+        let frames = received.lock().unwrap().clone();
+        assert_eq!(frames.len(), 3);
+        assert!(frames[0].get("previous_response_id").is_none());
+        assert_eq!(frames[1]["previous_response_id"], "resp_1");
+        assert_eq!(frames[1]["input"].as_array().unwrap().len(), 1);
+        assert!(frames[2].get("previous_response_id").is_none());
+
+        // 2. 握手失败（未发出任何流事件）-> 自动安全回退 SSE，仅收到 1 份完整结果
+        let sse_ok = sse_body(&[
+            (
+                "response.output_item.added",
+                json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m_sse","content":[]}}),
+            ),
+            (
+                "response.output_text.delta",
+                json!({"type":"response.output_text.delta","output_index":0,"delta":"via-sse"}),
+            ),
+            (
+                "response.output_item.done",
+                json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"m_sse","content":[{"type":"output_text","text":"via-sse"}]}}),
+            ),
+            (
+                "response.done",
+                json!({"type":"response.done","response":{"id":"r_sse","status":"completed"}}),
+            ),
+        ]);
+        let sse_server = serve(Canned::sse(sse_ok)).await;
+        let mut o_fb = opts();
+        o_fb.transport = crate::provider::Transport::WebSocket;
+        o_fb.session_id = Some(format!("ws-fb-{}", uuid::Uuid::new_v4()));
+        let fb_msg = OpenAICodexResponsesProvider
+            .stream(&model(&sse_server.base_url), &ctx1, &o_fb)
+            .result()
+            .await;
+        assert_eq!(fb_msg.stop_reason, StopReason::Stop);
+        assert_eq!(fb_msg.text(), "via-sse");
+
+        // 3. 已派发 toolcall_start 后连接断开 -> 绝不回退 SSE，直接报错防止工具重复执行
+        let drop_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let drop_addr = drop_listener.local_addr().unwrap();
+        let drop_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let drop_hits_clone = drop_hits.clone();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = drop_listener.accept().await {
+                drop_hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Ok(mut ws) = tokio_tungstenite::accept_async(sock).await {
+                    let _ = ws.next().await;
+                    let ev = json!({
+                        "type": "response.output_item.added",
+                        "output_index": 0,
+                        "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "bash", "arguments": ""}
+                    });
+                    let _ = ws.send(WsMsg::Text(ev.to_string().into())).await;
+                    drop(ws);
+                }
+            }
+        });
+        let mut o_drop = opts();
+        o_drop.transport = crate::provider::Transport::WebSocket;
+        o_drop.session_id = Some(format!("ws-drop-{}", uuid::Uuid::new_v4()));
+        let dropped = OpenAICodexResponsesProvider
+            .stream(&model(&format!("http://{drop_addr}")), &ctx1, &o_drop)
+            .result()
+            .await;
+        assert_eq!(dropped.stop_reason, StopReason::Error);
+        assert_eq!(drop_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

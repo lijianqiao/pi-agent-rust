@@ -58,3 +58,4 @@ winapi-util.workspace = true
 
 [features]
 codex-zstd = ["pi-ai/codex-zstd"]
+codex-ws = ["pi-ai/codex-ws"]
