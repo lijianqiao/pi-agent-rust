@@ -973,22 +973,95 @@ pub fn config_value_env_var_names(config: &str) -> Vec<String> {
 }
 
 fn run_shell_command(command: &str) -> Option<String> {
+    // 兼容同步 API；运行时的 MCP 连接直接使用异步入口。
+    let command = command.to_owned();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?
+            .block_on(command_value(&command))
+            .ok()
+    })
+    .join()
+    .ok()
+    .flatten()
+}
+
+async fn command_value(command: &str) -> Result<String, &'static str> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    const MAX: u64 = 1024 * 1024;
     #[cfg(windows)]
-    let output = std::process::Command::new("cmd")
-        .args(["/C", command])
-        .stderr(std::process::Stdio::null())
-        .output();
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("cmd");
+        c.args(["/D", "/S", "/C"]).raw_arg(format!("\"{command}\""));
+        c
+    };
     #[cfg(not(windows))]
-    let output = std::process::Command::new("sh")
-        .args(["-c", command])
-        .stderr(std::process::Stdio::null())
-        .output();
-    let output = output.ok()?;
-    if !output.status.success() {
-        return None;
+    let mut cmd = {
+        let mut c = tokio::process::Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "无法启动辅助命令")?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or("无法读取辅助命令输出")?
+        .take(MAX + 1);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut bytes = vec![];
+        stdout
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| "辅助命令读取失败")?;
+        if bytes.len() as u64 > MAX {
+            return Err("辅助命令输出超过 1 MiB");
+        }
+        if !child
+            .wait()
+            .await
+            .map_err(|_| "等待辅助命令失败")?
+            .success()
+        {
+            return Err("辅助命令执行失败");
+        }
+        let value = std::str::from_utf8(&bytes)
+            .map_err(|_| "辅助命令输出编码错误")?
+            .trim();
+        if value.is_empty() {
+            return Err("辅助命令没有输出");
+        }
+        Ok(value.to_owned())
+    })
+    .await
+    .map_err(|_| "辅助命令超过 10 秒")?
+}
+
+pub async fn resolve_pairs_async(
+    pairs: &[(String, String)],
+    description: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let mut result = Vec::with_capacity(pairs.len());
+    for (key, value) in pairs {
+        let label = format!("{description} \"{key}\"");
+        let resolved = if let Some(command) = value.strip_prefix('!') {
+            command_value(command)
+                .await
+                .map_err(|e| format!("{label}: {e}"))?
+        } else {
+            resolve_config_value_or_err(value, &label)?
+        };
+        result.push((key.clone(), resolved));
     }
-    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!value.is_empty()).then_some(value)
+    Ok(result)
 }
 
 static COMMAND_CACHE: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
@@ -998,13 +1071,21 @@ static COMMAND_CACHE: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::ne
 /// and `$!` escapes `!`. `None` when a variable is unset or empty or the command fails.
 pub fn resolve_config_value(config: &str, env: Option<&HashMap<String, String>>) -> Option<String> {
     if let Some(command) = config.strip_prefix('!') {
-        let mut cache = COMMAND_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        let cache = cache.get_or_insert_with(HashMap::new);
-        if let Some(v) = cache.get(config) {
-            return v.clone();
+        if let Some(v) = COMMAND_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(|m| m.get(config))
+            .cloned()
+        {
+            return v;
         }
         let v = run_shell_command(command);
-        cache.insert(config.to_string(), v.clone());
+        COMMAND_CACHE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(config.to_string(), v.clone());
         return v;
     }
     resolve_template(config, env)
@@ -1024,9 +1105,8 @@ fn resolve_template(config: &str, env: Option<&HashMap<String, String>>) -> Opti
 /// [`resolve_config_value`] without the command cache, failing with a message naming what is missing.
 pub fn resolve_config_value_or_err(config: &str, description: &str) -> Result<String, String> {
     if let Some(command) = config.strip_prefix('!') {
-        return run_shell_command(command).ok_or_else(|| {
-            format!("Failed to resolve {description} from shell command: {command}")
-        });
+        return run_shell_command(command)
+            .ok_or_else(|| format!("Failed to resolve {description} from shell command"));
     }
     if let Some(v) = resolve_template(config, None) {
         return Ok(v);
@@ -1224,6 +1304,25 @@ mod tests {
         assert!(remove_mcp_server_config(&path, "fs").unwrap());
         assert!(!remove_mcp_server_config(&path, "fs").unwrap());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn command_errors_never_include_arguments() {
+        let error = resolve_config_value_or_err("!exit 1 # dummy-marker", "header").unwrap_err();
+        assert!(!error.contains("dummy-marker"));
+    }
+
+    #[tokio::test]
+    async fn async_command_output_is_bounded() {
+        assert_eq!(command_value("echo ok").await.unwrap(), "ok");
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), vec![b'x'; 1024 * 1024 + 1]).unwrap();
+        let cmd = format!(
+            "{} \"{}\"",
+            if cfg!(windows) { "type" } else { "cat" },
+            file.path().display()
+        );
+        assert!(command_value(&cmd).await.unwrap_err().contains("1 MiB"));
     }
 
     #[test]

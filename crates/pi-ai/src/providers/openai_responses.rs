@@ -1413,7 +1413,7 @@ mod tests {
         assert_eq!(msg.stop_reason, StopReason::Error);
         assert_eq!(
             msg.error_message.as_deref(),
-            Some("HTTP 401: Incorrect API key provided")
+            Some("HTTP 401: authentication failed")
         );
 
         let body = sse_body(&[

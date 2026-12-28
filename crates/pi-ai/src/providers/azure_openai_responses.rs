@@ -475,7 +475,7 @@ mod tests {
         assert_eq!(msg.stop_reason, StopReason::Error);
         assert_eq!(
             msg.error_message.as_deref(),
-            Some("HTTP 401: Access denied due to invalid subscription key")
+            Some("HTTP 401: authentication failed")
         );
     }
 }

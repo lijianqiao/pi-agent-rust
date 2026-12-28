@@ -24,7 +24,7 @@ use pi_agent::types::{AgentToolResult, ToolUpdateFn};
 use pi_ai::{Content, ImageContent, TextContent};
 use pi_mcp::client::{McpClient, McpClientOptions, RequestOptions};
 use pi_mcp::config::{
-    expand_home, resolve_pairs, McpConfig, McpExposure, McpServerEntry, McpTransportConfig,
+    expand_home, resolve_pairs_async, McpConfig, McpExposure, McpServerEntry, McpTransportConfig,
 };
 use pi_mcp::content::{
     limit_mcp_content, to_mcp_model_content, LlmContent, McpModelContentOptions, McpOutputSaver,
@@ -235,7 +235,7 @@ impl McpExtension {
     }
 
     /// Build the transport for a server from its config (env and header values resolved now).
-    fn transport(&self, server: &McpServer) -> Result<Arc<dyn McpTransport>, String> {
+    async fn transport(&self, server: &McpServer) -> Result<Arc<dyn McpTransport>, String> {
         match &server.entry.config.transport {
             McpTransportConfig::Stdio {
                 command,
@@ -243,7 +243,9 @@ impl McpExtension {
                 env,
                 cwd,
             } => {
-                let env = resolve_pairs(env, &format!("env of MCP server \"{}\"", server.name()))?;
+                let env =
+                    resolve_pairs_async(env, &format!("env of MCP server \"{}\"", server.name()))
+                        .await?;
                 let cwd = cwd.as_ref().map(|c| {
                     let p = PathBuf::from(expand_home(c));
                     if p.is_absolute() {
@@ -269,10 +271,11 @@ impl McpExtension {
                 if auth_provider.is_some() {
                     return Err("`auth.provider` is not supported by pi-agent-rust yet".into());
                 }
-                let headers = resolve_pairs(
+                let headers = resolve_pairs_async(
                     headers,
                     &format!("header of MCP server \"{}\"", server.name()),
-                )?;
+                )
+                .await?;
                 let mut o = StreamableHttpOptions::new(url);
                 o.headers = headers;
                 Ok(Arc::new(StreamableHttpTransport::new(o)))
@@ -299,7 +302,10 @@ impl McpExtension {
     }
 
     async fn try_connect(self: &Arc<Self>, server: &Arc<McpServer>) -> Result<(), ServerState> {
-        let transport = self.transport(server).map_err(ServerState::Failed)?;
+        let transport = tokio::time::timeout(server.timeout(), self.transport(server))
+            .await
+            .map_err(|_| ServerState::Failed("MCP 配置解析超时".into()))?
+            .map_err(ServerState::Failed)?;
         let mut o = McpClientOptions::new("pi-agent-rust", env!("CARGO_PKG_VERSION"));
         o.request_timeout = server.timeout();
         if let Some(p) = server.entry.config.protocol {
@@ -312,13 +318,7 @@ impl McpExtension {
         let client = McpClient::new(o);
         let init = client.connect(transport).await.map_err(|e| match e {
             McpError::AuthRequired { .. } => ServerState::NeedsAuth,
-            other => {
-                let tail = client
-                    .stderr_tail()
-                    .map(|t| format!("\n{}", t.trim()))
-                    .unwrap_or_default();
-                ServerState::Failed(format!("{other}{tail}"))
-            }
+            _ => ServerState::Failed("MCP 连接失败，已省略服务端诊断".into()),
         })?;
         *server.summary.lock().unwrap() = mcp_server_summary(
             server.entry.config.description.as_deref(),

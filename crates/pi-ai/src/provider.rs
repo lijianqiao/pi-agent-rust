@@ -247,7 +247,7 @@ pub(crate) async fn send_json(
     }
     let fut = req.send();
     let resp = tokio::select! {
-        r = fut => r.map_err(|e| format!("Request failed: {e}"))?,
+        r = fut => r.map_err(|e| if e.is_timeout(){"Request timed out"}else if e.is_connect(){"Connection failed"}else{"Request failed"})?,
         _ = options.cancel.cancelled() => return Err(ABORTED.into()),
     };
     Ok(resp)
@@ -282,6 +282,13 @@ pub(crate) fn valid_host_label(s: &str) -> bool {
 }
 
 #[test]
+fn http_diagnostics_exclude_remote_content() {
+    for body in [r#"{"error":{"message":"dummy-marker"}}"#, "dummy-marker"] {
+        assert!(!format_http_error(400, body).contains("dummy-marker"));
+    }
+}
+
+#[test]
 fn service_host_labels() {
     assert!(valid_host_label("us-east5"));
     for invalid in ["", "bad.host", "host#", "abc/", "abc@other", "a:42"] {
@@ -291,7 +298,7 @@ fn service_host_labels() {
 
 pub const ABORTED: &str = "__aborted__";
 
-/// "HTTP 400: <message>" using the provider's JSON error message when present.
+/// 仅转发固定诊断，避免服务端回显的请求参数进入持久化消息。
 pub fn format_http_error(status: u16, body: &str) -> String {
     let msg = serde_json::from_str::<serde_json::Value>(body)
         .ok()
@@ -308,25 +315,15 @@ pub fn format_http_error(status: u16, body: &str) -> String {
                 .map(String::from)
                 .or_else(|| e.as_str().map(String::from))
         })
-        .unwrap_or_else(|| {
-            let t = body.trim();
-            if t.len() > 2000 {
-                format!(
-                    "{}…",
-                    &t[..t
-                        .char_indices()
-                        .nth(2000)
-                        .map(|(i, _)| i)
-                        .unwrap_or(t.len())]
-                )
-            } else {
-                t.to_string()
-            }
-        });
-    if msg.is_empty() {
-        format!("HTTP {status}")
-    } else {
-        format!("HTTP {status}: {msg}")
+        .unwrap_or_default();
+    match status {
+        401 | 403 => format!("HTTP {status}: authentication failed"),
+        429 => "HTTP 429: Rate limit reached".into(),
+        413 => "HTTP 413: request_too_large".into(),
+        _ if crate::overflow::is_context_overflow_error(&msg) => {
+            format!("HTTP {status}: context length exceeded")
+        }
+        _ => format!("HTTP {status}"),
     }
 }
 

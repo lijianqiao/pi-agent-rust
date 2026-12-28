@@ -1115,10 +1115,7 @@ mod tests {
         m.base_url = server.base_url.clone();
         let msg = GoogleProvider.stream(&m, &ctx, &opts()).result().await;
         assert_eq!(msg.stop_reason, StopReason::Error);
-        assert_eq!(
-            msg.error_message.as_deref(),
-            Some("HTTP 400: API key not valid. Please pass a valid API key.")
-        );
+        assert_eq!(msg.error_message.as_deref(), Some("HTTP 400"));
 
         let body = sse_body(&[(
             "",

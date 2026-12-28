@@ -1669,7 +1669,7 @@ mod tests {
         assert_eq!(msg.stop_reason, StopReason::Error);
         assert_eq!(
             msg.error_message.as_deref(),
-            Some("HTTP 400: prompt is too long: 250000 tokens > 200000 maximum")
+            Some("HTTP 400: context length exceeded")
         );
     }
 

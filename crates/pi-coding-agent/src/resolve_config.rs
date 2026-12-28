@@ -264,8 +264,8 @@ pub fn resolve_config_value_or_throw(
     if let Some(v) = resolve_config_value_uncached(config, env) {
         return Ok(v);
     }
-    if let Some(cmd) = config.strip_prefix('!') {
-        anyhow::bail!("Failed to resolve {description} from shell command: {cmd}");
+    if config.starts_with('!') {
+        anyhow::bail!("Failed to resolve {description} from shell command");
     }
     let missing = get_missing_config_value_env_var_names(config, env);
     match missing.len() {
