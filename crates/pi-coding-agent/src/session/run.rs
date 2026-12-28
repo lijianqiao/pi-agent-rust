@@ -30,6 +30,7 @@ pub(crate) struct AutoCompactor {
     pub(super) events: SessionEventBus,
     pub(super) run: Arc<RunState>,
     pub(super) model: Arc<Mutex<Option<Model>>>,
+    pub(super) telemetry: Arc<crate::telemetry::CacheTelemetry>,
 }
 
 impl AutoCompactor {
@@ -231,6 +232,7 @@ impl AutoCompactor {
                         r.usage.clone(),
                     )?;
                     self.refresh_context();
+                    self.telemetry.note_compaction();
                     Ok(r)
                 });
         self.run.compaction_cancel.lock().unwrap().take();
@@ -267,6 +269,7 @@ impl AgentSession {
             events: self.events.clone(),
             run: self.run.clone(),
             model: self.model.clone(),
+            telemetry: self.telemetry.clone(),
         }
     }
 
@@ -477,6 +480,7 @@ impl AgentSession {
                     let mut sm = self.session_manager.lock().unwrap();
                     let id = sm.leaf_id().ok_or("Missing failed response")?.to_owned();
                     sm.append_context_edit(&id, None)?;
+                    self.telemetry.note_context_edit();
                 }
                 self.refresh_context();
                 self.agent.continue_run().await?;
@@ -528,6 +532,7 @@ impl AgentSession {
                     let mut sm = self.session_manager.lock().unwrap();
                     let id = sm.leaf_id().ok_or("Missing failed response")?.to_owned();
                     sm.append_context_edit(&id, None)?;
+                    self.telemetry.note_context_edit();
                 }
                 self.refresh_context();
                 self.compactor()

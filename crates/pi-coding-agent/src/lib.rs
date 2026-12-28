@@ -34,6 +34,8 @@ pub mod settings;
 mod share;
 pub mod skills;
 pub mod system_prompt;
+pub mod telemetry;
 pub mod tools;
 mod trust;
 mod uninstall;
+pub mod verification_tracker;

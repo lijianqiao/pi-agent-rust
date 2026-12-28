@@ -202,6 +202,9 @@ pub struct AgentSession {
     pub tool_names: Vec<String>,
     /// Problems found while loading resources (skills), for stderr.
     pub diagnostics: Vec<ResourceDiagnostic>,
+    pub verification: Arc<crate::verification_tracker::VerificationTracker>,
+    pub telemetry: Arc<crate::telemetry::CacheTelemetry>,
+    pub stall: Arc<crate::telemetry::StallTracker>,
     model: Arc<Mutex<Option<Model>>>,
 }
 
@@ -355,7 +358,7 @@ impl AgentSession {
             }
         };
         let stream_options = pi_ai::StreamOptions {
-            session_id: Some(session_id),
+            session_id: Some(session_id.clone()),
             timeout: settings
                 .provider_timeout_ms()
                 .map(std::time::Duration::from_millis),
@@ -365,6 +368,13 @@ impl AgentSession {
         let block_images = settings.block_images();
         let events = SessionEventBus::default();
         let run = Arc::new(RunState::default());
+        let verification = Arc::new(crate::verification_tracker::VerificationTracker::new());
+        let telemetry = Arc::new(crate::telemetry::CacheTelemetry::new(
+            o.settings.clone(),
+            &o.agent_dir,
+            &session_id,
+        ));
+        let stall = Arc::new(crate::telemetry::StallTracker::new());
         let agent = Agent::new(AgentOptions {
             initial_state: AgentInitialState {
                 system_prompt,
@@ -377,6 +387,10 @@ impl AgentSession {
                 extensions: extensions.clone(),
                 block_images,
                 compactor: None,
+                settings: Some(o.settings.clone()),
+                verification: Some(verification.clone()),
+                telemetry: Some(telemetry.clone()),
+                stall: Some(stall.clone()),
             }),
             stream_options,
             steering_mode: queue_mode(settings.steering_mode()),
@@ -391,11 +405,16 @@ impl AgentSession {
             events: events.clone(),
             run: run.clone(),
             model: current_model.clone(),
+            telemetry: telemetry.clone(),
         });
         agent.set_hooks(Arc::new(CodingHooks {
             extensions: extensions.clone(),
             block_images,
             compactor: Some(compactor),
+            settings: Some(o.settings.clone()),
+            verification: Some(verification.clone()),
+            telemetry: Some(telemetry.clone()),
+            stall: Some(stall.clone()),
         }));
 
         drop(settings);
@@ -425,6 +444,9 @@ impl AgentSession {
                 .into_iter()
                 .chain(templates.diagnostics)
                 .collect(),
+            verification,
+            telemetry,
+            stall,
             model: current_model,
         };
         if o.no_tools != Some(NoTools::All) {

@@ -101,6 +101,11 @@ pub struct CodingHooks {
     pub block_images: bool,
     pub extensions: std::sync::Arc<crate::extensions::ExtensionRunner>,
     pub(crate) compactor: Option<std::sync::Arc<crate::session::AutoCompactor>>,
+    pub(crate) settings: Option<std::sync::Arc<crate::settings::SharedSettings>>,
+    pub(crate) verification:
+        Option<std::sync::Arc<crate::verification_tracker::VerificationTracker>>,
+    pub(crate) telemetry: Option<std::sync::Arc<crate::telemetry::CacheTelemetry>>,
+    pub(crate) stall: Option<std::sync::Arc<crate::telemetry::StallTracker>>,
 }
 
 #[async_trait]
@@ -160,12 +165,34 @@ impl AgentHooks for CodingHooks {
             .await
     }
 
+    async fn prepare_request(
+        &self,
+        request: &pi_agent::PrepareRequestContext<'_>,
+        _: &pi_ai::CancellationToken,
+    ) -> Option<pi_agent::RequestUpdate> {
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.before_request(request.context, request.model, request.thinking_level);
+        }
+        None
+    }
+
+    async fn finish_turn(
+        &self,
+        turn: &pi_agent::AgentTurnContext<'_>,
+        _: &pi_ai::CancellationToken,
+    ) -> Option<pi_agent::TurnDecision> {
+        if let Some(telemetry) = &self.telemetry {
+            telemetry.after_response(turn.message);
+        }
+        None
+    }
+
     async fn after_tool_call(
         &self,
         ctx: &pi_agent::AfterToolCallContext<'_>,
         _: &pi_ai::CancellationToken,
     ) -> anyhow::Result<Option<pi_agent::AfterToolCallResult>> {
-        Ok(self
+        let ext_override = self
             .extensions
             .emit_tool_result(
                 &ctx.tool_call.id,
@@ -174,7 +201,103 @@ impl AgentHooks for CodingHooks {
                 ctx.result,
                 ctx.is_error,
             )
-            .await)
+            .await;
+
+        let effective_content = ext_override
+            .as_ref()
+            .and_then(|o| o.content.as_deref())
+            .unwrap_or(&ctx.result.content);
+        let effective_details = ext_override
+            .as_ref()
+            .and_then(|o| o.details.as_ref())
+            .unwrap_or(&ctx.result.details);
+        let effective_is_error = ext_override
+            .as_ref()
+            .and_then(|o| o.is_error)
+            .unwrap_or(ctx.is_error);
+
+        let outcome_text = effective_content
+            .iter()
+            .filter_map(Content::as_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let mut extra_notes: Vec<String> = Vec::new();
+
+        if let Some(verification) = &self.verification {
+            if !effective_is_error
+                && matches!(
+                    ctx.tool_call.name.as_str(),
+                    "edit" | "write" | "apply_patch"
+                )
+            {
+                verification.note_mutation();
+            } else if ctx.tool_call.name == "bash" {
+                let emit_warnings = self
+                    .settings
+                    .as_ref()
+                    .is_some_and(|s| s.read().experimental_verification_tracker());
+                let cmd = ctx
+                    .args
+                    .get("command")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if let Some(warn) = verification.observe_bash_result(
+                    cmd,
+                    &outcome_text,
+                    effective_details,
+                    effective_is_error,
+                    emit_warnings,
+                ) {
+                    extra_notes.push(warn);
+                }
+            }
+        }
+
+        if let Some(stall) = &self.stall {
+            if self
+                .settings
+                .as_ref()
+                .is_some_and(|s| s.read().experimental_stall_hints())
+            {
+                let generation = self
+                    .verification
+                    .as_ref()
+                    .map_or(0, |v| v.current_generation());
+                if let Some(hint) = stall.observe(
+                    &ctx.tool_call.name,
+                    ctx.args,
+                    &outcome_text,
+                    effective_is_error,
+                    generation,
+                ) {
+                    extra_notes.push(hint.to_string());
+                }
+            }
+        }
+
+        if extra_notes.is_empty() {
+            return Ok(ext_override);
+        }
+
+        let mut new_content = effective_content.to_vec();
+        let suffix = extra_notes.join("\n\n");
+        if let Some(Content::Text(last_text)) = new_content
+            .iter_mut()
+            .rev()
+            .find(|c| matches!(c, Content::Text(_)))
+        {
+            if !last_text.text.is_empty() {
+                last_text.text.push_str("\n\n");
+            }
+            last_text.text.push_str(&suffix);
+        } else {
+            new_content.push(Content::text(suffix));
+        }
+
+        let mut merged = ext_override.unwrap_or_default();
+        merged.content = Some(new_content);
+        Ok(Some(merged))
     }
 }
 

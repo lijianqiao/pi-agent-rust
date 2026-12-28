@@ -1,0 +1,506 @@
+//! 验证任务状态跟踪与防误报模块。实现流程：
+//! 1. 维护原子递增的文件修改代数 `mutation_generation`，任意写操作落盘后推进代数，使旧的通过状态自动失效。
+//! 2. 解析 `bash`（以及可选批次诊断）命令与输出，区分正常通过、失败、超时、中止、管道/日志掩盖失败与状态未知。
+//! 3. 提取首个有效编译或测试错误及落盘日志路径；仅在开启 `experimental.verificationTracker` 且检出掩盖或未知状态风险时返回简短核验警告。
+
+use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerificationState {
+    Running,
+    Passed {
+        generation: u64,
+    },
+    Failed {
+        generation: u64,
+        first_error: Option<String>,
+        log_path: Option<PathBuf>,
+    },
+    PipelineMaskedFailure {
+        generation: u64,
+        first_error: Option<String>,
+    },
+    TimedOut {
+        generation: u64,
+    },
+    Aborted {
+        generation: u64,
+    },
+    StatusUnknown {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerificationRecord {
+    pub kind: String,
+    pub state: VerificationState,
+}
+
+#[derive(Default)]
+pub struct VerificationTracker {
+    mutation_generation: AtomicU64,
+    last: Mutex<Option<VerificationRecord>>,
+}
+
+impl VerificationTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        self.mutation_generation.load(Ordering::SeqCst)
+    }
+
+    /// 文件内容发生变化（如 edit / write / apply_patch 或写型命令）时递增代数。
+    pub fn note_mutation(&self) -> u64 {
+        self.mutation_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn last_record(&self) -> Option<VerificationRecord> {
+        self.last.lock().unwrap().clone()
+    }
+
+    pub fn last_state(&self) -> Option<VerificationState> {
+        self.last.lock().unwrap().as_ref().map(|r| r.state.clone())
+    }
+
+    /// 仅当最近一次验证明确通过且覆盖当前最新文件修改代数时返回 true。
+    pub fn has_valid_pass_for_current(&self) -> bool {
+        let current = self.current_generation();
+        matches!(
+            self.last.lock().unwrap().as_ref().map(|r| &r.state),
+            Some(VerificationState::Passed { generation }) if *generation == current
+        )
+    }
+
+    pub fn record_state(&self, kind: impl Into<String>, state: VerificationState) {
+        *self.last.lock().unwrap() = Some(VerificationRecord {
+            kind: kind.into(),
+            state,
+        });
+    }
+
+    /// 观察一次 `bash` 工具执行结果。
+    /// - 总是更新修改代数与内部状态（供批次诊断复用）；
+    /// - 仅当 `emit_warnings == true` 且存在管道掩盖或终态未知风险时返回追加给模型的单行警示文本。
+    pub fn observe_bash_result(
+        &self,
+        command: &str,
+        text: &str,
+        details: &Value,
+        is_error: bool,
+        emit_warnings: bool,
+    ) -> Option<String> {
+        let is_verify = is_verification_command(command);
+        let mutates = command_may_mutate_files(command);
+        if mutates && !is_verify {
+            self.note_mutation();
+            return None;
+        }
+        if mutates && is_verify {
+            // 既改文件又跑测试的复合命令，先推进代数再记录本次结果。
+            self.note_mutation();
+        }
+
+        let generation = self.current_generation();
+        let exit_code = details
+            .pointer("/structuredContent/exit_code")
+            .and_then(Value::as_i64);
+        let log_path = details
+            .get("fullOutputPath")
+            .or_else(|| details.pointer("/structuredContent/full_output_path"))
+            .and_then(Value::as_str)
+            .map(PathBuf::from);
+        let first_error = extract_first_error(text);
+        let has_failure_marker = first_error.is_some() || contains_failure_marker(text);
+        let has_pipe = command_has_unprotected_pipe(command);
+        let has_bg = command_has_background_job(command);
+        let log_read = command_reads_log(command);
+
+        if !is_verify && !has_failure_marker {
+            return None;
+        }
+
+        let kind = verification_kind(command);
+
+        if text.contains("Command aborted") {
+            self.record_state(kind, VerificationState::Aborted { generation });
+            return None;
+        }
+        if text.contains("Command timed out") {
+            self.record_state(kind, VerificationState::TimedOut { generation });
+            return None;
+        }
+        if is_error || exit_code.is_some_and(|c| c != 0) {
+            self.record_state(
+                kind,
+                VerificationState::Failed {
+                    generation,
+                    first_error,
+                    log_path,
+                },
+            );
+            return None;
+        }
+
+        // 外层退出码为 0（或未报错），排查是否被管道、后台任务或仅读日志掩盖。
+        if has_failure_marker && (has_pipe || has_bg || log_read || !is_verify) {
+            let err_hint = first_error.clone();
+            self.record_state(
+                kind,
+                VerificationState::PipelineMaskedFailure {
+                    generation,
+                    first_error,
+                },
+            );
+            if emit_warnings {
+                let mut msg = String::from(
+                    "[Verification warning: exit code 0 may come from a pipeline/log command while output contains failure markers; do not report tests as passing without a direct non-piped exit code 0.",
+                );
+                if let Some(e) = err_hint {
+                    msg.push_str(&format!(" First failure: {e}"));
+                }
+                msg.push(']');
+                return Some(msg);
+            }
+            return None;
+        }
+
+        if is_verify && (has_pipe || has_bg) {
+            self.record_state(
+                kind,
+                VerificationState::StatusUnknown {
+                    reason: "pipeline_or_background".into(),
+                },
+            );
+            if emit_warnings {
+                return Some(
+                    "[Verification warning: this check used a pipeline or background job so the underlying process exit status is unknown; do not report it as passed until you obtain its direct exit status.]".into(),
+                );
+            }
+            return None;
+        }
+
+        if is_verify {
+            self.record_state(kind, VerificationState::Passed { generation });
+        }
+        None
+    }
+}
+
+/// 判断命令是否为构建、静态检查或测试验证命令。
+pub fn is_verification_command(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    let patterns = [
+        "cargo test",
+        "cargo check",
+        "cargo clippy",
+        "cargo nextest",
+        "cargo build",
+        "pytest",
+        "python -m pytest",
+        "python -m unittest",
+        "uv run pytest",
+        "pnpm test",
+        "pnpm check",
+        "pnpm lint",
+        "npm test",
+        "yarn test",
+        "go test",
+        "vitest",
+        "jest",
+        "ctest",
+        "mypy",
+        "ruff check",
+    ];
+    patterns.iter().any(|p| lower.contains(p))
+}
+
+fn verification_kind(command: &str) -> String {
+    let lower = command.to_ascii_lowercase();
+    for (needle, label) in [
+        ("cargo test", "cargo-test"),
+        ("cargo clippy", "cargo-clippy"),
+        ("cargo check", "cargo-check"),
+        ("cargo build", "cargo-build"),
+        ("pytest", "pytest"),
+        ("pnpm test", "pnpm-test"),
+        ("npm test", "npm-test"),
+        ("go test", "go-test"),
+    ] {
+        if lower.contains(needle) {
+            return label.into();
+        }
+    }
+    "check".into()
+}
+
+fn command_may_mutate_files(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    [
+        "cargo fmt",
+        "ruff format",
+        "sed -i",
+        "perl -i",
+        "git checkout",
+        "git reset",
+        "git revert",
+        "git apply",
+        "git restore",
+        "rm ",
+        "mv ",
+        "cp ",
+        "tee ",
+        " >",
+        ">>",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
+fn command_reads_log(command: &str) -> bool {
+    let trimmed = command.trim_start().to_ascii_lowercase();
+    ["cat ", "tail ", "head ", "less ", "more ", "rg ", "grep "]
+        .iter()
+        .any(|p| trimmed.starts_with(p))
+}
+
+/// 检测命令中是否存在未受 `pipefail` 保护的管道 `|`（忽略 `||` 与引号内字符）。
+pub fn command_has_unprotected_pipe(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    if lower.contains("set -o pipefail") || lower.contains("set -euo pipefail") {
+        return false;
+    }
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'|' => {
+                if bytes.get(i + 1) == Some(&b'|') {
+                    i += 2;
+                    continue;
+                }
+                return true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 检测命令是否启动了后台任务（独立 `&`、`nohup`、`Start-Process` 等，忽略 `&&` 与 `2>&1`）。
+pub fn command_has_background_job(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    if lower.contains("nohup ") || lower.contains("start-process") || lower.contains("start-job") {
+        return true;
+    }
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'&' => {
+                let prev = i.checked_sub(1).map(|p| bytes[p]);
+                let next = bytes.get(i + 1).copied();
+                if next == Some(b'&') {
+                    i += 2;
+                    continue;
+                }
+                if prev == Some(b'>') || prev == Some(b'<') || next == Some(b'>') {
+                    i += 1;
+                    continue;
+                }
+                return true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn contains_failure_marker(text: &str) -> bool {
+    [
+        "test result: FAILED",
+        "error[E",
+        "panicked at",
+        "AssertionError",
+        "Traceback (most recent call last)",
+        "FAILED (",
+    ]
+    .iter()
+    .any(|m| text.contains(m))
+}
+
+/// 提取输出中第一条有效编译或测试错误，优先附带紧随其后的文件位置行（如 `--> src/lib.rs:10:5`）。
+pub fn extract_first_error(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        let is_err = trimmed.starts_with("error[E")
+            || trimmed.starts_with("error:")
+            || trimmed.contains("test result: FAILED")
+            || trimmed.contains("panicked at")
+            || trimmed.starts_with("FAILED ")
+            || trimmed.starts_with("AssertionError");
+        if is_err {
+            let mut summary = trimmed.chars().take(180).collect::<String>();
+            if let Some(next) = lines.get(idx + 1).map(|l| l.trim()) {
+                if next.starts_with("--> ") {
+                    summary.push_str(" (");
+                    summary.push_str(&next.chars().take(120).collect::<String>());
+                    summary.push(')');
+                }
+            }
+            return Some(summary);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pipeline_masked_failure_is_flagged_only_when_enabled() {
+        let tracker = VerificationTracker::new();
+        let details = json!({"structuredContent": {"exit_code": 0}});
+        let out = "running 3 tests\ntest foo ... FAILED\ntest result: FAILED. 2 passed; 1 failed;";
+
+        // 开关关闭：记录内部状态但不附加警示文本，保持原版输出语义。
+        let warn_off =
+            tracker.observe_bash_result("cargo test | tail -n 20", out, &details, false, false);
+        assert!(warn_off.is_none());
+        assert!(matches!(
+            tracker.last_state(),
+            Some(VerificationState::PipelineMaskedFailure { .. })
+        ));
+        assert!(!tracker.has_valid_pass_for_current());
+
+        // 开关开启：附带防误报单行提示。
+        let warn_on =
+            tracker.observe_bash_result("cargo test | tail -n 20", out, &details, false, true);
+        let msg = warn_on.expect("warning expected");
+        assert!(msg.contains("Verification warning"));
+        assert!(msg.contains("test result: FAILED"));
+    }
+
+    #[test]
+    fn background_and_pipe_without_failure_mark_status_unknown() {
+        let tracker = VerificationTracker::new();
+        let details = json!({"structuredContent": {"exit_code": 0}});
+        let warn = tracker
+            .observe_bash_result("cargo test > out.log &", "started", &details, false, true)
+            .expect("unknown warning expected");
+        assert!(warn.contains("exit status is unknown"));
+        assert!(matches!(
+            tracker.last_state(),
+            Some(VerificationState::StatusUnknown { .. })
+        ));
+        assert!(!tracker.has_valid_pass_for_current());
+    }
+
+    #[test]
+    fn clean_pass_invalidates_after_mutation() {
+        let tracker = VerificationTracker::new();
+        let details = json!({"structuredContent": {"exit_code": 0}});
+        let warn = tracker.observe_bash_result(
+            "cargo test --workspace",
+            "test result: ok. 10 passed; 0 failed;",
+            &details,
+            false,
+            true,
+        );
+        assert!(warn.is_none());
+        assert!(tracker.has_valid_pass_for_current());
+
+        tracker.note_mutation();
+        assert!(!tracker.has_valid_pass_for_current());
+    }
+
+    #[test]
+    fn timeout_abort_and_first_error_extraction() {
+        let tracker = VerificationTracker::new();
+        let err_out =
+            "error[E0308]: mismatched types\n  --> crates/pi-ai/src/lib.rs:42:9\n   |\nerror: aborting";
+        tracker.observe_bash_result(
+            "cargo check",
+            err_out,
+            &json!({"fullOutputPath": "/tmp/out.log", "structuredContent": {"exit_code": 101}}),
+            true,
+            true,
+        );
+        match tracker.last_state() {
+            Some(VerificationState::Failed {
+                first_error,
+                log_path,
+                ..
+            }) => {
+                let err = first_error.unwrap();
+                assert!(err.contains("error[E0308]"));
+                assert!(err.contains("crates/pi-ai/src/lib.rs:42:9"));
+                assert_eq!(log_path, Some(PathBuf::from("/tmp/out.log")));
+            }
+            other => panic!("unexpected state: {other:?}"),
+        }
+
+        tracker.observe_bash_result(
+            "cargo test",
+            "Command timed out after 10 seconds",
+            &Value::Null,
+            true,
+            true,
+        );
+        assert!(matches!(
+            tracker.last_state(),
+            Some(VerificationState::TimedOut { .. })
+        ));
+    }
+
+    #[test]
+    fn pipe_and_background_detectors_ignore_logical_operators_and_redirects() {
+        assert!(!command_has_unprotected_pipe("cargo test || echo fail"));
+        assert!(!command_has_unprotected_pipe(
+            "set -o pipefail; cargo test | tee log"
+        ));
+        assert!(command_has_unprotected_pipe("cargo test | tail -n 5"));
+        assert!(!command_has_background_job(
+            "cargo check && cargo test 2>&1"
+        ));
+        assert!(command_has_background_job("cargo test &"));
+    }
+}

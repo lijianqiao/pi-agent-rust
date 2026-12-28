@@ -90,7 +90,7 @@ impl AgentTool for Codemode {
     }
     async fn execute(
         &self,
-        _id: &str,
+        id: &str,
         args: Value,
         cancel: CancellationToken,
         _: ToolUpdateFn,
@@ -114,8 +114,19 @@ impl AgentTool for Codemode {
             extensions: self.extensions.clone(),
             block_images: session.settings.read().block_images(),
             compactor: None,
+            settings: Some(session.settings.clone()),
+            verification: Some(session.verification.clone()),
+            telemetry: None,
+            stall: None,
         };
-        let result = run(code, tools, hooks, cancel).await?;
+        let result = run(
+            code,
+            tools,
+            hooks,
+            Some((id.to_owned(), session.telemetry.clone())),
+            cancel,
+        )
+        .await?;
         Ok(AgentToolResult::text(result))
     }
 }
@@ -124,6 +135,7 @@ async fn run(
     code: String,
     tools: Vec<ArcTool>,
     hooks: CodingHooks,
+    telemetry: Option<(String, Arc<crate::telemetry::CacheTelemetry>)>,
     cancel: CancellationToken,
 ) -> Result<String> {
     let options: Value = match code
@@ -199,6 +211,9 @@ async fn run(
                         _ = child.cancelled() => json!({"error":"Cancelled"}),
                         _ = tokio::time::sleep_until(deadline) => json!({"error":"Timed out"}),
                         res = run_tool_call(&call, opts) => {
+                            if let Some((outer_id, tel)) = &telemetry {
+                                tel.record_codemode_inner_call(outer_id, &call.name, res.is_error);
+                            }
                             let msg = res.result.content.iter().filter_map(Content::as_text).collect::<Vec<_>>().join("\n");
                             if let Some(value) = res.result.details.get("structuredContent").filter(|_| !res.is_error || call.name == "bash") {
                                 json!({"value":value})
@@ -240,6 +255,10 @@ mod tests {
             extensions: ExtensionRunner::empty(),
             block_images: false,
             compactor: None,
+            settings: None,
+            verification: None,
+            telemetry: None,
+            stall: None,
         }
     }
 
@@ -251,15 +270,22 @@ mod tests {
         let code =
             "text(typeof process); text(typeof tools.bash); return await tools.read({path:'note'})";
         assert_eq!(
-            run(code.into(), vec![read], hooks(), CancellationToken::new())
-                .await
-                .unwrap(),
+            run(
+                code.into(),
+                vec![read],
+                hooks(),
+                None,
+                CancellationToken::new()
+            )
+            .await
+            .unwrap(),
             "undefined\nundefined\nhello"
         );
         let err = run(
             "return await tools.write({})".into(),
             vec![],
             hooks(),
+            None,
             CancellationToken::new(),
         )
         .await
@@ -273,9 +299,15 @@ mod tests {
         let bash = crate::tools::create_tool("bash", dir.path(), &Default::default()).unwrap();
         let code = "const r = await tools.bash({command:'exit 7'}); return r.exit_code";
         assert_eq!(
-            run(code.into(), vec![bash], hooks(), CancellationToken::new())
-                .await
-                .unwrap(),
+            run(
+                code.into(),
+                vec![bash],
+                hooks(),
+                None,
+                CancellationToken::new()
+            )
+            .await
+            .unwrap(),
             "7"
         );
     }
@@ -286,6 +318,7 @@ mod tests {
             "// @options: {\"timeout_ms\":25}\nwhile(true){}".into(),
             vec![],
             hooks(),
+            None,
             CancellationToken::new(),
         )
         .await
