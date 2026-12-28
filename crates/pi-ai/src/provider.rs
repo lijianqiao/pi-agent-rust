@@ -24,6 +24,30 @@ pub enum ToolChoice {
     None,
 }
 
+/// 传输方式偏好（由上层设置透传，pi-ai 不读取设置文件）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Transport {
+    #[default]
+    Auto,
+    Sse,
+    WebSocket,
+}
+
+impl Transport {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "sse" => Self::Sse,
+            "websocket" | "ws" => Self::WebSocket,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// 当前构建是否编入了 Codex SSE Zstd 压缩能力。
+pub const fn supports_codex_zstd() -> bool {
+    cfg!(feature = "codex-zstd")
+}
+
 pub type PayloadHook = Arc<dyn Fn(&serde_json::Value) -> Option<serde_json::Value> + Send + Sync>;
 
 /// Options for one provider request (union of TS `StreamOptions` + `SimpleStreamOptions`).
@@ -48,6 +72,10 @@ pub struct StreamOptions {
     /// Observe the JSON payload before sending (may replace it).
     pub on_payload: Option<PayloadHook>,
     pub metadata: Option<serde_json::Value>,
+    /// 传输方式偏好（Codex WebSocket 仅在显式 WebSocket 且启用对应特性时尝试）。
+    pub transport: Transport,
+    /// 是否对支持的 Codex SSE 端点启用 Zstd 请求体压缩（需同时编入 `codex-zstd` 特性）。
+    pub codex_zstd: bool,
 }
 
 impl std::fmt::Debug for StreamOptions {

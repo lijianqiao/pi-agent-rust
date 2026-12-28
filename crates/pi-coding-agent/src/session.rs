@@ -363,6 +363,8 @@ impl AgentSession {
                 .provider_timeout_ms()
                 .map(std::time::Duration::from_millis),
             thinking_budgets: settings.thinking_budgets(),
+            transport: pi_ai::Transport::parse(&settings.transport()),
+            codex_zstd: settings.experimental_codex_zstd(),
             ..Default::default()
         };
         let block_images = settings.block_images();

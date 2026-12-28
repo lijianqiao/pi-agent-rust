@@ -22,6 +22,10 @@ const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
 const JWT_CLAIM_PATH: &str = "https://api.openai.com/auth";
 const CODEX_TOOL_CALL_PROVIDERS: [&str; 3] = ["openai", "openai-codex", "opencode"];
 const MIN_OUTPUT_TOKENS: u64 = 16;
+#[cfg(feature = "codex-zstd")]
+const REQUEST_COMPRESSION_ZSTD_LEVEL: i32 = 3;
+#[cfg(feature = "codex-zstd")]
+const REQUEST_COMPRESSION_MIN_BYTES: usize = 1024;
 const CODEX_RESPONSE_STATUSES: [&str; 6] = [
     "completed",
     "incomplete",
@@ -344,6 +348,41 @@ fn map_codex_event(event: Value) -> Result<Option<(Value, bool)>, String> {
     }
 }
 
+#[cfg(feature = "codex-zstd")]
+fn supports_zstd_endpoint(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| u.path().ends_with("/codex/responses"))
+}
+
+/// 按上游等级 3 在阻塞线程池压缩 SSE 请求体；仅在编译了 `codex-zstd`、显式开启、端点支持且确实缩小体积时启用。
+async fn encode_sse_body(
+    body: &Value,
+    url: &str,
+    enable_zstd: bool,
+) -> Result<(Vec<u8>, bool), String> {
+    let raw =
+        serde_json::to_vec(body).map_err(|e| format!("Failed to serialize Codex request: {e}"))?;
+    #[cfg(feature = "codex-zstd")]
+    {
+        if enable_zstd && raw.len() >= REQUEST_COMPRESSION_MIN_BYTES && supports_zstd_endpoint(url)
+        {
+            let original_len = raw.len();
+            let raw_clone = raw.clone();
+            if let Ok(Ok(compressed)) = tokio::task::spawn_blocking(move || {
+                zstd::bulk::compress(&raw_clone, REQUEST_COMPRESSION_ZSTD_LEVEL)
+            })
+            .await
+            {
+                if compressed.len() < original_len {
+                    return Ok((compressed, true));
+                }
+            }
+        }
+    }
+    #[cfg(not(feature = "codex-zstd"))]
+    let _ = (url, enable_zstd);
+    Ok((raw, false))
+}
+
 async fn run(
     model: &Model,
     req: CodexRequest,
@@ -354,6 +393,7 @@ async fn run(
         return Err(ABORTED.into());
     }
     let body = crate::provider::finalize_payload(req.body.clone(), options);
+    let (payload_bytes, is_zstd) = encode_sse_body(&body, &req.url, options.codex_zstd).await?;
     let mut headers = reqwest::header::HeaderMap::new();
     for (k, v) in &req.headers {
         if let (Ok(n), Ok(v)) = (
@@ -363,7 +403,13 @@ async fn run(
             headers.insert(n, v);
         }
     }
-    let mut rb = provider_post(&req.url).headers(headers).json(&body);
+    if is_zstd {
+        headers.insert(
+            reqwest::header::CONTENT_ENCODING,
+            reqwest::header::HeaderValue::from_static("zstd"),
+        );
+    }
+    let mut rb = provider_post(&req.url).headers(headers).body(payload_bytes);
     if let Some(t) = options.timeout {
         rb = rb.timeout(t);
     }
@@ -716,5 +762,66 @@ pub(crate) mod tests {
         }
         o.cancel.cancel();
         assert_eq!(s.result().await.stop_reason, StopReason::Aborted);
+    }
+
+    #[tokio::test]
+    async fn sse_zstd_respects_flag_threshold_and_roundtrips() {
+        let ok_sse = sse_body(&[(
+            "response.done",
+            json!({"type":"response.done","response":{"id":"r1","status":"completed"}}),
+        )]);
+        let server = serve(Canned::sse(ok_sse)).await;
+        let m = model(&server.base_url);
+
+        // 关闭开关时发送原始 JSON 且无 content-encoding
+        let big_text = "repetitive context payload ".repeat(120);
+        let ctx_big = normalize_context("", &[], vec![Message::User(UserMessage::new(&big_text))]);
+        let mut o_off = opts();
+        o_off.codex_zstd = false;
+        let res = OpenAICodexResponsesProvider
+            .stream(&m, &ctx_big, &o_off)
+            .result()
+            .await;
+        assert_eq!(res.stop_reason, StopReason::Stop);
+        let rec_off = server.last();
+        assert!(!rec_off.headers.contains_key("content-encoding"));
+        assert!(rec_off.body.is_object());
+
+        // 开启开关但小请求 (< 1024 B) 不压缩
+        let ctx_small = normalize_context("", &[], vec![Message::User(UserMessage::new("hi"))]);
+        let mut o_on = opts();
+        o_on.codex_zstd = true;
+        let _ = OpenAICodexResponsesProvider
+            .stream(&m, &ctx_small, &o_on)
+            .result()
+            .await;
+        let rec_small = server.last();
+        assert!(!rec_small.headers.contains_key("content-encoding"));
+
+        // 开启开关且大请求：编入 codex-zstd 时发送压缩体并可等价解压，否则保持原始 JSON
+        let expected_body = build_request(&m, &ctx_big, &o_on).unwrap().body;
+        let _ = OpenAICodexResponsesProvider
+            .stream(&m, &ctx_big, &o_on)
+            .result()
+            .await;
+        let rec_big = server.last();
+        #[cfg(feature = "codex-zstd")]
+        {
+            assert_eq!(
+                rec_big.headers.get("content-encoding").map(String::as_str),
+                Some("zstd")
+            );
+            let raw_expected = serde_json::to_vec(&expected_body).unwrap();
+            assert!(rec_big.raw_bytes.len() < raw_expected.len());
+            let decoded =
+                zstd::bulk::decompress(&rec_big.raw_bytes, raw_expected.len() * 2).unwrap();
+            let parsed: Value = serde_json::from_slice(&decoded).unwrap();
+            assert_eq!(parsed, expected_body);
+        }
+        #[cfg(not(feature = "codex-zstd"))]
+        {
+            assert!(!rec_big.headers.contains_key("content-encoding"));
+            assert_eq!(rec_big.body, expected_body);
+        }
     }
 }

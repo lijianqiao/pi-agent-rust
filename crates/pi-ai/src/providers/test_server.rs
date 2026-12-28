@@ -14,6 +14,8 @@ pub struct Recorded {
     pub headers: HashMap<String, String>,
     pub body: Value,
     pub raw_body: String,
+    #[allow(dead_code)]
+    pub raw_bytes: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -135,6 +137,7 @@ pub async fn serve_fn(f: impl Fn(&Recorded) -> Canned + Send + Sync + 'static) -
                     headers,
                     body,
                     raw_body: String::from_utf8_lossy(body_bytes).into_owned(),
+                    raw_bytes: body_bytes.to_vec(),
                 };
                 let canned = f(&recorded);
                 reqs.lock().unwrap().push(recorded);
