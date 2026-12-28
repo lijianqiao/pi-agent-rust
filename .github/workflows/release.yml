@@ -93,6 +93,8 @@ jobs:
           rustup component add clippy
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
+          cargo clippy --locked -p pi-coding-agent --features codex-zstd,codex-ws --all-targets -- -D warnings
+          cargo test --locked -p pi-ai --features codex-zstd,codex-ws
 
   build:
     name: Build (${{ matrix.target }})
@@ -137,7 +139,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked --release --target "$TARGET"
+          cargo build --locked --release --target "$TARGET" -p pi-coding-agent --bin pi-rs --features codex-zstd,codex-ws
 
       - name: Check release binary before packaging
         env:

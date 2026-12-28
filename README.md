@@ -28,7 +28,7 @@ This project reimplements [pi](https://github.com/badlogic/pi-mono) by Mario Zec
 
 - **Work across providers.** Choose models from OpenAI, Anthropic, Google, Azure OpenAI, Mistral, Amazon Bedrock, and Google Vertex AI, or configure a custom endpoint.
 - **Explore a different approach.** Branch from an earlier message, switch branches, resume a saved session, or export a conversation to HTML.
-- **Choose the tools.** The default tools are `read`, `bash`, `edit`, and `write`. Built-in `grep`, `find`, and `ls` are also available. Search does not require `rg` or `fd`.
+- **Choose the tools.** The default tools are `read`, `bash`, `edit`, and `write`. Built-in `grep`, `find`, `ls`, `codemode`, and multi-file `apply_patch` are also available on demand. Search does not require `rg` or `fd`.
 - **Extend the agent.** Load skills, prompt templates, extensions, and Model Context Protocol (MCP) servers.
 
 ## Installation
@@ -144,6 +144,8 @@ Set `PI_RS_SESSION_DIR` to override the session root, with `PI_CODING_AGENT_SESS
 Common API key variables include `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `GEMINI_API_KEY`. Never put credentials in source files or commit `auth.json`.
 
 In interactive mode, `pi-rs` checks GitHub Releases in the background (cached for 24 hours in `update-check.json`) and shows a header notice when a newer version is available. To disable automatic update checks, toggle **Check for updates** in `/settings`, set `"checkForUpdates": false` in global `settings.json`, or set `PI_DISABLE_UPDATE_CHECK=1`.
+
+`settings.json` also supports opt-in (default-off) `experimental.*` switches (parallel/search prompt rules, Codemode inline signatures, verification masking warnings, redacted cache telemetry, stall hints, trusted-project batch diagnostics, and Codex SSE Zstd compression) as well as `transport: "websocket"`. Official prebuilt binaries include `codex-zstd` and `codex-ws`; source builds keep them optional via `--features codex-zstd,codex-ws`.
 
 **Before opening an unfamiliar repository**, review its project settings, extensions, and MCP servers. The agent can change files and execute commands with your permissions. To limit the built-in tools to inspection and skip project resources, extensions, and MCP, run:
 

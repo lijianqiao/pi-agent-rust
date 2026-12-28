@@ -21,7 +21,7 @@
 
 - **切换模型**：支持 OpenAI、Anthropic、Google、Azure OpenAI、Mistral、Amazon Bedrock 和 Google Vertex AI 等服务，也可以配置自定义端点。
 - **探索不同方案**：从历史消息创建分支，在会话树中切换分支，恢复已保存的会话，或将对话导出为 HTML。
-- **选择工具**：默认启用 `read`、`bash`、`edit` 和 `write`。也可启用内置的 `grep`、`find` 和 `ls`，搜索不依赖外部 `rg` 或 `fd`。
+- **选择工具**：默认启用 `read`、`bash`、`edit` 和 `write`。也可按需启用内置的 `grep`、`find`、`ls`、`codemode` 和多文件 `apply_patch`，搜索不依赖外部 `rg` 或 `fd`。
 - **扩展能力**：加载技能、提示模板、扩展和模型上下文协议（MCP）服务器。
 
 ## 安装
@@ -139,6 +139,8 @@ pi-rs
 常用的 API 密钥环境变量包括 `OPENAI_API_KEY`、`ANTHROPIC_API_KEY` 和 `GEMINI_API_KEY`。不要将凭据写入源码，也不要提交 `auth.json`。
 
 交互模式启动时会在后台检查 GitHub 最新发行版（结果在 `update-check.json` 缓存 24 小时），有新版时在顶部标题行给出提示。可在 `/settings` 中关闭 **Check for updates**、在全局 `settings.json` 中设置 `"checkForUpdates": false`，或设置环境变量 `PI_DISABLE_UPDATE_CHECK=1`。
+
+`settings.json` 还支持默认关闭的 `experimental.*` 效率与观测开关（如并行与检索提示、Codemode 短签名内联、验证防误报、脱敏缓存归因观测、无进展停滞提示、受信任项目批次诊断、Codex SSE Zstd 压缩）以及 `transport: "websocket"`（官方预编译版已编入 `codex-zstd` 与 `codex-ws`，源码构建默认不启用，可按需加 `--features codex-zstd,codex-ws`）。
 
 **打开不熟悉的仓库前**，请先检查项目配置、扩展和 MCP 服务器。助手可以使用当前用户的权限修改文件、执行命令。如果只想查看代码，可以限制内置工具，并跳过项目资源、扩展和 MCP：
 
