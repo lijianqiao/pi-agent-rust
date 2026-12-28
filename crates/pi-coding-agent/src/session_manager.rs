@@ -17,7 +17,7 @@ use pi_ai::{Content, MessageContent, SystemMessage, Usage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const CURRENT_SESSION_VERSION: u32 = 3;
@@ -354,31 +354,37 @@ fn validate_links(rows: &[Value]) -> Result<(), String> {
 }
 
 fn read_rows(path: &Path) -> Result<(Vec<Value>, usize, bool), String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    if file.metadata().map_err(|e| e.to_string())?.len() == 0 {
+        return Ok((vec![], 0, false));
+    }
+    let mut reader = std::io::BufReader::new(file);
+    let (header, mut missing) = decode_header(&mut reader).ok_or_else(|| {
+        format!(
+            "Session file is not a valid {APP_NAME} session: {}",
+            path.display()
+        )
+    })?;
     let mut skipped = 0;
-    let mut entries = vec![];
-    for line in bytes
-        .strip_prefix(b"\xef\xbb\xbf")
-        .unwrap_or(&bytes)
-        .split(|b| *b == b'\n')
-    {
+    let mut entries = vec![header];
+    let mut line = vec![];
+    loop {
+        line.clear();
+        if reader
+            .read_until(b'\n', &mut line)
+            .map_err(|e| e.to_string())?
+            == 0
+        {
+            break;
+        }
+        missing = !line.ends_with(b"\n");
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        match serde_json::from_slice::<Value>(line) {
+        match serde_json::from_slice::<Value>(&line) {
             Ok(v) => entries.push(v),
             Err(_) => skipped += 1,
         }
-    }
-    if !bytes.is_empty()
-        && !entries
-            .first()
-            .is_some_and(|h| h["type"] == "session" && h["id"].is_string())
-    {
-        return Err(format!(
-            "Session file is not a valid {APP_NAME} session: {}",
-            path.display()
-        ));
     }
     if entries
         .first()
@@ -388,37 +394,83 @@ fn read_rows(path: &Path) -> Result<(Vec<Value>, usize, bool), String> {
     {
         validate_links(&entries[1..])?;
     }
-    Ok((
-        entries,
-        skipped,
-        !bytes.is_empty() && !bytes.ends_with(b"\n"),
-    ))
+    Ok((entries, skipped, missing))
 }
 
 /// First parsed entry of a file if it is a session header.
 pub fn read_session_header(path: &Path) -> Option<SessionHeader> {
-    use std::io::BufRead;
-    let f = std::fs::File::open(path).ok()?;
-    let mut scanned = 0usize;
-    for line in std::io::BufReader::new(f).split(b'\n') {
-        let line = line.ok()?;
-        scanned += line.len() + 1;
-        if scanned > 1024 * 1024 + 1 {
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    serde_json::from_value(decode_header(&mut reader)?.0).ok()
+}
+
+// 读取阶段就限制头部为 1 MiB，只剥离文件起始处的 BOM。
+fn decode_header(reader: &mut impl BufRead) -> Option<(Value, bool)> {
+    let mut limited = reader.take(1024 * 1024 + 2);
+    let mut first = true;
+    let mut buf = vec![];
+    loop {
+        buf.clear();
+        if limited.read_until(b'\n', &mut buf).ok()? == 0 || limited.limit() == 0 {
             return None;
         }
-        let s = String::from_utf8_lossy(&line);
-        if s.trim().is_empty() {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(&s) else {
-            continue;
+        let line = if first {
+            buf.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&buf)
+        } else {
+            &buf
         };
-        if v["type"] != "session" || !v["id"].is_string() {
+        first = false;
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let v: Value = serde_json::from_slice(line).ok()?;
+        if v.get("version")
+            .is_some_and(|v| v.as_u64().is_none_or(|n| n == 0))
+        {
             return None;
         }
-        return serde_json::from_value(v).ok();
+        let header: SessionHeader = serde_json::from_value(v.clone()).ok()?;
+        return (header.kind == "session" && !header.id.is_empty())
+            .then_some((v, !line.ends_with(b"\n")));
     }
-    None
+}
+
+fn validate_writable(rows: &[Value], skipped: usize) -> Result<(), String> {
+    if skipped != 0 {
+        return Err(format!("会话含有 {skipped} 行损坏数据，已取消写入"));
+    }
+    if rows[0]["version"] != CURRENT_SESSION_VERSION {
+        return Err("不支持的会话版本".into());
+    }
+    validate_links(&rows[1..])?;
+    let mut parents = HashMap::new();
+    for (i, row) in rows.iter().enumerate().skip(1) {
+        let entry = serde_json::from_value::<SessionEntry>(row.clone())
+            .map_err(|_| format!("第 {} 条会话记录无效", i + 1))?;
+        if entry.id.is_empty() {
+            return Err(format!("第 {} 条记录缺少 ID", i + 1));
+        }
+        parents.insert(entry.id, entry.parent_id);
+    }
+    for (i, row) in rows.iter().enumerate().skip(1) {
+        if let Some(parent) = row["parentId"].as_str() {
+            if !parents.contains_key(parent) {
+                return Err(format!("第 {} 条记录的父节点不存在: {parent}", i + 1));
+            }
+        }
+        if row["type"] == "compaction" {
+            let anchor = row["firstKeptEntryId"].as_str();
+            let mut cursor = row["id"].as_str();
+            while cursor.is_some() && cursor != anchor {
+                cursor = cursor
+                    .and_then(|id| parents.get(id))
+                    .and_then(Option::as_deref);
+            }
+            if cursor.is_none() {
+                return Err(format!("第 {} 条记录的压缩锚点不在当前分支", i + 1));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn paths_equal(a: &str, b: &str) -> bool {
@@ -523,9 +575,8 @@ pub fn build_session_info(path: &Path) -> Option<SessionInfo> {
     session_info(path, true)
 }
 fn session_info(path: &Path, full: bool) -> Option<SessionInfo> {
-    use std::io::BufRead;
-    let reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
-    let mut header: Option<SessionHeader> = None;
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path).ok()?);
+    let h: SessionHeader = serde_json::from_value(decode_header(&mut reader)?.0).ok()?;
     let mut name = None;
     let mut count = 0;
     let mut first = String::new();
@@ -535,14 +586,6 @@ fn session_info(path: &Path, full: bool) -> Option<SessionInfo> {
         let Ok(v) = serde_json::from_str::<Value>(&line.ok()?) else {
             continue;
         };
-        if header.is_none() {
-            if v["type"] != "session" {
-                return None;
-            }
-            header = serde_json::from_value(v).ok();
-            header.as_ref()?;
-            continue;
-        }
         if v["type"] == "session_info" {
             name = v["name"]
                 .as_str()
@@ -577,7 +620,6 @@ fn session_info(path: &Path, full: bool) -> Option<SessionInfo> {
             all.push(text);
         }
     }
-    let h = header?;
     let modified = last_activity
         .filter(|t| *t > 0)
         .or_else(|| iso_to_ms(&h.timestamp))
@@ -980,8 +1022,8 @@ impl SessionManager {
 
     /// The most recent session of the cwd, or a new one.
     pub fn continue_recent(cwd: &str, session_dir: Option<&Path>) -> Result<Self, String> {
-        let (dir, filter) = Self::lookup_dir(cwd, session_dir);
-        match find_most_recent_session(&dir, filter.then_some(cwd)) {
+        let dir = Self::lookup_dir(cwd, session_dir);
+        match find_most_recent_session(&dir, Some(cwd)) {
             Some(p) => Self::construct(cwd, session_dir, Some(&p), true, Default::default()),
             None => Self::construct(cwd, session_dir, None, true, Default::default()),
         }
@@ -989,19 +1031,17 @@ impl SessionManager {
 
     /// A session kept only in memory (`--no-session`).
     pub fn in_memory(cwd: &str, options: NewSessionOptions) -> Self {
-        Self::construct(cwd, None, None, false, options).expect("in-memory session")
+        Self::try_in_memory(cwd, options).expect("in-memory session")
     }
 
-    fn lookup_dir(cwd: &str, session_dir: Option<&Path>) -> (PathBuf, bool) {
-        match session_dir {
-            Some(d) => {
-                let d = PathBuf::from(resolve_abs(&d.to_string_lossy()));
-                let default = default_session_dir_path(cwd, &get_agent_dir());
-                let filter = !paths_equal(&d.to_string_lossy(), &default.to_string_lossy());
-                (d, filter)
-            }
-            None => (default_session_dir(cwd), false),
-        }
+    pub fn try_in_memory(cwd: &str, options: NewSessionOptions) -> Result<Self, String> {
+        Self::construct(cwd, None, None, false, options)
+    }
+
+    fn lookup_dir(cwd: &str, session_dir: Option<&Path>) -> PathBuf {
+        session_dir
+            .map(|d| PathBuf::from(resolve_abs(&d.to_string_lossy())))
+            .unwrap_or_else(|| default_session_dir_path(cwd, &get_agent_dir()))
     }
 
     /// Copy another session (possibly from another project) into a new session for `target_cwd`.
@@ -1013,13 +1053,15 @@ impl SessionManager {
     ) -> Result<Self, String> {
         let src = PathBuf::from(resolve_abs(&source.to_string_lossy()));
         let target = resolve_abs(target_cwd);
-        let entries = load_raw_entries(&src);
+        let (mut entries, skipped, _) = read_rows(&src)?;
         if entries.is_empty() {
             return Err(format!(
                 "Cannot fork: source session file is empty or invalid: {}",
                 src.display()
             ));
         }
+        migrate_session_entries(&mut entries);
+        validate_writable(&entries, skipped)?;
         let dir = match session_dir {
             Some(d) => PathBuf::from(resolve_abs(&d.to_string_lossy())),
             None => default_session_dir(&target),
@@ -1050,11 +1092,10 @@ impl SessionManager {
 
     /// Exact session id lookup in the cwd's session directory.
     pub fn find_by_id(cwd: &str, id: &str, session_dir: Option<&Path>) -> Option<PathBuf> {
-        let (dir, filter) = Self::lookup_dir(cwd, session_dir);
+        let dir = Self::lookup_dir(cwd, session_dir);
         let rc = resolve_abs(cwd);
         jsonl_files(&dir).into_iter().find(|p| {
-            read_session_header(p)
-                .is_some_and(|h| h.id == id && (!filter || session_cwd_matches(&h.cwd, &rc)))
+            read_session_header(p).is_some_and(|h| h.id == id && session_cwd_matches(&h.cwd, &rc))
         })
     }
 
@@ -1063,12 +1104,12 @@ impl SessionManager {
         Self::list_info(cwd, session_dir, true)
     }
     pub(crate) fn list_info(cwd: &str, session_dir: Option<&Path>, full: bool) -> Vec<SessionInfo> {
-        let (dir, filter) = Self::lookup_dir(cwd, session_dir);
+        let dir = Self::lookup_dir(cwd, session_dir);
         let rc = resolve_abs(cwd);
         let mut v: Vec<SessionInfo> = jsonl_files(&dir)
             .iter()
             .filter_map(|p| session_info(p, full))
-            .filter(|s| !filter || session_cwd_matches(&s.cwd, &rc))
+            .filter(|s| session_cwd_matches(&s.cwd, &rc))
             .collect();
         v.sort_by_key(|a| std::cmp::Reverse(a.modified_ms));
         v
@@ -1132,15 +1173,7 @@ impl SessionManager {
                 let count = raw.len() - 1;
                 serde_json::from_value::<SessionHeader>(raw[0].clone())
                     .map_err(|e| e.to_string())?;
-                if migrated
-                    && (skipped > 0
-                        || raw
-                            .iter()
-                            .skip(1)
-                            .any(|v| serde_json::from_value::<SessionEntry>(v.clone()).is_err()))
-                {
-                    return Err("Cannot migrate damaged session; source unchanged".into());
-                }
+                validate_writable(&raw, skipped)?;
                 if migrated {
                     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap())
                         .map_err(|e| e.to_string())?;
@@ -1805,6 +1838,68 @@ mod tests {
     }
 
     #[test]
+    fn header_bom_and_project_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy();
+        let path = dir.path().join("one.jsonl");
+        let header = serde_json::json!({"type":"session","version":3,"id":"one","timestamp":"2026-01-01T00:00:00Z","cwd":cwd});
+        let data = format!("\u{feff}{header}\r\n");
+        std::fs::write(&path, &data).unwrap();
+        assert_eq!(read_session_header(&path).unwrap().id, "one");
+        assert_eq!(SessionManager::list(&cwd, Some(dir.path())).len(), 1);
+        assert_eq!(
+            SessionManager::find_by_id(&cwd, "one", Some(dir.path())),
+            Some(path.clone())
+        );
+        assert_eq!(
+            SessionManager::continue_recent(&cwd, Some(dir.path()))
+                .unwrap()
+                .session_id(),
+            "one"
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), data);
+        let other = dir.path().join("other");
+        let other = other.to_str().unwrap();
+        assert!(SessionManager::find_by_id(other, "one", Some(dir.path())).is_none());
+        assert!(SessionManager::list(other, Some(dir.path())).is_empty());
+        assert_eq!(SessionManager::list_all(Some(dir.path())).len(), 1);
+        assert_ne!(
+            SessionManager::continue_recent(other, Some(dir.path()))
+                .unwrap()
+                .session_id(),
+            "one"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_memory_id_and_damaged_writable_sessions() {
+        assert!(SessionManager::try_in_memory(
+            ".",
+            NewSessionOptions {
+                id: Some("../bad".into()),
+                parent_session: None
+            }
+        )
+        .is_err());
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("bad.jsonl");
+        let header = serde_json::json!({"type":"session","version":3,"id":"one","timestamp":"t","cwd":d.path()});
+        for row in [
+            serde_json::json!({"type":"session_info","id":"a","name":"a","timestamp":"t","parentId":"missing"}),
+            serde_json::json!({"type":"compaction","id":"a","timestamp":"t","summary":"s","firstKeptEntryId":"missing"}),
+            serde_json::json!({"type":"unknown","id":"a","timestamp":"t"}),
+        ] {
+            let data = format!("{header}\n{row}");
+            std::fs::write(&file, &data).unwrap();
+            assert!(SessionManager::open(&file, Some(d.path()), None).is_err());
+            assert!(
+                SessionManager::fork_from(&file, ".", Some(d.path()), Default::default()).is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), data);
+        }
+    }
+
+    #[test]
     fn persists_lazily_and_reloads() {
         let dir = tempfile::tempdir().unwrap();
         let mut sm = SessionManager::create("/tmp", Some(dir.path()), Default::default()).unwrap();
@@ -1868,6 +1963,22 @@ mod tests {
             serde_json::json!({"type":"message","timestamp":"2025-01-01T00:00:00.000Z","message":{"role":"user","content":"a","timestamp":0}}),
             serde_json::json!({"type":"compaction","timestamp":"2025-01-01T00:00:00.000Z","summary":"s","firstKeptEntryIndex":1,"tokensBefore":1}),
         ];
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("v1.jsonl");
+        let data = raw
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&src, &data).unwrap();
+        let fork =
+            SessionManager::fork_from(&src, ".", Some(d.path()), Default::default()).unwrap();
+        assert_eq!(std::fs::read_to_string(src).unwrap(), data);
+        assert_eq!(fork.entries.len(), 2);
+        assert_eq!(
+            fork.entries[1].parent_id.as_ref(),
+            Some(&fork.entries[0].id)
+        );
         assert!(migrate_session_entries(&mut raw));
         assert_eq!(raw[0]["version"], 3);
         assert_eq!(raw[2]["firstKeptEntryId"], raw[1]["id"]);
