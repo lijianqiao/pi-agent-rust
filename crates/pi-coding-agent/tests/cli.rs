@@ -653,6 +653,118 @@ fn project_trust_gates_settings_and_resources() {
 }
 
 #[test]
+fn restored_project_rechecks_trust_and_resolves_cli_from_invocation() {
+    let sb = Sandbox::new();
+    let other = sb.dir.path().join("other");
+    for (cwd, text) in [(sb.work(), "origin"), (other.clone(), "target")] {
+        std::fs::create_dir_all(cwd.join(".pi/prompts")).unwrap();
+        std::fs::write(cwd.join(".pi/prompts/where.md"), text).unwrap();
+    }
+    let file = sb.work().join("other.jsonl");
+    let header = json!({"type":"session","version":3,"id":"saved","timestamp":"2026-12-21T00:00:00Z","cwd":other});
+    std::fs::write(&file, format!("{header}\n")).unwrap();
+    let run = |flag: &str| {
+        let out = sb.run(
+            None,
+            &[
+                "--model",
+                "faux/faux-1",
+                "--session",
+                "other.jsonl",
+                flag,
+                "-p",
+                "/where",
+            ],
+            None,
+        );
+        assert!(out.status.success(), "{}", s(&out.stderr));
+        s(&out.stdout).trim().to_string()
+    };
+    assert_eq!(run("--approve"), "faux: /where");
+    std::fs::write(
+        sb.dir.path().join("agent/trust.json"),
+        json!({other.to_str().unwrap():true}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(run("--approve"), "faux: target");
+    assert_eq!(run("--no-project"), "faux: /where");
+    std::fs::write(sb.work().join("explicit.md"), "invocation").unwrap();
+    std::fs::write(other.join("explicit.md"), "wrong").unwrap();
+    let out = sb.run(
+        None,
+        &[
+            "--model",
+            "faux/faux-1",
+            "--session",
+            "other.jsonl",
+            "--prompt-template",
+            "explicit.md",
+            "-p",
+            "/explicit",
+        ],
+        None,
+    );
+    assert_eq!(s(&out.stdout).trim(), "faux: invocation");
+}
+
+#[test]
+fn rpc_switch_rechecks_trust_and_keeps_current_session_on_error() {
+    let sb = Sandbox::new();
+    let target = sb.dir.path().join("target");
+    let skill = target.join(".pi/skills/target");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: target\ndescription: target only\n---\ntext",
+    )
+    .unwrap();
+    std::fs::write(target.join("marker"), "in-target").unwrap();
+    let path = sb.work().join("target.jsonl");
+    let header = json!({"type":"session","version":3,"id":"target-id","timestamp":"2026-12-21T00:00:00Z","cwd":target});
+    std::fs::write(&path, format!("{header}\n")).unwrap();
+    for (flag, remembered, visible) in [
+        ("--approve", false, false),
+        ("--approve", true, true),
+        ("--no-project", true, false),
+    ] {
+        if remembered {
+            std::fs::write(
+                sb.dir.path().join("agent/trust.json"),
+                json!({target.to_str().unwrap():true}).to_string(),
+            )
+            .unwrap();
+        }
+        let mut rpc = RpcClient::start(&sb, json!([]), &[flag]);
+        let r = rpc.call(
+            "switch",
+            json!({"type":"switch_session","sessionPath":path}),
+        );
+        assert_eq!(r["success"], true, "{r}");
+        let r = rpc.call("commands", json!({"type":"get_commands"}));
+        assert_eq!(
+            r["data"]["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == "skill:target"),
+            visible,
+            "{r}"
+        );
+        let r = rpc.call(
+            "missing",
+            json!({"type":"switch_session","sessionPath":sb.work().join("missing.jsonl")}),
+        );
+        assert_eq!(r["success"], false);
+        let r = rpc.call("state", json!({"type":"get_state"}));
+        assert_eq!(r["data"]["sessionId"], "target-id");
+        let r = rpc.call("pwd", json!({"type":"bash","command":"cat marker"}));
+        assert_eq!(r["data"]["output"], "in-target", "{r}");
+        drop(rpc.stdin.take());
+        assert!(rpc.child.wait().unwrap().success());
+    }
+}
+
+#[test]
 fn self_update_help_invalid_flag_and_prompt_passthrough() {
     let sb = Sandbox::new();
     let o = sb.run(None, &["self-update", "--help"], None);

@@ -1381,7 +1381,7 @@ impl InteractiveUi {
                     self.show_warning("请等待当前任务结束后重载");
                 } else {
                     let warning = load_and_install_keybindings(&s.agent_dir);
-                    match self.rt.reload() {
+                    match self.handle.block_on(self.rt.reload()) {
                         Ok(()) => {
                             self.after_session_switch();
                             self.show_status("已重载设置、快捷键、技能、主题和上下文文件");
@@ -1392,7 +1392,7 @@ impl InteractiveUi {
                         }
                     }
                     if let Some(w) = warning { self.show_warning(&w); }
-                    for e in &s.settings.read().errors { self.show_warning(e); }
+                    for e in &self.session().settings.read().errors { self.show_warning(e); }
                 }
             }
             "trust" => match arg {
@@ -1458,7 +1458,9 @@ impl InteractiveUi {
             s.project_trusted,
             |w| warnings.push(w),
         );
-        super::theme::register_package_themes_with_warnings(resources.themes, |w| warnings.push(w));
+        let mut themes = settings.theme_paths();
+        themes.extend(resources.themes);
+        super::theme::register_package_themes_with_warnings(themes, |w| warnings.push(w));
         self.theme_setting = settings
             .theme()
             .unwrap_or_else(|| super::theme::SYSTEM_THEME_NAME.into());
@@ -1539,7 +1541,10 @@ impl InteractiveUi {
             return;
         };
         if arg.ends_with(".jsonl") {
-            match std::fs::copy(&file, arg) {
+            match crate::export_html::export_jsonl(
+                std::path::Path::new(&file),
+                std::path::Path::new(arg),
+            ) {
                 Ok(_) => self.show_status(&format!("Exported session to {arg}")),
                 Err(e) => self.show_error(&format!("Export failed: {e}")),
             }
@@ -1569,10 +1574,7 @@ impl InteractiveUi {
             return;
         };
         let dest = dir.join(name);
-        let r = std::fs::create_dir_all(&dir)
-            .and_then(|_| std::fs::copy(&src, &dest).map(|_| ()))
-            .map_err(|e| e.to_string())
-            .and_then(|_| self.rt.switch_session(&dest.to_string_lossy()));
+        let r = self.handle.block_on(self.rt.import_session(&src, &dest));
         match r {
             Ok(()) => {
                 self.after_session_switch();
@@ -1942,7 +1944,7 @@ impl InteractiveUi {
                     self.set_thinking(l);
                 }
             }
-            PickerKind::Session => match self.rt.switch_session(&value) {
+            PickerKind::Session => match self.handle.block_on(self.rt.switch_session(&value)) {
                 Ok(()) => {
                     self.after_session_switch();
                     self.show_status("Resumed session");
@@ -2317,7 +2319,9 @@ pub async fn run_interactive_mode(
         let terminal = Box::new(pi_tui::ProcessTerminal::new());
         let mut ui = InteractiveUi::new(terminal, template, session, handle);
         tokio::runtime::Handle::current().block_on(ui.session().start_extensions("startup"));
-        match ui.run(opts) {
+        let result = ui.run(opts);
+        tokio::runtime::Handle::current().block_on(ui.session().extensions.shutdown());
+        match result {
             Ok(()) => 0,
             Err(e) => {
                 eprintln!("Error: {e}");
@@ -2503,6 +2507,51 @@ mod tests {
             step_until(&mut ui, &term, |s| !s.contains("Working..."));
             assert!(ui.is_idle());
             ui.shutdown();
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jsonl_transfer_preserves_originals() {
+        let term = VirtualTerminal::new(100, 40);
+        let (mut ui, dir) = make_ui(&term);
+        tokio::task::block_in_place(|| {
+            let cwd = dir.path().to_string_lossy();
+            let mut sm = crate::session_manager::SessionManager::create(
+                &cwd,
+                Some(dir.path()),
+                Default::default(),
+            )
+            .unwrap();
+            sm.append_message(AgentMessage::user("history")).unwrap();
+            let file = sm.session_file().unwrap().to_owned();
+            let original = std::fs::read(&file).unwrap();
+            *ui.session().session_manager.lock().unwrap() = sm;
+            let old = ui.session();
+            let backup = tempfile::tempdir().unwrap();
+            let src = backup.path().join(file.file_name().unwrap());
+            std::fs::write(&src, b"invalid").unwrap();
+            ui.import(src.to_str().unwrap());
+            assert_eq!(std::fs::read(&file).unwrap(), original);
+            assert_eq!(std::fs::read(&src).unwrap(), b"invalid");
+            let alias = dir.path().join("alias.jsonl");
+            std::fs::hard_link(&file, &alias).unwrap();
+            ui.export(alias.to_str().unwrap());
+            ui.export(file.to_str().unwrap());
+            assert_eq!(std::fs::read(&file).unwrap(), original);
+            assert!(same_file::is_same_file(&file, &alias).unwrap());
+            let src = backup.path().join("copy.jsonl");
+            let dest = dir.path().join("copy.jsonl");
+            let mut broken = original.clone();
+            broken.extend_from_slice(b"{bad");
+            std::fs::write(&src, &broken).unwrap();
+            ui.import(src.to_str().unwrap());
+            assert!(!dest.exists());
+            assert_eq!(std::fs::read(&src).unwrap(), broken);
+            assert!(Arc::ptr_eq(&old, &ui.session()));
+            std::fs::write(&src, &original).unwrap();
+            ui.import(src.to_str().unwrap());
+            assert_eq!(ui.session().session_file().unwrap(), dest.to_string_lossy());
+            assert_eq!(std::fs::read(dest).unwrap(), original);
         });
     }
 

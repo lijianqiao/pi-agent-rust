@@ -230,9 +230,9 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
         list_models(&registry, (!lm.is_empty()).then_some(lm.as_str()));
         return 0;
     }
-    let trusted = parsed.approve
-        || (!parsed.no_project
-            && crate::trust::resolve(
+    let mut trusted = !parsed.no_project
+        && (parsed.approve
+            || crate::trust::resolve(
                 &agent_dir,
                 &cwd,
                 app_mode == AppMode::Interactive,
@@ -257,20 +257,39 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
         if parsed.fork.is_some() {
             SessionManager::fork_from(&path, &cwd_str, dir.as_deref(), Default::default())
         } else {
-            SessionManager::open(&path, dir.as_deref(), None)
+            SessionManager::resume(&path, dir.as_deref())
         }
     } else if parsed.continue_session {
         SessionManager::continue_recent(&cwd_str, dir.as_deref())
     } else {
         SessionManager::create(&cwd_str, dir.as_deref(), Default::default())
     };
-    let manager = match manager {
+    let mut manager = match manager {
         Ok(sm) => sm,
         Err(e) => {
             eprintln!("Error: {e}");
             return 1;
         }
     };
+    let invocation = cwd;
+    let cwd = PathBuf::from(manager.cwd());
+    match crate::trust::restored_settings(&agent_dir, &invocation, &cwd, parsed.no_project) {
+        Ok(Some((decision, target))) => {
+            trusted = decision;
+            settings = target;
+            manager.set_storage(
+                parsed
+                    .session_dir
+                    .clone()
+                    .or_else(|| settings.session_dir().map(PathBuf::from)),
+            );
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return 1;
+        }
+    }
     let restored = manager.build_session_context();
 
     // --- model --------------------------------------------------------------------
@@ -383,7 +402,7 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
 
     // --- initial message (stdin + @files + first message) ------------------------
     let stdin = read_piped_stdin(env.stdin_is_tty || app_mode == AppMode::Rpc);
-    let files = match process_files(&file_args, &cwd, settings.image_auto_resize()) {
+    let files = match process_files(&file_args, &invocation, settings.image_auto_resize()) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("{e}");
@@ -404,54 +423,21 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
         AppMode::Rpc => "rpc",
         AppMode::Json => "json",
     };
-    let mut configured = if parsed.no_extensions {
-        vec![]
-    } else {
-        settings.extension_paths()
+    let policy = ResourcePolicy {
+        mode,
+        no_project: parsed.no_project,
+        no_extensions: parsed.no_extensions,
+        no_mcp: parsed.no_mcp || parsed.no_tools,
+        extensions: resolve_cli_paths(&invocation, &parsed.extensions),
+        prompts: resolve_cli_paths(&invocation, &parsed.prompts),
+        skills: resolve_cli_paths(&invocation, &parsed.skills),
+        tools: parsed.tools.clone(),
+        session_dir: parsed.session_dir.clone(),
     };
-    let resources = crate::packages::Resources::load(&settings, &agent_dir, &cwd, trusted);
-    if !parsed.no_extensions {
-        configured.extend(resources.extensions);
-    }
-    if !parsed.no_prompt_templates {
-        parsed.prompts.extend(resources.prompts);
-    }
-    if !parsed.no_skills {
-        parsed.skills.extend(resources.skills);
-    }
-    configured.extend(parsed.extensions);
-    let paths = loader::discover_extension_paths(&loader::DiscoverOptions {
-        cwd: &cwd,
-        agent_dir: &agent_dir,
-        configured,
-        discover: !parsed.no_extensions,
-        project_trusted: trusted,
-    });
-    let (mut exts, errors) =
-        loader::load_extensions(&paths, &cwd, &Default::default(), false, mode).await;
-    for e in errors {
-        eprintln!("Warning: {e}");
-    }
-    if !parsed.no_mcp && !parsed.no_tools {
-        if let Some(mcp) = McpExtension::load(McpOptions {
-            cwd: cwd.clone(),
-            agent_dir: agent_dir.clone(),
-            project_trusted: trusted,
-            startup_wait: McpExtension::default_startup_wait(),
-        }) {
-            if mcp.auto_enable_codemode && parsed.tools.is_none() && !parsed.no_builtin_tools {
-                parsed.tools = Some(vec!["+codemode".into()]);
-            }
-            exts.push(mcp);
-        }
-    }
-    let runner = ExtensionRunner::new(exts);
-    runner.set_mode(mode);
     let shared = Arc::new(SharedSettings::new(settings));
     let mut o = SessionOptions::new(cwd.clone(), agent_dir.clone(), shared, registry);
     o.session_manager = Some(manager);
-    o.extensions = Some(runner.clone());
-    o.prompt_paths = resolve_cli_paths(&cwd, &parsed.prompts);
+    o.resource_policy = Some(policy.clone());
     o.no_prompts = parsed.no_prompt_templates;
     o.model = model;
     o.thinking_level = thinking;
@@ -468,12 +454,15 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
     o.append_system_prompt = parsed.append_system_prompt.clone();
     o.no_context_files = parsed.no_context_files;
     o.no_skills = parsed.no_skills;
-    o.skill_paths = resolve_cli_paths(&cwd, &parsed.skills);
     o.project_trusted = trusted;
+    let themes = policy.load(&mut o).await;
     let template = o.template();
     let session = match AgentSession::new(o) {
         Ok(s) => s,
         Err(e) => {
+            if let Some(runner) = template.extensions {
+                runner.shutdown().await;
+            }
             eprintln!("Error: {e}");
             return 1;
         }
@@ -482,11 +471,13 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
         eprintln!("Warning: {}", d.message);
     }
 
-    let code = match app_mode {
+    match app_mode {
         AppMode::Rpc => crate::modes::rpc_mode::run_rpc_mode(template, session).await,
         AppMode::Interactive => {
             use crate::modes::interactive::{mode::*, theme};
-            theme::register_package_themes(resources.themes);
+            let mut configured = session.settings.read().theme_paths();
+            configured.extend(themes);
+            theme::register_package_themes(configured);
             theme::init_theme(session.settings.read().theme().as_deref());
             let check_for_updates = session.settings.read().check_for_updates()
                 && !crate::self_update::is_update_check_disabled_by_env();
@@ -506,7 +497,7 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
         _ => {
             let session = Arc::new(session);
             session.start_extensions("startup").await;
-            run_print_mode(
+            let code = run_print_mode(
                 &session,
                 PrintModeOptions {
                     mode: if app_mode == AppMode::Json {
@@ -520,11 +511,85 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
                     header: None,
                 },
             )
-            .await
+            .await;
+            session.extensions.shutdown().await;
+            code
         }
-    };
-    runner.shutdown().await;
-    code
+    }
+}
+
+/// 仅保留调用者显式指定的路径和开关，不缓存上一个项目的包或扩展。
+#[derive(Clone)]
+pub(crate) struct ResourcePolicy {
+    pub no_project: bool,
+    pub session_dir: Option<PathBuf>,
+    mode: &'static str,
+    no_extensions: bool,
+    no_mcp: bool,
+    extensions: Vec<String>,
+    prompts: Vec<String>,
+    skills: Vec<String>,
+    tools: Option<Vec<String>>,
+}
+
+impl ResourcePolicy {
+    pub async fn load(&self, o: &mut SessionOptions) -> Vec<String> {
+        let (cwd, agent_dir, trusted) = (&o.cwd, &o.agent_dir, o.project_trusted);
+        let (mut configured, resources) = {
+            let settings = o.settings.read();
+            let configured = if self.no_extensions {
+                vec![]
+            } else {
+                settings.extension_paths()
+            };
+            (
+                configured,
+                crate::packages::Resources::load(&settings, agent_dir, cwd, trusted),
+            )
+        };
+        if !self.no_extensions {
+            configured.extend(resources.extensions);
+        }
+        configured.extend(self.extensions.iter().cloned());
+        o.prompt_paths = self.prompts.clone();
+        o.skill_paths = self.skills.clone();
+        if !o.no_prompts {
+            o.prompt_paths.extend(resources.prompts);
+        }
+        if !o.no_skills {
+            o.skill_paths.extend(resources.skills);
+        }
+        let paths = loader::discover_extension_paths(&loader::DiscoverOptions {
+            cwd,
+            agent_dir,
+            configured,
+            discover: !self.no_extensions,
+            project_trusted: trusted,
+        });
+        let (mut exts, errors) =
+            loader::load_extensions(&paths, cwd, &Default::default(), false, self.mode).await;
+        for e in errors {
+            eprintln!("Warning: {e}");
+        }
+        o.tools = self.tools.clone();
+        if !self.no_mcp {
+            if let Some(mcp) = McpExtension::load(McpOptions {
+                cwd: cwd.clone(),
+                agent_dir: agent_dir.clone(),
+                project_trusted: trusted,
+                startup_wait: McpExtension::default_startup_wait(),
+            }) {
+                if mcp.auto_enable_codemode && o.tools.is_none() && o.no_tools.is_none() {
+                    o.tools = Some(vec!["+codemode".into()]);
+                }
+                exts.push(mcp);
+            }
+        }
+        let runner = ExtensionRunner::new(exts);
+        runner.set_mode(self.mode);
+        o.extensions = Some(runner);
+        resources.themes
+    }
 }
 
 fn resolve_cli_paths(cwd: &Path, paths: &[String]) -> Vec<String> {

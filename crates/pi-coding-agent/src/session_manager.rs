@@ -457,6 +457,13 @@ fn validate_writable(rows: &[Value], skipped: usize) -> Result<(), String> {
                 return Err(format!("第 {} 条记录的父节点不存在: {parent}", i + 1));
             }
         }
+        if matches!(row["type"].as_str(), Some("label" | "context_edit")) {
+            if let Some(target) = row["targetId"].as_str() {
+                if !parents.contains_key(target) {
+                    return Err(format!("第 {} 条记录的目标不存在", i + 1));
+                }
+            }
+        }
         if row["type"] == "compaction" {
             let anchor = row["firstKeptEntryId"].as_str();
             let mut cursor = row["id"].as_str();
@@ -1018,6 +1025,63 @@ impl SessionManager {
                     .to_string()
             });
         Self::construct(&cwd, session_dir, Some(&resolved), true, Default::default())
+    }
+
+    /// 恢复与新建分开：找不到文件或项目时不能悄悄退回进程工作目录。
+    pub(crate) fn resume(path: &Path, session_dir: Option<&Path>) -> Result<Self, String> {
+        if !path.is_file() {
+            return Err("找不到会话文件".into());
+        }
+        let header = read_session_header(path).ok_or("无效会话头")?;
+        let target = Path::new(&header.cwd);
+        if !target.is_absolute() || !target.is_dir() {
+            return Err("会话工作目录无效".into());
+        }
+        let sm = Self::open(path, session_dir, Some(&header.cwd))?;
+        if sm.header.id != header.id
+            || sm.header.cwd != header.cwd
+            || !session_cwd_matches(&sm.header.cwd, &sm.cwd)
+        {
+            return Err("会话或工作目录已发生变化，已取消恢复".into());
+        }
+        Ok(sm)
+    }
+
+    pub(crate) fn set_storage(&mut self, dir: Option<PathBuf>) {
+        self.custom_session_dir = dir.map(|p| PathBuf::from(resolve_abs(&p.to_string_lossy())));
+        self.session_dir = Self::lookup_dir(&self.cwd, self.custom_session_dir.as_deref());
+    }
+
+    /// 只在私有副本上迁移或补换行，调用方在新会话就绪后才发布。
+    pub(crate) fn stage_import(
+        src: &Path,
+        dest: &Path,
+        custom: Option<&Path>,
+    ) -> Result<(Self, tempfile::TempPath), String> {
+        let dir = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or("未指定会话目录")?;
+        if !src.is_file() {
+            return Err("只能导入普通会话文件".into());
+        }
+        if dest.symlink_metadata().is_ok() {
+            return Err("同名会话已存在，请更名后再导入".into());
+        }
+        let copy = || -> std::io::Result<_> {
+            std::fs::create_dir_all(dir)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            std::io::copy(&mut std::fs::File::open(src)?, tmp.as_file_mut())?;
+            tmp.as_file().sync_all()?;
+            Ok(tmp.into_temp_path())
+        };
+        let tmp = copy().map_err(|e| e.to_string())?;
+        let mut sm = Self::resume(&tmp, custom)?;
+        if sm.entries.is_empty() {
+            return Err("没有可导入的会话条目".into());
+        }
+        sm.session_file = Some(dest.to_owned());
+        Ok((sm, tmp))
     }
 
     /// The most recent session of the cwd, or a new one.
@@ -1869,6 +1933,28 @@ mod tests {
                 .session_id(),
             "one"
         );
+    }
+
+    #[test]
+    fn import_publish_does_not_replace_late_destination() {
+        let d = tempfile::tempdir().unwrap();
+        let mut source = SessionManager::create(
+            d.path().to_str().unwrap(),
+            Some(d.path()),
+            Default::default(),
+        )
+        .unwrap();
+        source
+            .append_message(AgentMessage::user("original"))
+            .unwrap();
+        let src = source.session_file().unwrap();
+        let before = std::fs::read(src).unwrap();
+        let dest = d.path().join("late.jsonl");
+        let (_, tmp) = SessionManager::stage_import(src, &dest, Some(d.path())).unwrap();
+        std::fs::write(&dest, b"late").unwrap();
+        assert!(tmp.persist_noclobber(&dest).is_err());
+        assert_eq!(std::fs::read(dest).unwrap(), b"late");
+        assert_eq!(std::fs::read(src).unwrap(), before);
     }
 
     #[test]

@@ -46,6 +46,7 @@ pub enum NoTools {
 
 /// Everything needed to build a session.
 pub struct SessionOptions {
+    pub(crate) resource_policy: Option<crate::app::ResourcePolicy>,
     pub session_manager: Option<SessionManager>,
     pub extensions: Option<Arc<ExtensionRunner>>,
     pub prompt_paths: Vec<String>,
@@ -75,6 +76,7 @@ impl SessionOptions {
     pub fn template(&self) -> Self {
         Self {
             session_manager: None,
+            resource_policy: self.resource_policy.clone(),
             extensions: self.extensions.clone(),
             prompt_paths: self.prompt_paths.clone(),
             no_prompts: self.no_prompts,
@@ -104,6 +106,7 @@ impl SessionOptions {
     ) -> Self {
         SessionOptions {
             session_manager: None,
+            resource_policy: None,
             extensions: None,
             prompt_paths: vec![],
             no_prompts: false,

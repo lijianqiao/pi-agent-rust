@@ -12,6 +12,29 @@ fn key(path: &Path) -> std::io::Result<String> {
     Ok(path.to_owned())
 }
 
+/// 只有同一目录才能沿用本次授权；切换时不在 RPC 或 TUI 事件循环中读取终端。
+pub(crate) fn restored_settings(
+    agent: &Path,
+    origin: &Path,
+    target: &Path,
+    no_project: bool,
+) -> Result<Option<(bool, crate::settings::SettingsManager)>, String> {
+    if !target.is_dir() {
+        return Err(format!("会话工作目录不存在: {}", target.display()));
+    }
+    if same_file::is_same_file(origin, target).map_err(|e| e.to_string())? {
+        return Ok(None);
+    }
+    let global = crate::settings::SettingsManager::for_project(target, Some(agent), false);
+    let trusted = !no_project && resolve(agent, target, false, global.global_settings());
+    let settings = if trusted {
+        crate::settings::SettingsManager::create(target, Some(agent))
+    } else {
+        global
+    };
+    Ok(Some((trusted, settings)))
+}
+
 pub fn save(agent: &Path, cwd: &Path, decision: bool) -> anyhow::Result<()> {
     let key = key(cwd)?;
     let data = serde_json::json!({(key.clone()): decision});

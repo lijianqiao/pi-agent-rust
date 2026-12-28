@@ -7,7 +7,7 @@ type Binder = dyn Fn(&Arc<AgentSession>) -> (u64, u64) + Send + Sync;
 
 /// The current session plus what is needed to replace it (new, switch, fork).
 pub struct SessionRuntime {
-    template: SessionOptions,
+    template: Mutex<SessionOptions>,
     binder: Box<Binder>,
     session: Mutex<Arc<AgentSession>>,
     /// Listener ids on the current session (agent, session events).
@@ -21,7 +21,7 @@ impl SessionRuntime {
         binder: impl Fn(&Arc<AgentSession>) -> (u64, u64) + Send + Sync + 'static,
     ) -> Arc<Self> {
         let rt = Arc::new(SessionRuntime {
-            template,
+            template: Mutex::new(template),
             binder: Box::new(binder),
             session: Mutex::new(Arc::new(session)),
             subscriptions: Mutex::new((0, 0)),
@@ -44,8 +44,17 @@ impl SessionRuntime {
     /// Swap in a session built on `sm`. The model and thinking level come from the session
     /// file when it has them (and auth exists), else from the current session.
     fn replace(&self, sm: SessionManager) -> Result<(), String> {
+        let options = self.template.lock().unwrap().template();
+        self.replace_with(sm, options, || Ok(()))
+    }
+
+    fn replace_with(
+        &self,
+        sm: SessionManager,
+        mut o: SessionOptions,
+        publish: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         let old = self.session();
-        let mut o = self.template.template();
         let ctx = sm.build_session_context();
         let restored = ctx.model.as_ref().and_then(|r| {
             old.registry
@@ -60,9 +69,13 @@ impl SessionRuntime {
         };
         o.cwd = std::path::PathBuf::from(sm.cwd());
         o.session_manager = Some(sm);
+        let template = o.template();
         let new = AgentSession::new(o)?;
+        publish()?;
         // 构造失败时旧会话必须仍可接收事件。
         old.abort();
+        old.abort_bash();
+        *self.template.lock().unwrap() = template;
         let (a, b) = *self.subscriptions.lock().unwrap();
         old.agent.unsubscribe(a);
         old.events.unsubscribe(b);
@@ -95,9 +108,8 @@ impl SessionRuntime {
         self.replace(sm)
     }
 
-    pub fn reload(&self) -> Result<(), String> {
+    pub async fn reload(&self) -> Result<(), String> {
         let session = self.session();
-        session.settings.write().reload();
         let sm = {
             let current = session.session_manager.lock().unwrap();
             match current.session_file() {
@@ -120,10 +132,75 @@ impl SessionRuntime {
                 _ => current.reload_snapshot(),
             }
         };
-        self.replace(sm)
+        self.activate(sm, true, || Ok(())).await
     }
 
-    pub fn switch_session(&self, path: &str) -> Result<(), String> {
+    async fn activate(
+        &self,
+        mut sm: SessionManager,
+        reload: bool,
+        publish: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let old = self.session();
+        let mut o = self.template.lock().unwrap().template();
+        let target = std::path::PathBuf::from(sm.cwd());
+        let policy = o.resource_policy.clone();
+        let disabled = policy.as_ref().is_none_or(|p| p.no_project);
+        let changed = crate::trust::restored_settings(&o.agent_dir, &old.cwd, &target, disabled)?;
+        let refresh = reload || changed.is_some();
+        if let Some((trusted, settings)) = changed {
+            o.project_trusted = trusted;
+            o.cwd = target;
+            o.extensions = None;
+            o.prompt_paths.clear();
+            o.skill_paths.clear();
+            let dir = policy
+                .as_ref()
+                .and_then(|p| p.session_dir.clone())
+                .or_else(|| settings.session_dir().map(Into::into));
+            sm.set_storage(dir);
+            o.settings = Arc::new(crate::settings::SharedSettings::new(settings));
+        } else if reload {
+            let mut settings = o.settings.read().clone();
+            settings.reload();
+            o.settings = Arc::new(crate::settings::SharedSettings::new(settings));
+        }
+        if let Some(p) = policy.filter(|_| refresh) {
+            p.load(&mut o).await;
+        }
+        let candidate = o.extensions.clone();
+        if let Err(e) = self.replace_with(sm, o, publish) {
+            if let Some(runner) = candidate.filter(|r| !Arc::ptr_eq(r, &old.extensions)) {
+                runner.shutdown().await;
+            }
+            return Err(e);
+        }
+        let new = self.session();
+        if !Arc::ptr_eq(&new.extensions, &old.extensions) {
+            old.extensions.shutdown().await;
+        }
+        new.start_extensions(if reload { "reload" } else { "resume" })
+            .await;
+        Ok(())
+    }
+
+    pub async fn import_session(
+        &self,
+        src: &std::path::Path,
+        dest: &std::path::Path,
+    ) -> Result<(), String> {
+        let (sm, tmp) = {
+            let session = self.session();
+            let current = session.session_manager.lock().unwrap();
+            SessionManager::stage_import(src, dest, current.custom_session_dir())?
+        };
+        self.activate(sm, false, move || {
+            tmp.persist_noclobber(dest).map_err(|e| e.to_string())
+        })
+        .await
+    }
+
+    pub async fn switch_session(&self, path: &str) -> Result<(), String> {
         let dir = self
             .session()
             .session_manager
@@ -131,14 +208,8 @@ impl SessionRuntime {
             .unwrap()
             .custom_session_dir()
             .map(|p| p.to_path_buf());
-        let sm = SessionManager::open(std::path::Path::new(path), dir.as_deref(), None)?;
-        if !std::path::Path::new(sm.cwd()).exists() {
-            return Err(format!(
-                "Stored session working directory does not exist: {}",
-                sm.cwd()
-            ));
-        }
-        self.replace(sm)
+        let sm = SessionManager::resume(std::path::Path::new(path), dir.as_deref())?;
+        self.activate(sm, false, || Ok(())).await
     }
 
     /// Fork before a user message (`at == false`, returns its text) or at an entry (clone).

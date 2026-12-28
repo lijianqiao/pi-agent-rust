@@ -201,7 +201,26 @@ fn theme_by_name(name: Option<&str>) -> std::sync::Arc<Theme> {
 }
 
 fn write_export_html(source: &Path, output: &Path, html: &str) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind, Write};
+    use std::io::Write;
+    write_export(source, output, |tmp| tmp.write_all(html.as_bytes()))
+}
+
+pub(crate) fn export_jsonl(source: &Path, output: &Path) -> std::io::Result<()> {
+    if !source.metadata()?.is_file() {
+        return Err(std::io::Error::other("会话来源必须是普通文件"));
+    }
+    let mut file = std::fs::File::open(source)?;
+    write_export(source, output, |tmp| {
+        std::io::copy(&mut file, tmp).map(|_| ())
+    })
+}
+
+fn write_export(
+    source: &Path,
+    output: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
     let check = || match output.symlink_metadata() {
         Ok(meta) if !meta.is_file() || same_file::is_same_file(source, output)? => Err(
             Error::other("Cannot overwrite the session or a linked output file"),
@@ -212,7 +231,7 @@ fn write_export_html(source: &Path, output: &Path, html: &str) -> std::io::Resul
     };
     let existed = check()?;
     let mut tmp = tempfile::NamedTempFile::new_in(output.parent().unwrap_or(Path::new(".")))?;
-    tmp.write_all(html.as_bytes())?;
+    write(tmp.as_file_mut())?;
     tmp.as_file().sync_all()?;
     if existed && check()? {
         tmp.persist(output)?;
@@ -319,6 +338,22 @@ fn export_protects_source_and_aliases() {
     }
     assert_eq!(std::fs::read(&src).unwrap(), b"session");
     write_export_html(&src, &dir.path().join("new"), "ok").unwrap();
+}
+
+#[test]
+fn interrupted_export_keeps_existing_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("src");
+    let output = dir.path().join("dest");
+    std::fs::write(&source, b"source").unwrap();
+    std::fs::write(&output, b"original").unwrap();
+    assert!(write_export(&source, &output, |file| {
+        std::io::Write::write_all(file, b"partial")?;
+        Err(std::io::Error::other("模拟写入中断"))
+    })
+    .is_err());
+    assert_eq!(std::fs::read(output).unwrap(), b"original");
+    assert_eq!(std::fs::read(source).unwrap(), b"source");
 }
 
 #[test]

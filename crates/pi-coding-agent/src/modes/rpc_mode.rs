@@ -230,7 +230,8 @@ async fn handle_command(rt: &Arc<RpcRuntime>, cmd: &Value) -> Result<Option<Valu
             ok(Some(json!({"path":path})))
         }
         "switch_session" => {
-            rt.switch_session(str_field(cmd, "sessionPath").unwrap_or_default())?;
+            rt.switch_session(str_field(cmd, "sessionPath").unwrap_or_default())
+                .await?;
             ok(Some(json!({ "cancelled": false })))
         }
         "fork" => {
@@ -383,5 +384,6 @@ pub async fn run_rpc_mode(template: SessionOptions, session: AgentSession) -> i3
     let s = rt.session();
     s.abort();
     s.abort_bash();
+    s.extensions.shutdown().await;
     0
 }
