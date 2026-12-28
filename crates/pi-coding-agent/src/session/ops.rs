@@ -311,6 +311,7 @@ impl AgentSession {
             .retain(|c| !c.is_cancelled());
         let result = r.map_err(|e| e.to_string())?;
         self.record_bash_result(command, &result, exclude_from_context);
+        self.check_saved()?;
         Ok(result)
     }
 
@@ -336,15 +337,13 @@ impl AgentSession {
     }
 
     fn append_bash(&self, msg: BashExecutionMessage) {
-        if let Err(e) = self
-            .session_manager
+        self.session_manager
             .lock()
             .unwrap()
-            .append_message(AgentMessage::BashExecution(msg))
-        {
-            eprintln!("Warning: failed to write session: {e}");
+            .record_message(AgentMessage::BashExecution(msg));
+        if self.check_saved().is_ok() {
+            self.refresh_context();
         }
-        self.refresh_context();
     }
 
     pub(super) fn flush_pending_bash(&self) {

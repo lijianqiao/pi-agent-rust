@@ -904,6 +904,11 @@ pub struct SessionManager {
     cwd: String,
     persist: bool,
     flushed: bool,
+    // 失败项及后继消息不进入持久化索引；只能从队首重试。
+    pending: std::collections::VecDeque<AgentMessage>,
+    save_error: Option<String>,
+    // 只在重写和导出中恢复上游附加字段，不送入模型上下文。
+    wire_fields: HashMap<String, Value>,
     header: SessionHeader,
     entries: Vec<SessionEntry>,
     ids: HashSet<String>,
@@ -936,6 +941,9 @@ impl SessionManager {
             cwd: self.cwd.clone(),
             persist: self.persist,
             flushed: self.flushed,
+            pending: self.pending.clone(),
+            save_error: self.save_error.clone(),
+            wire_fields: self.wire_fields.clone(),
             header: self.header.clone(),
             entries: self.entries.clone(),
             ids: self.ids.clone(),
@@ -969,6 +977,9 @@ impl SessionManager {
             cwd: cwd.clone(),
             persist,
             flushed: false,
+            pending: Default::default(),
+            save_error: None,
+            wire_fields: HashMap::new(),
             header: SessionHeader {
                 kind: "session".into(),
                 version: Some(CURRENT_SESSION_VERSION),
@@ -1218,6 +1229,7 @@ impl SessionManager {
 
     /// Switch to another session file (resume, branching).
     pub fn set_session_file(&mut self, file: &Path) -> Result<(), String> {
+        self.check_saved()?;
         let path = PathBuf::from(resolve_abs(&file.to_string_lossy()));
         let mut next = Self::in_memory(&self.cwd, Default::default());
         next.session_dir = self.session_dir.clone();
@@ -1273,7 +1285,49 @@ impl SessionManager {
             self.header = h;
         }
         self.session_id = self.header.id.clone();
-        self.entries = it.filter_map(|v| serde_json::from_value(v).ok()).collect();
+        self.wire_fields.clear();
+        self.entries = it
+            .filter_map(|mut row| {
+                let mut extra = serde_json::json!({});
+                for (key, fields) in [
+                    (
+                        "message",
+                        &[
+                            "providerThinkingLevel",
+                            "deferred",
+                            "endTurn",
+                            "nestedCalls",
+                        ][..],
+                    ),
+                    ("usage", &["cacheWrite1h", "imageOutput"][..]),
+                ] {
+                    let src = if key == "usage" && row["type"] == "message" {
+                        &row["message"][key]
+                    } else {
+                        &row[key]
+                    };
+                    for field in fields {
+                        if let Some(value) = src.get(*field) {
+                            extra[key][*field] = value.clone();
+                        }
+                    }
+                    if key == "usage" {
+                        if let Some(value) = src["cost"].get("totalFromProvider") {
+                            extra[key]["cost"]["totalFromProvider"] = value.clone();
+                        }
+                    }
+                }
+                if row["message"]["role"] == "toolResult" && row["message"].get("usage").is_some() {
+                    extra["message"]["usage"] = row["message"]["usage"].take();
+                    extra.as_object_mut()?.remove("usage");
+                }
+                let entry: SessionEntry = serde_json::from_value(row).ok()?;
+                if !extra.as_object()?.is_empty() {
+                    self.wire_fields.insert(entry.id.clone(), extra);
+                }
+                Some(entry)
+            })
+            .collect();
         self.build_index();
     }
 
@@ -1300,6 +1354,7 @@ impl SessionManager {
 
     /// Start a new, empty session (new id and file name).
     pub fn new_session(&mut self, options: NewSessionOptions) -> Result<Option<PathBuf>, String> {
+        self.check_saved()?;
         if let Some(id) = &options.id {
             assert_valid_session_id(id)?;
         }
@@ -1314,6 +1369,7 @@ impl SessionManager {
             parent_session: options.parent_session,
         };
         self.entries.clear();
+        self.wire_fields.clear();
         self.ids.clear();
         self.labels.clear();
         self.leaf_id = None;
@@ -1328,10 +1384,38 @@ impl SessionManager {
         Ok(self.session_file.clone())
     }
 
+    pub(crate) fn wire_entries(&self) -> impl Iterator<Item = Value> + '_ {
+        self.entries.iter().map(|e| {
+            let mut row = serde_json::json!(e);
+            if let Some(extra) = self.wire_fields.get(&e.id) {
+                if let Some(fields) = extra["message"].as_object() {
+                    if let Some(message) = row["message"].as_object_mut() {
+                        message.extend(fields.clone());
+                    }
+                }
+                if let Some(fields) = extra["usage"].as_object() {
+                    let usage = if row["type"] == "message" {
+                        &mut row["message"]["usage"]
+                    } else {
+                        &mut row["usage"]
+                    };
+                    for (k, v) in fields {
+                        if k == "cost" {
+                            usage["cost"]["totalFromProvider"] = v["totalFromProvider"].clone();
+                        } else {
+                            usage[k] = v.clone();
+                        }
+                    }
+                }
+            }
+            row
+        })
+    }
+
     fn file_text(&self) -> String {
         let mut s = serde_json::to_string(&self.header).unwrap() + "\n";
-        for e in &self.entries {
-            s.push_str(&serde_json::to_string(e).unwrap());
+        for e in self.wire_entries() {
+            s.push_str(&e.to_string());
             s.push('\n');
         }
         s
@@ -1391,6 +1475,7 @@ impl SessionManager {
         self.commit_entry(entry)
     }
     fn commit_entry(&mut self, entry: SessionEntry) -> Result<String, String> {
+        self.check_saved()?;
         let id = entry.id.clone();
         let prev = self.leaf_id.clone();
         self.entries.push(entry.clone());
@@ -1404,6 +1489,37 @@ impl SessionManager {
             return Err(e.to_string());
         }
         Ok(id)
+    }
+
+    pub fn check_saved(&self) -> Result<(), String> {
+        match &self.save_error {
+            Some(e) => Err(format!("会话未保存（{} 条待写）：{e}", self.pending.len())),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn record_message(&mut self, message: AgentMessage) {
+        if self.save_error.is_none() {
+            match self.append_message(message.clone()) {
+                Ok(_) => return,
+                Err(e) => self.save_error = Some(e),
+            }
+        }
+        self.pending.push_back(message);
+    }
+
+    pub(crate) fn retry_save(&mut self) -> Result<bool, String> {
+        let Some(first) = self.save_error.take() else {
+            return Ok(false);
+        };
+        while let Some(message) = self.pending.front() {
+            if self.append_message(message.clone()).is_err() {
+                self.save_error = Some(first);
+                return self.check_saved().map(|_| false);
+            }
+            self.pending.pop_front();
+        }
+        Ok(true)
     }
 
     /// Append a message (LLM, custom or bash execution). Summaries have their own methods.
@@ -1830,6 +1946,14 @@ impl SessionManager {
         next.session_dir = self.session_dir.clone();
         next.custom_session_dir = self.custom_session_dir.clone();
         next.header = header;
+        next.wire_fields = kept
+            .iter()
+            .filter_map(|e| {
+                self.wire_fields
+                    .get(&e.id)
+                    .map(|v| (e.id.clone(), v.clone()))
+            })
+            .collect();
         next.entries = kept;
         next.session_id = new_id.clone();
         next.build_index();
@@ -1983,6 +2107,26 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(&file).unwrap(), data);
         }
+    }
+
+    #[test]
+    fn branch_preserves_optional_wire_fields() {
+        let d = tempfile::tempdir().unwrap();
+        let mut sm = SessionManager::create(".", Some(d.path()), Default::default()).unwrap();
+        let id = sm.append_message(assistant("hello")).unwrap();
+        let src = sm.session_file().unwrap().to_owned();
+        let mut rows = load_raw_entries(&src);
+        let m = &mut rows[1]["message"];
+        m["endTurn"] = false.into();
+        m["deferred"] = Value::Null;
+        m["providerThinkingLevel"] = "high".into();
+        m["usage"]["cacheWrite1h"] = 42.into();
+        m["usage"]["imageOutput"] = 3.into();
+        m["usage"]["cost"]["totalFromProvider"] = false.into();
+        std::fs::write(&src, format!("{}\n{}\n", rows[0], rows[1])).unwrap();
+        sm.set_session_file(&src).unwrap();
+        let dst = sm.create_branched_session(&id).unwrap().unwrap();
+        assert_eq!(load_raw_entries(&dst)[1]["message"], rows[1]["message"]);
     }
 
     #[test]

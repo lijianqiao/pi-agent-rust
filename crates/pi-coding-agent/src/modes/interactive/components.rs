@@ -726,6 +726,9 @@ impl Component for Footer {
             (sm.cwd().to_string(), sm.session_name())
         };
         let mut pwd = format_cwd(&cwd);
+        if s.check_saved().is_err() {
+            pwd = format!("未保存（/reload 重试） • {pwd}");
+        }
         if let Some(b) = &self.branch {
             pwd = format!("{pwd} ({b})");
         }

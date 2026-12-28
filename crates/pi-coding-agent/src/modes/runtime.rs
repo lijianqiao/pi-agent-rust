@@ -71,6 +71,7 @@ impl SessionRuntime {
         o.session_manager = Some(sm);
         let template = o.template();
         let new = AgentSession::new(o)?;
+        old.check_saved()?;
         publish()?;
         // 构造失败时旧会话必须仍可接收事件。
         old.abort();
@@ -110,6 +111,7 @@ impl SessionRuntime {
 
     pub async fn reload(&self) -> Result<(), String> {
         let session = self.session();
+        session.retry_save()?;
         let sm = {
             let current = session.session_manager.lock().unwrap();
             match current.session_file() {
@@ -215,6 +217,7 @@ impl SessionRuntime {
     /// Fork before a user message (`at == false`, returns its text) or at an entry (clone).
     pub fn fork(&self, entry_id: &str, at: bool) -> Result<Option<String>, String> {
         let s = self.session();
+        s.check_saved()?;
         let (target, selected, persisted, file, dir, cwd) = {
             let sm = s.session_manager.lock().unwrap();
             let e = sm

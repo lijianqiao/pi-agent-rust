@@ -376,9 +376,7 @@ impl AgentSession {
         let sm = session_manager.clone();
         agent.subscribe(move |event| {
             if let AgentEvent::MessageEnd { message } = event {
-                if let Err(e) = sm.lock().unwrap().append_message(message.clone()) {
-                    eprintln!("Warning: failed to write session: {e}");
-                }
+                sm.lock().unwrap().record_message(message.clone());
             }
         });
         let session = AgentSession {
@@ -409,6 +407,18 @@ impl AgentSession {
         Ok(session)
     }
 
+    pub fn check_saved(&self) -> Result<(), String> {
+        self.session_manager.lock().unwrap().check_saved()
+    }
+
+    pub fn retry_save(&self) -> Result<(), String> {
+        let recovered = self.session_manager.lock().unwrap().retry_save()?;
+        if recovered {
+            self.refresh_context();
+        }
+        Ok(())
+    }
+
     pub fn model(&self) -> Option<Model> {
         self.model.lock().unwrap().clone()
     }
@@ -426,15 +436,16 @@ impl AgentSession {
     }
 
     /// Fail fast when no model is selected or its provider has no auth (`_validateModelAndAuth`).
-    fn validate_model_and_auth(&self) -> Result<Model, String> {
+    async fn validate_model_and_auth(&self) -> Result<Model, String> {
         let model = self.model().ok_or_else(format_no_model_selected_message)?;
-        if !self.registry.has_configured_auth(&model.provider) {
-            if self.registry.is_using_oauth(&model.provider) {
-                return Err(format!(
-                    "Authentication failed for \"{p}\". Credentials may have expired or network is unavailable. Run '/login {p}' to re-authenticate.",
-                    p = model.provider
-                ));
-            }
+        let registry = self.registry.clone();
+        let provider = model.provider.clone();
+        let available =
+            tokio::task::spawn_blocking(move || registry.try_configured_auth(&provider))
+                .await
+                .map_err(|_| "凭据读取任务失败")?
+                .map_err(|e| e.to_string())?;
+        if !available {
             return Err(format_no_api_key_found_message(Some(&model.provider)));
         }
         Ok(model)
@@ -444,7 +455,7 @@ impl AgentSession {
     /// options (API key, headers, base URL override).
     async fn apply_request_auth(&self, model: &Model) -> Result<(), String> {
         self.registry.ensure_fresh(&model.provider).await?;
-        match self.registry.request_auth(model) {
+        match self.registry.request_auth_async(model).await {
             RequestAuth::Err(e) => Err(e),
             RequestAuth::Ok {
                 api_key,
@@ -484,6 +495,39 @@ mod tests {
 
     fn v(s: &[&str]) -> Vec<String> {
         s.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn failed_save_stops_turn_and_retries_in_order() {
+        use pi_ai::providers::faux::FauxResponse;
+        let (s, _, dir) = crate::extensions::tests::session_with(
+            ExtensionRunner::empty(),
+            vec![FauxResponse::text("one"), FauxResponse::text("two")],
+        );
+        let store = dir.path().join("sessions");
+        std::fs::write(&store, b"blocked").unwrap();
+        *s.session_manager.lock().unwrap() = SessionManager::create(
+            dir.path().to_str().unwrap(),
+            Some(&store),
+            Default::default(),
+        )
+        .unwrap();
+        let err = s.prompt("first", vec![]).await.unwrap_err();
+        assert!(err.contains("未保存"), "{err}");
+        assert!(s.compact(None).await.unwrap_err().contains("未保存"));
+        std::fs::remove_file(&store).unwrap();
+        s.prompt("second", vec![]).await.unwrap();
+        let sm = s.session_manager.lock().unwrap();
+        let saved = SessionManager::open_readonly(sm.session_file().unwrap()).unwrap();
+        assert_eq!(saved.entries(), sm.entries());
+        assert_eq!(
+            saved
+                .entries()
+                .iter()
+                .filter(|e| matches!(e.message(), Some(AgentMessage::User(_))))
+                .count(),
+            2
+        );
     }
 
     #[test]

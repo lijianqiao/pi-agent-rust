@@ -91,7 +91,10 @@ pub fn get_env_api_key(provider: &str) -> Option<String> {
             let has_project = env("GOOGLE_CLOUD_PROJECT")
                 .or_else(|| env("GCLOUD_PROJECT"))
                 .is_some();
-            if has_creds && has_project && env("GOOGLE_CLOUD_LOCATION").is_some() {
+            // 明确选择平台身份时，由请求阶段的 ADC 适配器访问元数据服务。
+            let platform = env("GCE_METADATA_HOST").is_some()
+                || env("PI_VERTEX_USE_METADATA").as_deref() == Some("1");
+            if (has_creds || platform) && has_project && env("GOOGLE_CLOUD_LOCATION").is_some() {
                 return Some("<authenticated>".into());
             }
             None

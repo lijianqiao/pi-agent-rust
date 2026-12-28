@@ -8,7 +8,7 @@
 //! 3. `models.json` provider `apiKey` (literal, `$ENV`, `!command`)
 //! 4. the provider's environment variable (e.g. `ANTHROPIC_API_KEY`)
 
-use crate::auth_storage::{AuthStorage, Credential};
+use crate::auth_storage::{AuthSnapshot, AuthStorage, Credential, StorageError};
 use crate::config::get_models_path;
 use crate::frontmatter::strip_bom;
 use crate::resolve_config::{
@@ -193,7 +193,6 @@ struct Inner {
 pub struct ModelRegistry {
     inner: Arc<RwLock<Inner>>,
     auth: Arc<AuthStorage>,
-    refresh_lock: Arc<tokio::sync::Mutex<()>>,
     catalog_lock: Arc<std::sync::Mutex<()>>,
     models_path: Option<PathBuf>,
 }
@@ -218,7 +217,6 @@ impl ModelRegistry {
                 error: None,
             })),
             auth,
-            refresh_lock: Default::default(),
             catalog_lock: Default::default(),
             models_path,
         };
@@ -410,28 +408,51 @@ impl ModelRegistry {
 
     /// Whether some credential source is configured (without running commands).
     pub fn has_configured_auth(&self, provider: &str) -> bool {
-        if provider == "faux" {
-            return true;
-        }
+        self.try_configured_auth(provider).unwrap_or(false)
+    }
+
+    pub(crate) fn try_configured_auth(&self, provider: &str) -> Result<bool, StorageError> {
+        self.configured(provider, self.auth.snapshot().as_ref().map_err(|e| *e))
+    }
+
+    fn configured(
+        &self,
+        provider: &str,
+        snapshot: Result<&AuthSnapshot, StorageError>,
+    ) -> Result<bool, StorageError> {
         let g = self.inner.read().unwrap();
-        if g.runtime_keys.contains_key(provider) || self.auth.has(provider) {
-            return true;
+        if provider == "faux" || g.runtime_keys.contains_key(provider) {
+            return Ok(true);
         }
-        if let Some(k) = g.providers.get(provider).and_then(|p| p.api_key.as_ref()) {
-            return is_config_value_configured(k, None);
+        match snapshot?.credential(provider)? {
+            Some(Credential::ApiKey { key: Some(k), env }) => {
+                Ok(!k.is_empty() && is_config_value_configured(&k, env.as_ref()))
+            }
+            Some(Credential::ApiKey { key: None, .. }) => Err(StorageError::Invalid),
+            Some(Credential::OAuth { .. }) => Ok(true),
+            None => Ok(
+                if let Some(k) = g.providers.get(provider).and_then(|p| p.api_key.as_ref()) {
+                    is_config_value_configured(k, None)
+                } else {
+                    pi_ai::env_keys::get_env_api_key(provider).is_some()
+                        || (provider == "anthropic"
+                            && pi_ai::env_keys::anthropic_auth_token().is_some())
+                },
+            ),
         }
-        pi_ai::env_keys::get_env_api_key(provider).is_some()
     }
 
     /// Models whose provider has credentials.
     pub fn available(&self) -> Vec<Model> {
         let mut configured = HashMap::new();
+        let snapshot = self.auth.snapshot();
         self.all()
             .into_iter()
             .filter(|m| {
-                *configured
-                    .entry(m.provider.clone())
-                    .or_insert_with(|| self.has_configured_auth(&m.provider))
+                *configured.entry(m.provider.clone()).or_insert_with(|| {
+                    self.configured(&m.provider, snapshot.as_ref().map_err(|e| *e))
+                        .unwrap_or(false)
+                })
             })
             .collect()
     }
@@ -446,7 +467,9 @@ impl ModelRegistry {
         {
             return Ok(());
         }
-        let _guard = self.refresh_lock.lock().await;
+        if provider == "faux" {
+            return Ok(());
+        }
         crate::oauth::refresh_if_needed(&self.auth, provider)
             .await
             .map_err(|e| e.to_string())
@@ -458,20 +481,38 @@ impl ModelRegistry {
 
     /// The API key to send for `provider`, resolving the sources in order.
     pub fn api_key_for_provider(&self, provider: &str) -> Option<String> {
-        self.resolve_api_key(provider, None).ok().flatten()
+        self.resolve_api_key(provider, None).ok()?.0
     }
 
     fn resolve_api_key(
         &self,
         provider: &str,
         target: Option<&Model>,
-    ) -> Result<Option<String>, String> {
-        let g = self.inner.read().unwrap();
-        if let Some(k) = g.runtime_keys.get(provider) {
-            return Ok(Some(k.clone()));
+    ) -> Result<(Option<String>, Option<Credential>), String> {
+        let configured = {
+            let g = self.inner.read().unwrap();
+            if let Some(k) = g.runtime_keys.get(provider) {
+                return Ok((Some(k.clone()), None));
+            }
+            g.providers.get(provider).and_then(|p| p.api_key.clone())
+        };
+        if provider == "faux" {
+            return Ok((None, None));
         }
-        match self.auth.read(provider) {
-            Some(Credential::ApiKey { key: Some(k), .. }) => return Ok(Some(k)),
+        let stored = self
+            .auth
+            .try_read_raw(provider)
+            .map_err(|e| e.to_string())?;
+        match &stored {
+            Some(Credential::ApiKey { key: Some(k), env }) => {
+                let key = resolve_config_value(k, env.as_ref())
+                    .filter(|v| !v.is_empty())
+                    .ok_or("无法解析已存储的 API 凭据")?;
+                return Ok((Some(key), stored));
+            }
+            Some(Credential::ApiKey { key: None, .. }) => {
+                return Err(StorageError::Invalid.to_string())
+            }
             Some(Credential::OAuth { access, extra, .. }) => {
                 // 校验实际使用的这份凭据，避免登录刷新期间再次读取到另一网关的令牌。
                 if provider == "radius" {
@@ -489,14 +530,28 @@ impl ModelRegistry {
                         return Err("Radius 凭据与网关不匹配".into());
                     }
                 }
-                return Ok(Some(access));
+                return Ok((Some(access.clone()), stored));
             }
-            _ => {}
+            None => {}
         }
-        if let Some(k) = g.providers.get(provider).and_then(|p| p.api_key.as_ref()) {
-            return Ok(resolve_config_value(k, None));
+        if let Some(k) = configured {
+            let key = resolve_config_value_or_throw(
+                &k,
+                &format!("API key for provider \"{provider}\""),
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok((Some(key), None));
         }
-        Ok(pi_ai::env_keys::get_env_api_key(provider))
+        Ok((pi_ai::env_keys::get_env_api_key(provider), None))
+    }
+
+    pub(crate) async fn request_auth_async(&self, model: &Model) -> RequestAuth {
+        let registry = self.clone();
+        let model = model.clone();
+        tokio::task::spawn_blocking(move || registry.request_auth(&model))
+            .await
+            .unwrap_or_else(|_| RequestAuth::Err("凭据解析任务失败".into()))
     }
 
     /// Key and headers for one request.
@@ -508,30 +563,9 @@ impl ModelRegistry {
             .providers
             .get(&model.provider)
             .cloned();
-        let api_key = match cfg.as_ref().and_then(|c| c.api_key.clone()) {
-            // An explicitly configured models.json key must resolve, unless something earlier wins.
-            Some(k)
-                if !self
-                    .inner
-                    .read()
-                    .unwrap()
-                    .runtime_keys
-                    .contains_key(&model.provider)
-                    && !self.auth.has(&model.provider) =>
-            {
-                match resolve_config_value_or_throw(
-                    &k,
-                    &format!("API key for provider \"{}\"", model.provider),
-                    None,
-                ) {
-                    Ok(v) => Some(v),
-                    Err(e) => return RequestAuth::Err(e.to_string()),
-                }
-            }
-            _ => match self.resolve_api_key(&model.provider, Some(model)) {
-                Ok(key) => key,
-                Err(e) => return RequestAuth::Err(e),
-            },
+        let (mut api_key, stored) = match self.resolve_api_key(&model.provider, Some(model)) {
+            Ok(result) => result,
+            Err(e) => return RequestAuth::Err(e),
         };
         let mut headers = resolve_headers(cfg.as_ref().and_then(|c| c.headers.as_ref()), None)
             .unwrap_or_default();
@@ -548,16 +582,52 @@ impl ModelRegistry {
                 }
             }
         }
+        if model.provider == "anthropic"
+            && api_key.is_none()
+            && !headers
+                .keys()
+                .any(|k| k.eq_ignore_ascii_case("authorization"))
+        {
+            if let Some(token) = pi_ai::env_keys::anthropic_auth_token() {
+                headers.insert("Authorization".into(), format!("Bearer {token}"));
+            }
+        }
         let base_url = if model.provider == "github-copilot"
-            && self.is_using_oauth(&model.provider)
-            && !self
-                .inner
-                .read()
-                .unwrap()
-                .runtime_keys
-                .contains_key(&model.provider)
+            && matches!(stored, Some(Credential::OAuth { .. }))
         {
             api_key.as_deref().and_then(crate::oauth::copilot_url)
+        } else if matches!(
+            model.provider.as_str(),
+            "cloudflare-workers-ai" | "cloudflare-ai-gateway"
+        ) {
+            let mut url = model.base_url.clone();
+            let env = match &stored {
+                Some(Credential::ApiKey { env, .. }) => env.as_ref(),
+                _ => None,
+            };
+            for name in ["CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID"] {
+                let placeholder = format!("{{{name}}}");
+                if !url.contains(&placeholder) {
+                    continue;
+                }
+                let value = env
+                    .and_then(|m| m.get(name).cloned())
+                    .or_else(|| std::env::var(name).ok());
+                let Some(value) = value.filter(|s| {
+                    !s.is_empty()
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                }) else {
+                    return RequestAuth::Err(format!("缺少或无效的 {name}"));
+                };
+                url = url.replace(&placeholder, &value);
+            }
+            if model.provider == "cloudflare-ai-gateway" {
+                if let Some(key) = api_key.take() {
+                    headers.insert("cf-aig-authorization".into(), format!("Bearer {key}"));
+                }
+            }
+            Some(url)
         } else {
             None
         };
@@ -626,6 +696,80 @@ mod tests {
         assert_eq!(model.compat_str("thinkingConfig"), Some("level"));
         assert_eq!(model.compat_bool("requiresToolCallId"), Some(true));
         assert_eq!(model.compat_bool("supportsStrictMode"), Some(false));
+    }
+
+    #[test]
+    fn cloudflare_credential_fields_are_bound_to_request() {
+        let storage = Arc::new(AuthStorage::in_memory(Default::default()));
+        let registry = ModelRegistry::new(storage.clone(), None);
+        for provider in ["cloudflare-workers-ai", "cloudflare-ai-gateway"] {
+            let model = registry
+                .all()
+                .into_iter()
+                .find(|m| m.provider == provider)
+                .unwrap();
+            let set = |account: &str| {
+                storage
+                    .set(
+                        provider,
+                        Credential::ApiKey {
+                            key: Some("dummy".into()),
+                            env: Some(
+                                [
+                                    ("CLOUDFLARE_ACCOUNT_ID".into(), account.into()),
+                                    ("CLOUDFLARE_GATEWAY_ID".into(), "gateway".into()),
+                                ]
+                                .into(),
+                            ),
+                        },
+                    )
+                    .unwrap()
+            };
+            set("account");
+            let RequestAuth::Ok {
+                api_key,
+                headers,
+                base_url: Some(url),
+            } = registry.request_auth(&model)
+            else {
+                panic!()
+            };
+            assert!(url.contains("/account/") && !url.contains('{'));
+            if provider.ends_with("gateway") {
+                assert!(
+                    api_key.is_none()
+                        && headers.contains_key("cf-aig-authorization")
+                        && url.contains("/gateway/")
+                );
+            }
+            set("../wrong");
+            assert!(matches!(registry.request_auth(&model), RequestAuth::Err(_)));
+        }
+    }
+
+    #[test]
+    fn damaged_credentials_do_not_fall_back_to_config() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("auth.json");
+        let models = d.path().join("models.json");
+        std::fs::write(&models,r#"{"providers":{"local":{"baseUrl":"http://localhost","api":"openai-completions","apiKey":"dummy","models":[{"id":"example"}]}}}"#).unwrap();
+        let r = ModelRegistry::new(
+            Arc::new(AuthStorage::create(Some(path.clone()))),
+            Some(models),
+        );
+        let m = r.find("local", "example").unwrap();
+        assert!(matches!(r.request_auth(&m), RequestAuth::Ok { .. }));
+        let lock = d.path().join("auth.json.lock");
+        std::fs::create_dir(&lock).unwrap();
+        assert!(matches!(r.request_auth(&m), RequestAuth::Err(_)));
+        assert_eq!(r.try_configured_auth("local"), Err(StorageError::Busy));
+        std::fs::remove_dir(lock).unwrap();
+        for bytes in ["{", r#"{"local":{"type":"bad"}}"#] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(matches!(r.request_auth(&m), RequestAuth::Err(_)));
+            assert!(!r.available().iter().any(|m| m.provider == "local"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        }
     }
 
     #[test]

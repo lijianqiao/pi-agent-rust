@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -62,8 +62,53 @@ enum Backend {
     Memory(Mutex<String>),
 }
 
+#[derive(Clone)]
 pub struct AuthStorage {
-    backend: Backend,
+    backend: Arc<Backend>,
+    refresh: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageError {
+    Busy,
+    Invalid,
+    Permission,
+    Io,
+}
+impl std::fmt::Display for StorageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Busy => "auth.json 已被锁定，请稍后重试",
+            Self::Invalid => "auth.json 格式或凭据无效",
+            Self::Permission => "没有读取 auth.json 的权限",
+            Self::Io => "无法读取 auth.json",
+        })
+    }
+}
+impl std::error::Error for StorageError {}
+impl From<std::io::Error> for StorageError {
+    fn from(e: std::io::Error) -> Self {
+        match e.kind() {
+            std::io::ErrorKind::PermissionDenied => Self::Permission,
+            std::io::ErrorKind::AlreadyExists => Self::Busy,
+            _ => Self::Io,
+        }
+    }
+}
+
+pub(crate) struct AuthSnapshot(Data);
+impl AuthSnapshot {
+    pub fn credential(&self, provider: &str) -> Result<Option<Credential>, StorageError> {
+        self.0
+            .get(provider)
+            .map(|v| serde_json::from_value(v.clone()).map_err(|_| StorageError::Invalid))
+            .transpose()
+    }
+}
+
+pub(crate) struct RefreshGuard {
+    _local: tokio::sync::OwnedMutexGuard<()>,
+    _file: Option<std::fs::File>,
 }
 
 const STALE: Duration = Duration::from_secs(30);
@@ -109,14 +154,16 @@ fn parse_data(content: Option<&str>) -> anyhow::Result<Data> {
 impl AuthStorage {
     pub fn create(auth_path: Option<PathBuf>) -> Self {
         AuthStorage {
-            backend: Backend::File(auth_path.unwrap_or_else(get_auth_path)),
+            backend: Arc::new(Backend::File(auth_path.unwrap_or_else(get_auth_path))),
+            refresh: Default::default(),
         }
     }
 
     pub fn in_memory(data: HashMap<String, Credential>) -> Self {
         let json = serde_json::to_string_pretty(&data).unwrap_or_else(|_| "{}".into());
         AuthStorage {
-            backend: Backend::Memory(Mutex::new(json)),
+            backend: Arc::new(Backend::Memory(Mutex::new(json))),
+            refresh: Default::default(),
         }
     }
 
@@ -125,7 +172,7 @@ impl AuthStorage {
         &self,
         f: impl FnOnce(Option<&str>) -> anyhow::Result<(T, Option<String>)>,
     ) -> anyhow::Result<T> {
-        match &self.backend {
+        match self.backend.as_ref() {
             Backend::Memory(m) => {
                 let mut g = m.lock().unwrap();
                 let (r, next) = f(Some(&g))?;
@@ -137,15 +184,13 @@ impl AuthStorage {
             Backend::File(path) => {
                 if let Some(dir) = path.parent() {
                     if !dir.exists() {
-                        std::fs::create_dir_all(dir)?;
+                        let mut builder = std::fs::DirBuilder::new();
                         #[cfg(unix)]
                         {
-                            use std::os::unix::fs::PermissionsExt;
-                            let _ = std::fs::set_permissions(
-                                dir,
-                                std::fs::Permissions::from_mode(0o700),
-                            );
+                            use std::os::unix::fs::DirBuilderExt;
+                            builder.mode(0o700);
                         }
+                        builder.recursive(true).create(dir)?;
                     }
                 }
                 let _lock = acquire_lock(path)?;
@@ -163,14 +208,104 @@ impl AuthStorage {
         }
     }
 
+    /// 列表复用一次快照。读者遇到写锁直接报告忙，不在 UI 线程等待。
+    pub(crate) fn snapshot(&self) -> Result<AuthSnapshot, StorageError> {
+        let text = match self.backend.as_ref() {
+            Backend::Memory(m) => m.lock().map_err(|_| StorageError::Io)?.clone(),
+            Backend::File(path) => {
+                let real = match path.canonicalize() {
+                    Ok(p) => p,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.clone(),
+                    Err(e) => return Err(e.into()),
+                };
+                let lock = PathBuf::from(format!("{}.lock", real.display()));
+                // 写方以同目录原子替换发布，多个读者无需互斥。
+                if lock.try_exists()? {
+                    return Err(StorageError::Busy);
+                }
+                match std::fs::read_to_string(path) {
+                    Ok(text) => text,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            && path.symlink_metadata().is_err() =>
+                    {
+                        return Ok(AuthSnapshot(Data::new()))
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
+        if text.trim().is_empty() {
+            return Err(StorageError::Invalid);
+        }
+        parse_data(Some(&text))
+            .map(AuthSnapshot)
+            .map_err(|_| StorageError::Invalid)
+    }
+
+    pub fn try_read_raw(&self, provider: &str) -> Result<Option<Credential>, StorageError> {
+        self.snapshot()?.credential(provider)
+    }
+
+    pub(crate) async fn read_async(&self, provider: &str) -> anyhow::Result<Option<Credential>> {
+        let storage = self.clone();
+        let provider = provider.to_owned();
+        Ok(tokio::task::spawn_blocking(move || storage.try_read_raw(&provider)).await??)
+    }
+
+    /// 使用系统文件锁，进程退出时自动释放。网络请求期间不持有 auth.json 写锁。
+    pub(crate) async fn refresh_guard(&self, provider: &str) -> anyhow::Result<RefreshGuard> {
+        use sha2::{Digest, Sha256};
+        let mutex = self
+            .refresh
+            .lock()
+            .unwrap()
+            .entry(provider.to_owned())
+            .or_default()
+            .clone();
+        let local = mutex.lock_owned().await;
+        let file = if let Backend::File(path) = self.backend.as_ref() {
+            let path = path.clone();
+            let key = format!("{:x}", Sha256::digest(provider.as_bytes()));
+            Some(
+                tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+                    let mut name = path.canonicalize()?.into_os_string();
+                    name.push(format!(".refresh-{key}.lock"));
+                    let file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(name)?;
+                    let start = std::time::Instant::now();
+                    loop {
+                        match file.try_lock() {
+                            Ok(()) => return Ok(file),
+                            Err(std::fs::TryLockError::WouldBlock) if start.elapsed() < STALE => {
+                                std::thread::sleep(Duration::from_millis(20))
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                })
+                .await??,
+            )
+        } else {
+            None
+        };
+        Ok(RefreshGuard {
+            _local: local,
+            _file: file,
+        })
+    }
+
     fn data(&self) -> Data {
-        self.with_lock(|c| Ok((parse_data(c)?, None)))
-            .unwrap_or_default()
+        self.snapshot().map(|s| s.0).unwrap_or_default()
     }
 
     /// The stored credential, with an api-key `key` resolved (`!cmd`, `$VAR`).
     pub fn read(&self, provider: &str) -> Option<Credential> {
-        let cred: Credential = serde_json::from_value(self.data().get(provider)?.clone()).ok()?;
+        let cred = self.try_read_raw(provider).ok()??;
         match cred {
             Credential::ApiKey { key: Some(k), env } => {
                 let resolved = resolve_config_value(&k, env.as_ref());
@@ -182,7 +317,7 @@ impl AuthStorage {
 
     /// The stored credential without resolving configured key values.
     pub fn read_raw(&self, provider: &str) -> Option<Credential> {
-        serde_json::from_value(self.data().get(provider)?.clone()).ok()
+        self.try_read_raw(provider).ok().flatten()
     }
 
     /// Serialized read-modify-write of one provider's credential. `None` from `f` keeps it.

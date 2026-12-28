@@ -122,6 +122,9 @@ async fn handle_command(rt: &Arc<RpcRuntime>, cmd: &Value) -> Result<Option<Valu
                 "messageCount": s.conversation_messages().len(),
                 "pendingMessageCount": s.pending_message_count(),
             });
+            if let Err(e) = s.check_saved() {
+                state["saveError"] = json!(e);
+            }
             if let Some(m) = s.model() {
                 state["model"] = serde_json::to_value(m).unwrap_or_default();
             }

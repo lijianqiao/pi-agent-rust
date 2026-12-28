@@ -404,8 +404,37 @@ pub async fn login(
 }
 
 pub async fn refresh_if_needed(storage: &AuthStorage, provider: &str) -> Result<()> {
-    let Some(old) = storage.read_raw(provider) else {
+    refresh_with(storage,provider,|token| async move {
+        let refresh = token.as_str();
+        if provider == "github-copilot" {
+            copilot(refresh).await
+        } else if provider == "radius" {
+            exchange(provider,RADIUS_TOKEN,json!({"grant_type":"refresh_token","client_id":RADIUS_ID,"refresh_token":refresh})).await
+        } else {
+            let f = flow(provider)?;
+            exchange(provider,f.token,json!({"grant_type":"refresh_token","client_id":f.client_id,"refresh_token":refresh})).await
+        }
+    }).await
+}
+
+async fn refresh_with<F: std::future::Future<Output = Result<Credential>>>(
+    storage: &AuthStorage,
+    provider: &str,
+    fetch: impl FnOnce(String) -> F,
+) -> Result<()> {
+    let Some(old) = storage.read_async(provider).await? else {
         return Ok(());
+    };
+    let _guard;
+    let old = if matches!(&old,Credential::OAuth{expires,..} if *expires <= chrono::Utc::now().timestamp_millis()+60_000)
+    {
+        _guard = storage.refresh_guard(provider).await?;
+        let Some(current) = storage.read_async(provider).await? else {
+            anyhow::bail!("刷新期间凭据已注销")
+        };
+        current
+    } else {
+        old
     };
     let Credential::OAuth {
         refresh,
@@ -425,24 +454,9 @@ pub async fn refresh_if_needed(storage: &AuthStorage, provider: &str) -> Result<
     if *expires > chrono::Utc::now().timestamp_millis() + 60_000 {
         return Ok(());
     }
-    let mut next = if provider == "github-copilot" {
-        copilot(refresh).await?
-    } else if provider == "radius" {
-        exchange(
-            provider,
-            RADIUS_TOKEN,
-            json!({"grant_type":"refresh_token","client_id":RADIUS_ID,"refresh_token":refresh}),
-        )
-        .await?
-    } else {
-        let f = flow(provider)?;
-        exchange(
-            provider,
-            f.token,
-            json!({"grant_type":"refresh_token","client_id":f.client_id,"refresh_token":refresh}),
-        )
-        .await?
-    };
+    let mut next = tokio::time::timeout(std::time::Duration::from_secs(25), fetch(refresh.clone()))
+        .await
+        .context("OAuth 刷新超时")??;
     if let (Credential::OAuth { extra, .. }, Credential::OAuth { extra: new, .. }) =
         (&old, &mut next)
     {
@@ -450,15 +464,58 @@ pub async fn refresh_if_needed(storage: &AuthStorage, provider: &str) -> Result<
             new.entry(k).or_insert_with(|| v.clone());
         }
     }
-    storage.modify(provider, |current| {
-        (current.as_ref() == Some(&old)).then_some(next)
-    })?;
+    let storage = storage.clone();
+    let provider = provider.to_owned();
+    let written = tokio::task::spawn_blocking(move || {
+        storage.modify(&provider, |current| {
+            (current.as_ref() == Some(&old)).then_some(next)
+        })
+    })
+    .await??;
+    ensure!(written.is_some(), "刷新期间凭据已注销");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn independent_clients_share_one_refresh() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let d = tempfile::tempdir().unwrap();
+        let open = || AuthStorage::create(Some(d.path().join("auth.json")));
+        let (a, b) = (open(), open());
+        let credential = |expires| Credential::OAuth {
+            refresh: "dummy".into(),
+            access: "dummy".into(),
+            expires,
+            extra: Default::default(),
+        };
+        a.set("test", credential(0)).unwrap();
+        let count = AtomicUsize::new(0);
+        let fetch = |_: String| async {
+            count.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+            Ok(credential(i64::MAX))
+        };
+        let (x, y) = tokio::join!(
+            refresh_with(&a, "test", fetch),
+            refresh_with(&b, "test", fetch)
+        );
+        x.unwrap();
+        y.unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(a.read_raw("test"), Some(credential(i64::MAX)));
+        a.set("test", credential(0)).unwrap();
+        assert!(refresh_with(&a, "test", |_| async {
+            b.delete("test")?;
+            Ok(credential(i64::MAX))
+        })
+        .await
+        .is_err());
+        assert!(a.read_raw("test").is_none());
+    }
 
     #[test]
     fn invalid_prefilled_link_is_omitted_without_losing_manual_login() {

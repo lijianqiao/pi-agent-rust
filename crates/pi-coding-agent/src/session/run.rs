@@ -140,7 +140,8 @@ impl AgentSession {
         let Ok(_guard) = self.run.busy.try_lock() else {
             return self.queue_prompt(&text, images, behavior, accepted);
         };
-        let model = self.validate_model_and_auth()?;
+        self.retry_save()?;
+        let model = self.validate_model_and_auth().await?;
         self.apply_request_auth(&model).await?;
         accepted(PromptDisposition::Started);
         let mut messages = self
@@ -151,6 +152,7 @@ impl AgentSession {
         let result = self.run_turn(messages, &model).await;
         self.extensions.end_run();
         self.flush_pending_bash();
+        self.check_saved()?;
         result
     }
 
@@ -160,7 +162,8 @@ impl AgentSession {
             .busy
             .try_lock()
             .map_err(|_| "Agent is already processing")?;
-        let model = self.validate_model_and_auth()?;
+        self.retry_save()?;
+        let model = self.validate_model_and_auth().await?;
         self.apply_request_auth(&model).await?;
         self.run_turn(messages, &model).await
     }
@@ -170,6 +173,7 @@ impl AgentSession {
         let mut attempt = 0;
         let mut recovered = false;
         self.agent.prompt(messages).await?;
+        self.check_saved()?;
         while let Some(AgentMessage::Assistant(last)) = self.messages().last() {
             let overflow = last.stop_reason == StopReason::Error
                 && pi_ai::overflow::is_context_overflow_message(last, model.context_window);
@@ -228,6 +232,7 @@ impl AgentSession {
                 self.compact_for(CompactionReason::Overflow, None).await?;
             }
             self.agent.continue_run().await?;
+            self.check_saved()?;
         }
         Ok(())
     }
@@ -281,7 +286,7 @@ impl AgentSession {
     ) -> Result<SummarizationRequest, String> {
         self.registry.ensure_fresh(&model.provider).await?;
         let mut req = SummarizationRequest::new(model.clone());
-        match self.registry.request_auth(model) {
+        match self.registry.request_auth_async(model).await {
             RequestAuth::Err(e) => return Err(e),
             RequestAuth::Ok {
                 api_key,
@@ -332,9 +337,10 @@ impl AgentSession {
         reason: CompactionReason,
         instructions: Option<&str>,
     ) -> Result<CompactionResult, String> {
+        self.check_saved()?;
         let cancel = CancellationToken::new();
         let req = self
-            .summarization_request(&self.validate_model_and_auth()?, cancel.clone())
+            .summarization_request(&self.validate_model_and_auth().await?, cancel.clone())
             .await?;
         let path: Vec<_> = self
             .session_manager

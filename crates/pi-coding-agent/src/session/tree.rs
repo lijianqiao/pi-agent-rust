@@ -52,6 +52,7 @@ impl AgentSession {
         target_id: &str,
         opts: NavigateTreeOptions,
     ) -> Result<NavigateTreeResult, String> {
+        self.check_saved()?;
         if self.agent.is_streaming() {
             return Err(
                 "Wait for the current response to finish before navigating the session tree."

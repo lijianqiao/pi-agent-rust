@@ -177,7 +177,7 @@ fn session_data(
 ) -> Value {
     let mut v = json!({
         "header": sm.header(),
-        "entries": sm.entries(),
+        "entries": sm.wire_entries().collect::<Vec<_>>(),
         "leafId": sm.leaf_id(),
     });
     if let Some(p) = system_prompt {
