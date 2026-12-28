@@ -97,6 +97,7 @@ pub struct CodexRequest {
     pub headers: Vec<(String, String)>,
     pub body: Value,
     pub provider_thinking_level: Option<String>,
+    pub grammar_inputs: std::collections::HashMap<String, String>,
 }
 
 fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: Option<String>) {
@@ -137,6 +138,10 @@ pub fn build_request(
         options.session_id.as_deref().map(|s| take_chars(s, 64))
     };
 
+    let supports_grammar_tools = model.compat_bool("supportsGrammarTools").unwrap_or(false);
+    let grammar_inputs =
+        crate::constrained::grammar_input_properties(&collapsed.tools, supports_grammar_tools);
+
     let (input, baseline) = convert_input_with(
         model,
         &collapsed.system_prompt,
@@ -146,6 +151,7 @@ pub fn build_request(
             tool_call_providers: &CODEX_TOOL_CALL_PROVIDERS,
             configuration_update_effort: configuration_update_effort.as_deref(),
             effort_baseline_initial: true,
+            grammar_inputs: &grammar_inputs,
         },
     );
 
@@ -185,6 +191,7 @@ pub fn build_request(
             Value::Array(convert_tools_with(
                 &collapsed.tools,
                 strict.then_some(Value::Null),
+                supports_grammar_tools,
             )),
         );
     }
@@ -234,6 +241,7 @@ pub fn build_request(
         headers,
         body: Value::Object(body),
         provider_thinking_level: configuration_update_effort,
+        grammar_inputs,
     })
 }
 
@@ -369,7 +377,7 @@ async fn run(
         return Err(parse_error_response(status, &text));
     }
     w.start();
-    let mut state = StreamState::new(model);
+    let mut state = StreamState::with_grammar(model, req.grammar_inputs);
     let mut on_event = |ev: crate::sse::SseEvent| -> Result<Flow, String> {
         let data = ev.data.trim();
         if data.is_empty() || data == "[DONE]" {

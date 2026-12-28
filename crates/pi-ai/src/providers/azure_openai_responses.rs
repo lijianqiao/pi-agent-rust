@@ -135,6 +135,7 @@ pub fn build_request_with_env(
     let config = resolve_azure_config(model, env)?;
     let collapsed = collapse(context);
     let supports_developer_role = model.compat_bool("supportsDeveloperRole").unwrap_or(true);
+    let empty_grammar = std::collections::HashMap::new();
     let (input, _) = convert_input_with(
         model,
         &collapsed.system_prompt,
@@ -144,6 +145,7 @@ pub fn build_request_with_env(
             tool_call_providers: &AZURE_TOOL_CALL_PROVIDERS,
             configuration_update_effort: None,
             effort_baseline_initial: false,
+            grammar_inputs: &empty_grammar,
         },
     );
     let mut body = Map::new();
@@ -177,6 +179,7 @@ pub fn build_request_with_env(
             Value::Array(convert_tools_with(
                 &collapsed.tools,
                 strict.then(|| json!(false)),
+                false,
             )),
         );
     }
@@ -228,6 +231,7 @@ async fn run(
         &req.url,
         req.headers,
         req.body,
+        Default::default(),
         options,
         w,
         "Azure OpenAI Responses stream ended without a stop reason",

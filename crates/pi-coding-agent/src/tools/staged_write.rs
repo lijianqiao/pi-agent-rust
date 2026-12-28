@@ -99,6 +99,32 @@ impl Snapshot {
         }
         Ok(())
     }
+
+    /// 删除前复核文件身份与内容未变化，避免删掉外部并发更新的文件。
+    pub fn remove(self, cancel: &CancellationToken) -> Result<()> {
+        ensure!(!cancel.is_cancelled(), "Operation aborted");
+        let mut file = self
+            .file
+            .ok_or_else(|| anyhow::anyhow!("文件不存在，无法删除"))?;
+        file.try_lock()
+            .map_err(|_| anyhow::anyhow!("文件正在由其他进程修改，请重新读取"))?;
+        check_file(&file)?;
+        let identity = same_file::Handle::from_file(file.try_clone()?)?;
+        file.rewind()?;
+        ensure!(
+            crate::input_limits::read_bytes(&file, self.bytes.len())? == self.bytes,
+            "文件内容已变化，请重新读取"
+        );
+        ensure!(
+            self.path.canonicalize()? == self.target
+                && identity == same_file::Handle::from_path(&self.target)?,
+            "文件已被替换，请重新读取"
+        );
+        drop(file);
+        ensure!(!cancel.is_cancelled(), "Operation aborted");
+        std::fs::remove_file(&self.target)?;
+        Ok(())
+    }
 }
 
 #[cfg(not(windows))]

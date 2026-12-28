@@ -10,6 +10,7 @@
 //! | find  | find.rs   | native fd-compatible glob search |
 //! | ls    | ls.rs     | sorted, `/` suffix for dirs |
 
+pub mod apply_patch;
 pub mod bash;
 pub mod edit;
 pub mod edit_diff;
@@ -31,6 +32,7 @@ use pi_agent::ArcTool;
 use std::path::Path;
 use std::sync::Arc;
 
+pub use apply_patch::ApplyPatchTool;
 pub use bash::{BashTool, BashToolOptions};
 pub use edit::EditTool;
 pub use find::FindTool;
@@ -40,7 +42,16 @@ pub use read::ReadTool;
 pub use write::WriteTool;
 
 /// Names of the built-in tools. `powershell` exists only on Windows in the original.
-pub const ALL_TOOL_NAMES: &[&str] = &["read", "bash", "edit", "write", "grep", "find", "ls"];
+pub const ALL_TOOL_NAMES: &[&str] = &[
+    "read",
+    "bash",
+    "edit",
+    "write",
+    "grep",
+    "find",
+    "ls",
+    "apply_patch",
+];
 /// Tools active by default.
 pub const DEFAULT_TOOL_NAMES: &[&str] = &["read", "bash", "edit", "write"];
 pub const READ_ONLY_TOOL_NAMES: &[&str] = &["read", "grep", "find", "ls"];
@@ -72,6 +83,7 @@ pub fn builtin_prompt_contribution(
         "grep" => (grep::GREP_SNIPPET, &[]),
         "find" => (find::FIND_SNIPPET, &[]),
         "ls" => (ls::LS_SNIPPET, &[]),
+        "apply_patch" => (apply_patch::APPLY_PATCH_SNIPPET, &[]),
         _ => return None,
     };
     Some(PromptContribution {
@@ -105,6 +117,7 @@ pub fn create_tool(name: &str, cwd: &Path, options: &ToolsOptions) -> anyhow::Re
         "grep" => Arc::new(GrepTool::new(cwd)),
         "find" => Arc::new(FindTool::new(cwd)),
         "ls" => Arc::new(LsTool::new(cwd)),
+        "apply_patch" => Arc::new(ApplyPatchTool::new(cwd)),
         "powershell" => anyhow::bail!("The powershell tool is only available on Windows."),
         other => anyhow::bail!("Unknown tool name: {other}"),
     })

@@ -33,6 +33,7 @@ struct Compat {
     supports_explicit_prompt_cache_mode: bool,
     supports_max_output_tokens: bool,
     supports_mid_convo_effort: bool,
+    supports_grammar_tools: bool,
 }
 
 fn get_compat(model: &Model) -> Compat {
@@ -60,6 +61,7 @@ fn get_compat(model: &Model) -> Compat {
         supports_explicit_prompt_cache_mode: b("supportsExplicitPromptCacheMode", false),
         supports_max_output_tokens: b("supportsMaxOutputTokens", true),
         supports_mid_convo_effort: b("supportsMidConvoEffort", false),
+        supports_grammar_tools: b("supportsGrammarTools", false),
     }
 }
 
@@ -157,6 +159,7 @@ pub(super) struct InputOptions<'a> {
     pub tool_call_providers: &'a [&'a str],
     pub configuration_update_effort: Option<&'a str>,
     pub effort_baseline_initial: bool,
+    pub grammar_inputs: &'a HashMap<String, String>,
 }
 
 pub(super) fn convert_input_with(
@@ -179,6 +182,7 @@ pub(super) fn convert_input_with(
         "system"
     };
     let mut items: Vec<Value> = vec![];
+    let mut custom_call_ids: HashSet<String> = HashSet::new();
     if !system_prompt.is_empty() {
         items.push(json!({"role": instruction_role, "content": system_prompt}));
     }
@@ -253,9 +257,38 @@ pub(super) fn convert_input_with(
                         Content::ToolCall(tc) => {
                             let mut parts = tc.id.split('|');
                             let call_id = parts.next().unwrap_or("").to_string();
-                            let item_id = parts
-                                .next()
-                                .filter(|i| !different_model && i.starts_with("fc_"));
+                            let raw_item_id = parts.next();
+                            let custom_prop = opts.grammar_inputs.get(&tc.name);
+                            let is_custom = same_provider_api
+                                && (custom_prop.is_some()
+                                    || raw_item_id.is_some_and(|i| i.starts_with("ctc_")));
+                            if is_custom {
+                                let input_str = custom_prop
+                                    .and_then(|p| tc.arguments.get(p).and_then(Value::as_str))
+                                    .or_else(|| {
+                                        tc.arguments
+                                            .as_object()
+                                            .filter(|m| m.len() == 1)
+                                            .and_then(|m| m.values().next()?.as_str())
+                                    });
+                                if let Some(raw_input) = input_str {
+                                    let item_id = raw_item_id
+                                        .filter(|i| !different_model && i.starts_with("ctc_"));
+                                    let mut item = Map::new();
+                                    item.insert("type".into(), json!("custom_tool_call"));
+                                    if let Some(i) = item_id {
+                                        item.insert("id".into(), json!(i));
+                                    }
+                                    item.insert("call_id".into(), json!(call_id));
+                                    item.insert("name".into(), json!(tc.name));
+                                    item.insert("input".into(), json!(raw_input));
+                                    custom_call_ids.insert(call_id);
+                                    output.push(Value::Object(item));
+                                    continue;
+                                }
+                            }
+                            let item_id =
+                                raw_item_id.filter(|i| !different_model && i.starts_with("fc_"));
                             let mut item = Map::new();
                             item.insert("type".into(), json!("function_call"));
                             if let Some(i) = item_id {
@@ -296,7 +329,12 @@ pub(super) fn convert_input_with(
             }
             Message::ToolResult(r) => {
                 let call_id = r.tool_call_id.split('|').next().unwrap_or("");
-                items.push(json!({"type": "function_call_output", "call_id": call_id, "output": tool_result_output(model, &r.content)}));
+                let ty = if custom_call_ids.contains(call_id) {
+                    "custom_tool_call_output"
+                } else {
+                    "function_call_output"
+                };
+                items.push(json!({"type": ty, "call_id": call_id, "output": tool_result_output(model, &r.content)}));
             }
         }
         msg_index += 1;
@@ -307,10 +345,26 @@ pub(super) fn convert_input_with(
     (items, baseline)
 }
 
-pub(super) fn convert_tools_with(tools: &[Tool], strict: Option<Value>) -> Vec<Value> {
+pub(super) fn convert_tools_with(
+    tools: &[Tool],
+    strict: Option<Value>,
+    supports_grammar_tools: bool,
+) -> Vec<Value> {
     tools
         .iter()
         .map(|t| {
+            if let Ok(Some(g)) = crate::constrained::resolve_grammar(t, supports_grammar_tools) {
+                return json!({
+                    "type": "custom",
+                    "name": t.name,
+                    "description": t.description,
+                    "format": {
+                        "type": "grammar",
+                        "syntax": g.format,
+                        "definition": g.definition,
+                    }
+                });
+            }
             let mut v = json!({"type": "function", "name": t.name, "description": t.description, "parameters": t.parameters});
             if let Some(strict) = &strict {
                 v["strict"] = strict.clone();
@@ -328,6 +382,8 @@ pub struct ResponsesRequest {
     pub body: Value,
     /// Effort recorded on the reply (mid-conversation effort models).
     pub provider_thinking_level: Option<String>,
+    /// Grammar tool name -> single string property used to wrap custom_tool_call input.
+    pub grammar_inputs: HashMap<String, String>,
 }
 
 /// Build the request for a model, transcript and options (no network).
@@ -353,6 +409,10 @@ pub fn build_request(
         None
     };
     let retention = options.cache_retention;
+    let grammar_inputs = crate::constrained::grammar_input_properties(
+        &collapsed.tools,
+        compat.supports_grammar_tools,
+    );
 
     let (input, _) = convert_input_with(
         model,
@@ -363,6 +423,7 @@ pub fn build_request(
             tool_call_providers: &OPENAI_TOOL_CALL_PROVIDERS,
             configuration_update_effort: configuration_update_effort.as_deref(),
             effort_baseline_initial: false,
+            grammar_inputs: &grammar_inputs,
         },
     );
     let mut body = Map::new();
@@ -406,6 +467,7 @@ pub fn build_request(
             Value::Array(convert_tools_with(
                 &collapsed.tools,
                 compat.supports_strict_mode.then(|| json!(false)),
+                compat.supports_grammar_tools,
             )),
         );
     }
@@ -465,6 +527,7 @@ pub fn build_request(
         headers,
         body,
         provider_thinking_level: configuration_update_effort,
+        grammar_inputs,
     })
 }
 
@@ -482,8 +545,10 @@ enum SlotKind {
 struct Slot {
     kind: SlotKind,
     content_index: usize,
-    /// Raw JSON arguments (tool calls).
+    /// Raw JSON arguments (function_call) or raw grammar text (custom_tool_call).
     json: String,
+    /// Single string property name when this slot is a custom_tool_call.
+    custom_input_prop: Option<String>,
 }
 
 fn map_status(
@@ -508,6 +573,7 @@ pub(super) struct StreamState<'a> {
     unfinished_tool_calls: HashSet<usize>,
     /// Reasoning item id → content index.
     reasoning_by_id: HashMap<String, usize>,
+    grammar_inputs: HashMap<String, String>,
     terminal: bool,
     stop: Option<Result<StopReason, Option<String>>>,
 }
@@ -518,6 +584,7 @@ impl StreamState<'_> {
     }
 
     fn create_slot(&mut self, w: &mut StreamWriter, output_index: i64, item: &Value) {
+        let mut custom_input_prop = None;
         let kind = match item.get("type").and_then(|t| t.as_str()) {
             Some("reasoning") => {
                 w.thinking_start();
@@ -538,6 +605,19 @@ impl StreamState<'_> {
                 }
                 SlotKind::ToolCall
             }
+            Some("custom_tool_call") => {
+                let call_id = item.get("call_id").and_then(|v| v.as_str()).unwrap_or("");
+                let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                w.toolcall_start(&format!("{call_id}|{id}"), name);
+                custom_input_prop = Some(
+                    self.grammar_inputs
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| "input".to_string()),
+                );
+                SlotKind::ToolCall
+            }
             _ => return,
         };
         let content_index = w
@@ -547,10 +627,21 @@ impl StreamState<'_> {
             kind,
             content_index,
             json: String::new(),
+            custom_input_prop,
         };
         if kind == SlotKind::ToolCall {
             self.unfinished_tool_calls.insert(content_index);
-            if let Some(args) = item
+            if let Some(prop) = slot.custom_input_prop.clone() {
+                if let Some(input) = item
+                    .get("input")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    slot.json.push_str(input);
+                    let wrapped = json!({ prop: slot.json }).to_string();
+                    w.set_toolcall_json(&wrapped);
+                }
+            } else if let Some(args) = item
                 .get("arguments")
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
@@ -628,6 +719,37 @@ impl StreamState<'_> {
                     tc.arguments = v;
                 }
             }
+        }
+    }
+
+    fn custom_tool_input(
+        &mut self,
+        w: &mut StreamWriter,
+        output_index: i64,
+        text: &str,
+        replace: bool,
+    ) {
+        let Some(slot) = self
+            .slots
+            .get_mut(&output_index)
+            .filter(|s| s.kind == SlotKind::ToolCall && s.custom_input_prop.is_some())
+        else {
+            return;
+        };
+        let prop = slot.custom_input_prop.as_deref().unwrap_or("input");
+        if replace {
+            if text == slot.json {
+                return;
+            }
+            slot.json = text.to_string();
+        } else {
+            slot.json.push_str(text);
+        }
+        let wrapped = json!({ prop: slot.json });
+        if w.open_index() == Some(slot.content_index) {
+            w.set_toolcall_json(&wrapped.to_string());
+        } else if let Some(Content::ToolCall(tc)) = w.partial.content.get_mut(slot.content_index) {
+            tc.arguments = wrapped;
         }
     }
 
@@ -727,6 +849,26 @@ impl StreamState<'_> {
                     if let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(&slot.json) {
                         tc.arguments = v;
                     }
+                }
+            }
+            ("custom_tool_call", SlotKind::ToolCall) => {
+                if let Some(input) = item.get("input").and_then(|v| v.as_str()) {
+                    self.custom_tool_input(w, output_index, input, true);
+                }
+                let slot = self.slots.remove(&output_index).unwrap();
+                self.unfinished_tool_calls.remove(&slot.content_index);
+                let prop = slot
+                    .custom_input_prop
+                    .clone()
+                    .unwrap_or_else(|| "input".to_string());
+                let wrapped = json!({ prop: slot.json });
+                if Self::is_open(w, &slot) {
+                    w.set_toolcall_json(&wrapped.to_string());
+                    w.end_block();
+                } else if let Some(Content::ToolCall(tc)) =
+                    w.partial.content.get_mut(slot.content_index)
+                {
+                    tc.arguments = wrapped;
                 }
             }
             _ => {}
@@ -851,6 +993,14 @@ impl StreamState<'_> {
                     self.tool_args(w, output_index, args, true);
                 }
             }
+            "response.custom_tool_call_input.delta" => {
+                self.custom_tool_input(w, output_index, delta, false)
+            }
+            "response.custom_tool_call_input.done" => {
+                if let Some(input) = event.get("input").and_then(|a| a.as_str()) {
+                    self.custom_tool_input(w, output_index, input, true);
+                }
+            }
             "response.output_item.done" => {
                 if let Some(item) = event.get("item") {
                     self.item_done(w, output_index, item);
@@ -917,6 +1067,7 @@ async fn run(
         &req.url,
         req.headers,
         req.body,
+        req.grammar_inputs,
         options,
         w,
         "OpenAI Responses stream ended without a stop reason",
@@ -924,17 +1075,19 @@ async fn run(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_responses_sse(
     model: &Model,
     url: &str,
     headers: Vec<(String, String)>,
     body: Value,
+    grammar_inputs: HashMap<String, String>,
     options: &StreamOptions,
     w: &mut StreamWriter,
     missing_stop: &str,
 ) -> Result<StopReason, String> {
     let body = finalize_payload(body, options);
-    let mut state = StreamState::new(model);
+    let mut state = StreamState::with_grammar(model, grammar_inputs);
     let mut started = false;
     post_and_stream_sse(url, headers, &body, model, options, |ev| {
         if !started {
@@ -955,12 +1108,13 @@ pub(super) async fn run_responses_sse(
 }
 
 impl<'a> StreamState<'a> {
-    pub(super) fn new(model: &'a Model) -> Self {
+    pub(super) fn with_grammar(model: &'a Model, grammar_inputs: HashMap<String, String>) -> Self {
         Self {
             model,
             slots: HashMap::new(),
             unfinished_tool_calls: HashSet::new(),
             reasoning_by_id: HashMap::new(),
+            grammar_inputs,
             terminal: false,
             stop: None,
         }
@@ -1502,5 +1656,105 @@ mod tests {
         let msg = s.result().await;
         assert_eq!(msg.stop_reason, StopReason::Aborted);
         assert_eq!(msg.text(), "partial");
+    }
+
+    #[tokio::test]
+    async fn grammar_custom_tool_declares_streams_replays_and_falls_back() {
+        let patch_tool = Tool {
+            name: "apply_patch".into(),
+            description: "Apply patch".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {"patch": {"type": "string"}},
+                "required": ["patch"]
+            }),
+            constrained_sampling: Some(crate::constrained::ConstrainedSampling::Grammar {
+                variants: crate::constrained::GrammarVariants {
+                    openai_lark: Some("start: /.+/".into()),
+                    openai_regex: None,
+                },
+            }),
+        };
+
+        // 1. 不支持 Grammar 时自动回退普通 JSON function 工具
+        let m_plain = model();
+        let ctx = normalize_context(
+            "",
+            std::slice::from_ref(&patch_tool),
+            vec![Message::User(UserMessage::new("patch"))],
+        );
+        let req_plain = build_request(&m_plain, &ctx, &opts()).unwrap();
+        assert_eq!(req_plain.body["tools"][0]["type"], "function");
+
+        // 2. 支持 Grammar 时声明 type="custom" + lark 语法，并流式解析 custom_tool_call
+        let mut m_grammar = model();
+        m_grammar.compat = Some(json!({"supportsGrammarTools": true}));
+        let req_grammar = build_request(&m_grammar, &ctx, &opts()).unwrap();
+        assert_eq!(req_grammar.body["tools"][0]["type"], "custom");
+        assert_eq!(req_grammar.body["tools"][0]["format"]["syntax"], "lark");
+
+        let body = sse_body(&[
+            (
+                "response.output_item.added",
+                json!({"type":"response.output_item.added","output_index":0,"item":{"type":"custom_tool_call","id":"ctc_1","call_id":"call_1","name":"apply_patch","input":""}}),
+            ),
+            (
+                "response.custom_tool_call_input.delta",
+                json!({"type":"response.custom_tool_call_input.delta","output_index":0,"delta":"*** Begin Patch\n"}),
+            ),
+            (
+                "response.custom_tool_call_input.done",
+                json!({"type":"response.custom_tool_call_input.done","output_index":0,"input":"*** Begin Patch\n*** End Patch\n"}),
+            ),
+            (
+                "response.output_item.done",
+                json!({"type":"response.output_item.done","output_index":0,"item":{"type":"custom_tool_call","id":"ctc_1","call_id":"call_1","name":"apply_patch","input":"*** Begin Patch\n*** End Patch\n"}}),
+            ),
+            (
+                "response.completed",
+                json!({"type":"response.completed","response":{"id":"resp_1","status":"completed"}}),
+            ),
+        ]);
+        let server = serve(Canned::sse(body)).await;
+        m_grammar.base_url = server.base_url.clone();
+        let msg = OpenAIResponsesProvider
+            .stream(&m_grammar, &ctx, &opts())
+            .result()
+            .await;
+        assert_eq!(msg.stop_reason, StopReason::ToolUse);
+        let calls = msg.tool_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_1|ctc_1");
+        assert_eq!(
+            calls[0].arguments,
+            json!({"patch": "*** Begin Patch\n*** End Patch\n"})
+        );
+
+        // 3. 历史回放：同协议回放为 custom_tool_call + custom_tool_call_output
+        let replay_ctx = normalize_context(
+            "",
+            &[patch_tool],
+            vec![
+                Message::User(UserMessage::new("patch")),
+                Message::Assistant(msg),
+                Message::ToolResult(ToolResultMessage {
+                    tool_call_id: "call_1|ctc_1".into(),
+                    tool_name: "apply_patch".into(),
+                    content: vec![Content::text("ok")],
+                    details: None,
+                    is_error: false,
+                    timestamp: 0,
+                    duration_ms: None,
+                }),
+            ],
+        );
+        let replay_req = build_request(&m_grammar, &replay_ctx, &opts()).unwrap();
+        let input_items = replay_req.body["input"].as_array().unwrap();
+        assert!(input_items
+            .iter()
+            .any(|i| i["type"] == "custom_tool_call" && i["call_id"] == "call_1"));
+        assert!(input_items
+            .iter()
+            .any(|i| i["type"] == "custom_tool_call_output" && i["call_id"] == "call_1"));
     }
 }

@@ -49,6 +49,49 @@ where
     f().await
 }
 
+/// 按规范化路径字典序对多个文件依次加锁，避免多文件补丁并行执行时发生死锁。
+pub async fn with_files_mutation_queue<T, F, Fut>(paths: &[PathBuf], f: F) -> T
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let mut normalized: Vec<(PathBuf, &PathBuf)> =
+        paths.iter().map(|p| (queue_key(p), p)).collect();
+    normalized.sort_by(|a, b| a.0.cmp(&b.0));
+    normalized.dedup_by(|a, b| a.0 == b.0);
+
+    let path_locks: Vec<Queue> = normalized
+        .iter()
+        .map(|(k, _)| Queue::get(Key::Path(k.clone())))
+        .collect();
+    let mut path_guards = Vec::with_capacity(path_locks.len());
+    for q in &path_locks {
+        path_guards.push(q.lock.lock().await);
+    }
+
+    let mut handles: Vec<same_file::Handle> = Vec::new();
+    for (_, orig) in &normalized {
+        if let Ok(h) = same_file::Handle::from_path(orig) {
+            if !handles.contains(&h) {
+                handles.push(h);
+            }
+        }
+    }
+    let file_locks: Vec<Queue> = handles
+        .into_iter()
+        .map(|h| Queue::get(Key::File(Arc::new(h))))
+        .collect();
+    let mut file_guards = Vec::with_capacity(file_locks.len());
+    for q in &file_locks {
+        file_guards.push(q.lock.lock().await);
+    }
+
+    let out = f().await;
+    drop(file_guards);
+    drop(path_guards);
+    out
+}
+
 struct Queue {
     key: Key,
     lock: Arc<AsyncMutex<()>>,
