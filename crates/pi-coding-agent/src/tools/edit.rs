@@ -18,6 +18,8 @@ pub const EDIT_GUIDELINES: &[&str] = &[
     "Use edit for targeted changes. Batch changes to one file in a single call.",
     "Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.",
 ];
+pub const EDIT_PARALLEL_GUIDELINE: &str =
+    "Edit independent files in the same turn when changes do not depend on each other; never issue concurrent writes to the same file.";
 
 pub struct EditTool {
     cwd: PathBuf,

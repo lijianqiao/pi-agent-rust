@@ -15,8 +15,66 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+const DEFAULT_CODEMODE_DESCRIPTION: &str = "Run an async JavaScript function body in QuickJS. Use text(ALL_TOOLS) to discover tools, await tools.name(args) to call one, and return or text(value) to show results. No Node APIs. Default deadline 60 seconds.";
+
+pub const CODEMODE_SNIPPET: &str =
+    "Run JavaScript in QuickJS to filter, combine, and summarize tool results locally";
+pub const CODEMODE_GUIDELINE: &str = "When you can write filtering rules upfront and codemode is enabled, filter paths and merge read ranges locally in one codemode script, returning only paths, line numbers, and necessary snippets (e.g., const hits = await tools.grep({pattern, path}); ...; return summary).";
+
+/// 为已启用的核心内置工具生成紧凑参数签名与返回值说明（仅描述当前会话真正启用的工具）。
+pub fn build_codemode_description(inline_signatures: bool, enabled_tools: &[String]) -> String {
+    if !inline_signatures {
+        return DEFAULT_CODEMODE_DESCRIPTION.to_string();
+    }
+    let mut lines: Vec<&'static str> = Vec::new();
+    for name in enabled_tools {
+        let sig = match name.as_str() {
+            "read" => "tools.read({path, offset?, limit?}) -> string",
+            "grep" => {
+                "tools.grep({pattern, path?, glob?, ignoreCase?, literal?, context?, limit?}) -> string"
+            }
+            "find" => "tools.find({pattern, path?, limit?}) -> string",
+            "ls" => "tools.ls({path?, limit?}) -> string",
+            "bash" => {
+                "tools.bash({command, timeout?}) -> {output, truncated, exit_code, wall_time_seconds, full_output_path?, full_output_error?}"
+            }
+            "edit" => "tools.edit({path, edits: [{oldText, newText}]}) -> string",
+            "write" => "tools.write({path, content}) -> string",
+            "apply_patch" => "tools.apply_patch({patch}) -> string",
+            _ => continue,
+        };
+        if !lines.contains(&sig) {
+            lines.push(sig);
+        }
+    }
+    let mut desc = String::from(
+        "Run an async JavaScript function body in QuickJS. Call await tools.name(args) and return or text(value) to show results. No Node APIs. Default deadline 60 seconds.",
+    );
+    if !lines.is_empty() {
+        desc.push_str(" Enabled core tools: ");
+        desc.push_str(&lines.join("; "));
+        desc.push('.');
+    }
+    desc.push_str(" Use text(ALL_TOOLS) to discover extension and MCP tools on demand.");
+    desc
+}
+
 pub struct Codemode {
     pub extensions: Arc<ExtensionRunner>,
+    description: String,
+}
+
+impl Codemode {
+    pub fn new(
+        extensions: Arc<ExtensionRunner>,
+        inline_signatures: bool,
+        enabled_tools: &[String],
+    ) -> Self {
+        Self {
+            extensions,
+            description: build_codemode_description(inline_signatures, enabled_tools),
+        }
+    }
 }
 
 #[async_trait]
@@ -25,7 +83,7 @@ impl AgentTool for Codemode {
         "codemode"
     }
     fn description(&self) -> &str {
-        "Run an async JavaScript function body in QuickJS. Use text(ALL_TOOLS) to discover tools, await tools.name(args) to call one, and return or text(value) to show results. No Node APIs. Default deadline 60 seconds."
+        &self.description
     }
     fn parameters(&self) -> Value {
         json!({"type":"object","properties":{"code":{"type":"string"}},"required":["code"]})
@@ -233,5 +291,18 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("timed out"));
+    }
+
+    #[test]
+    fn inline_signatures_only_describe_enabled_core_tools() {
+        let off = build_codemode_description(false, &["read".into(), "bash".into()]);
+        assert_eq!(off, DEFAULT_CODEMODE_DESCRIPTION);
+
+        let on = build_codemode_description(true, &["read".into(), "grep".into(), "bash".into()]);
+        assert!(on.contains("tools.read({path, offset?, limit?}) -> string"));
+        assert!(on.contains("tools.grep("));
+        assert!(on.contains("wall_time_seconds"));
+        assert!(!on.contains("tools.edit("));
+        assert!(on.contains("ALL_TOOLS"));
     }
 }

@@ -24,6 +24,13 @@ pub struct ContextFile {
     pub content: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PromptExperimentFlags {
+    pub parallel_prompt_rules: bool,
+    pub search_prompt_rules: bool,
+    pub codemode_inline_signatures: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct BuildSystemPromptOptions {
     /// Replaces the default preamble (and drops tools/rules/docs).
@@ -43,6 +50,7 @@ pub struct BuildSystemPromptOptions {
     pub cwd: String,
     pub context_files: Vec<ContextFile>,
     pub skills: Vec<Skill>,
+    pub experimental: PromptExperimentFlags,
 }
 
 impl BuildSystemPromptOptions {
@@ -61,12 +69,23 @@ impl BuildSystemPromptOptions {
             cwd: cwd.into(),
             context_files: vec![],
             skills: vec![],
+            experimental: PromptExperimentFlags::default(),
         }
     }
 
     /// Fill snippets/guidelines from the built-in tool contributions for the selected tools.
     pub fn with_builtin_tool_contributions(mut self, expose_session_env: bool) -> Self {
         for name in self.selected_tools.clone() {
+            if name == "codemode" && self.experimental.codemode_inline_signatures {
+                if !self.tool_snippets.contains_key(&name) {
+                    self.tool_snippets
+                        .insert(name.clone(), crate::codemode::CODEMODE_SNIPPET.to_string());
+                }
+                self.tool_guidelines
+                    .entry(name)
+                    .or_insert_with(|| vec![crate::codemode::CODEMODE_GUIDELINE.to_string()]);
+                continue;
+            }
             if let Some(c) = crate::tools::builtin_prompt_contribution(&name, expose_session_env) {
                 if !self.tool_snippets.contains_key(&name) {
                     self.tool_snippets
@@ -96,6 +115,7 @@ fn build_rules(
     selected: &[String],
     guidelines: &HashMap<String, Vec<String>>,
     prompt_guidelines: &[String],
+    experimental: PromptExperimentFlags,
 ) -> String {
     let mut rules: Vec<String> = vec![];
     let mut seen = HashSet::new();
@@ -114,6 +134,22 @@ fn build_rules(
             add("Use PowerShell for file operations like listing, searching, and finding files");
         } else {
             add("Use bash for file operations like ls, rg, find");
+        }
+    }
+    if experimental.parallel_prompt_rules {
+        if ["read", "grep", "find", "ls"].iter().any(|t| has(t)) {
+            add("Issue independent read-only calls in the same turn; wait for results before issuing dependent follow-up calls, and avoid speculative bulk reads.");
+        }
+        if has("edit") {
+            add(crate::tools::edit::EDIT_PARALLEL_GUIDELINE);
+        }
+    }
+    if experimental.search_prompt_rules {
+        if has("grep") {
+            add(crate::tools::grep::GREP_SEARCH_GUIDELINE);
+        }
+        if has("read") {
+            add(crate::tools::read::READ_SEARCH_GUIDELINE);
         }
     }
     for name in selected {
@@ -249,7 +285,12 @@ pub fn build_system_prompt_sections(
             );
             raw.insert(
                 "rules".into(),
-                build_rules(&declared, &o.tool_guidelines, &o.prompt_guidelines),
+                build_rules(
+                    &declared,
+                    &o.tool_guidelines,
+                    &o.prompt_guidelines,
+                    o.experimental,
+                ),
             );
             raw.insert("docs".into(), docs_text());
         }
@@ -417,5 +458,42 @@ mod tests {
         assert!(patch.contains_key("cwd") && !patch.contains_key("preamble"));
         let same: IndexMap<String, String> = s.clone();
         assert!(diff_system_prompt_sections(&same, &s).is_none());
+    }
+
+    #[test]
+    fn experimental_prompt_rules_gate_independently_by_enabled_tools() {
+        let mut base = BuildSystemPromptOptions::new("/work");
+        base.selected_tools = ["read", "grep", "edit", "codemode"]
+            .map(String::from)
+            .to_vec();
+        let base_prompt =
+            build_system_prompt(&base.clone().with_builtin_tool_contributions(false)).unwrap();
+        assert!(!base_prompt.contains("Issue independent read-only calls"));
+        assert!(!base_prompt.contains(crate::tools::grep::GREP_SEARCH_GUIDELINE));
+        assert!(!base_prompt.contains(crate::codemode::CODEMODE_SNIPPET));
+
+        // 仅开启 parallelPromptRules
+        let mut p = base.clone();
+        p.experimental.parallel_prompt_rules = true;
+        let p_text = build_system_prompt(&p.with_builtin_tool_contributions(false)).unwrap();
+        assert!(p_text.contains("Issue independent read-only calls"));
+        assert!(p_text.contains(crate::tools::edit::EDIT_PARALLEL_GUIDELINE));
+        assert!(!p_text.contains(crate::tools::grep::GREP_SEARCH_GUIDELINE));
+
+        // 仅开启 searchPromptRules，且仅启用 read（未启用 grep）时不描述 grep
+        let mut s = BuildSystemPromptOptions::new("/work");
+        s.selected_tools = vec!["read".into()];
+        s.experimental.search_prompt_rules = true;
+        let s_text = build_system_prompt(&s.with_builtin_tool_contributions(false)).unwrap();
+        assert!(!s_text.contains(crate::tools::grep::GREP_SEARCH_GUIDELINE));
+        assert!(s_text.contains(crate::tools::read::READ_SEARCH_GUIDELINE));
+
+        // 仅开启 codemodeInlineSignatures
+        let mut c = base.clone();
+        c.experimental.codemode_inline_signatures = true;
+        let c_text = build_system_prompt(&c.with_builtin_tool_contributions(false)).unwrap();
+        assert!(c_text.contains(crate::codemode::CODEMODE_SNIPPET));
+        assert!(c_text.contains(crate::codemode::CODEMODE_GUIDELINE));
+        assert!(!c_text.contains("Issue independent read-only calls"));
     }
 }

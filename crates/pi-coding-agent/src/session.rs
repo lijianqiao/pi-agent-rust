@@ -23,7 +23,8 @@ use crate::settings::{
 };
 use crate::skills::{load_skills, LoadSkillsOptions, ResourceDiagnostic};
 use crate::system_prompt::{
-    build_system_prompt, model_update, BuildSystemPromptOptions, SystemPromptModel,
+    build_system_prompt, model_update, BuildSystemPromptOptions, PromptExperimentFlags,
+    SystemPromptModel,
 };
 use crate::tools::{
     create_tool, BashToolOptions, ToolsOptions, ALL_TOOL_NAMES, DEFAULT_TOOL_NAMES,
@@ -266,9 +267,12 @@ impl AgentSession {
             .collect::<Result<Vec<_>, _>>()?;
 
         if tool_names.iter().any(|n| n == "codemode") {
-            tools.push(Arc::new(crate::codemode::Codemode {
-                extensions: extensions.clone(),
-            }));
+            let inline = settings.experimental_codemode_inline_signatures();
+            tools.push(Arc::new(crate::codemode::Codemode::new(
+                extensions.clone(),
+                inline,
+                &tool_names,
+            )));
         }
 
         // --- resources: context files, skills, SYSTEM.md -------------------------
@@ -331,6 +335,11 @@ impl AgentSession {
             project_trusted: o.project_trusted,
         });
         prompt.model = o.model.as_ref().map(SystemPromptModel::from);
+        prompt.experimental = PromptExperimentFlags {
+            parallel_prompt_rules: settings.experimental_parallel_prompt_rules(),
+            search_prompt_rules: settings.experimental_search_prompt_rules(),
+            codemode_inline_signatures: settings.experimental_codemode_inline_signatures(),
+        };
         let prompt = prompt.with_builtin_tool_contributions(false);
         let system_prompt = build_system_prompt(&prompt).map_err(|e| e.to_string())?;
         if let Some(model) = &o.model {

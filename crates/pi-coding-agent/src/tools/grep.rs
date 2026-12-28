@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
 pub const GREP_SNIPPET: &str = "Search file contents for patterns (respects .gitignore)";
+pub const GREP_SEARCH_GUIDELINE: &str =
+    "Use grep with path/glob, context, and limit to narrow searches; stop once search context provides enough evidence.";
 const DEFAULT_LIMIT: usize = 100;
 
 pub struct GrepTool {

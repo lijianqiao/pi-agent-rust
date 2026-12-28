@@ -17,6 +17,8 @@ use tokio_util::sync::CancellationToken;
 
 pub const READ_SNIPPET: &str = "Read file contents";
 pub const READ_GUIDELINES: &[&str] = &["Use read to examine files instead of cat or sed."];
+pub const READ_SEARCH_GUIDELINE: &str =
+    "When reading implementation details after a search, merge nearby line ranges and use read with offset and limit instead of reading whole files.";
 
 pub struct ReadTool {
     cwd: PathBuf,

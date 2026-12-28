@@ -724,6 +724,71 @@ impl SettingsManager {
         self.get_str(&["markdown", "codeBlockIndent"])
             .unwrap_or_else(|| "  ".into())
     }
+
+    /// 读取 `experimental.<key>` 布尔开关；缺失或类型非布尔值时一律关闭。
+    fn experimental_flag(&self, key: &str) -> bool {
+        self.get(&["experimental", key])
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub fn experimental_parallel_prompt_rules(&self) -> bool {
+        self.experimental_flag("parallelPromptRules")
+    }
+    pub fn experimental_search_prompt_rules(&self) -> bool {
+        self.experimental_flag("searchPromptRules")
+    }
+    pub fn experimental_codemode_inline_signatures(&self) -> bool {
+        self.experimental_flag("codemodeInlineSignatures")
+    }
+    pub fn experimental_verification_tracker(&self) -> bool {
+        self.experimental_flag("verificationTracker")
+    }
+    /// `cacheTelemetry` 仅允许由用户全局设置或显式运行时覆盖开启，项目文件不可自行启用。
+    pub fn experimental_cache_telemetry(&self) -> bool {
+        if let Some(v) = self
+            .overrides
+            .get("experimental")
+            .and_then(|e| e.get("cacheTelemetry"))
+        {
+            return v.as_bool().unwrap_or(false);
+        }
+        self.global
+            .get("experimental")
+            .and_then(|e| e.get("cacheTelemetry"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+    pub fn experimental_stall_hints(&self) -> bool {
+        self.experimental_flag("stallHints")
+    }
+    pub fn experimental_batch_diagnostics(&self) -> bool {
+        self.experimental_flag("batchDiagnostics")
+    }
+    pub fn experimental_codex_zstd(&self) -> bool {
+        self.experimental_flag("codexZstd")
+    }
+
+    /// 仅读取受信任项目 `.pi/settings.json` 中的显式诊断命令；未信任项目始终返回 `None`。
+    pub fn project_diagnostics_command(&self) -> Option<String> {
+        self.project
+            .get("diagnostics")
+            .and_then(|d| d.get("command"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    }
+
+    /// 受信任项目诊断命令超时（秒），非法值回退为 30 秒。
+    pub fn project_diagnostics_timeout_secs(&self) -> f64 {
+        self.project
+            .get("diagnostics")
+            .and_then(|d| d.get("timeoutSecs"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(30.0)
+    }
 }
 
 /// Write only the modified fields into the current file contents, under a lock.
@@ -1001,5 +1066,70 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(agent.join("settings.json")).unwrap())
                 .unwrap();
         assert_eq!(saved["checkForUpdates"], json!(false));
+    }
+
+    #[test]
+    fn experimental_flags_default_off_types_scopes_and_roundtrip() {
+        let d = tempfile::tempdir().unwrap();
+        let agent = d.path().join("agent");
+        let project = d.path().join(".pi");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+
+        // 默认全关，且非法类型均回退为 false；未知键保留。
+        std::fs::write(
+            agent.join("settings.json"),
+            r#"{"experimental":{"parallelPromptRules":"true","searchPromptRules":1,"unknownFlag":42,"stallHints":true}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("settings.json"),
+            r#"{"experimental":{"searchPromptRules":true,"cacheTelemetry":true,"batchDiagnostics":true},"diagnostics":{"command":"cargo check --message-format=short","timeoutSecs":15}}"#,
+        )
+        .unwrap();
+
+        // 未信任项目：项目开关与诊断命令一律隔离。
+        let untrusted = SettingsManager::for_project(d.path(), Some(&agent), false);
+        assert!(!untrusted.experimental_parallel_prompt_rules());
+        assert!(!untrusted.experimental_search_prompt_rules());
+        assert!(!untrusted.experimental_codemode_inline_signatures());
+        assert!(!untrusted.experimental_verification_tracker());
+        assert!(!untrusted.experimental_cache_telemetry());
+        assert!(untrusted.experimental_stall_hints());
+        assert!(!untrusted.experimental_batch_diagnostics());
+        assert!(!untrusted.experimental_codex_zstd());
+        assert_eq!(untrusted.project_diagnostics_command(), None);
+
+        // 受信任项目：普通开关生效，但 cacheTelemetry 仍不得由项目启用。
+        let mut trusted = SettingsManager::for_project(d.path(), Some(&agent), true);
+        assert!(!trusted.experimental_parallel_prompt_rules());
+        assert!(trusted.experimental_search_prompt_rules());
+        assert!(!trusted.experimental_cache_telemetry());
+        assert!(trusted.experimental_batch_diagnostics());
+        assert_eq!(
+            trusted.project_diagnostics_command().as_deref(),
+            Some("cargo check --message-format=short")
+        );
+        assert_eq!(trusted.project_diagnostics_timeout_secs(), 15.0);
+
+        // 运行时覆盖生效且不落盘，保存其他设置时保留未知字段。
+        trusted.apply_overrides(json!({
+            "experimental": {
+                "cacheTelemetry": true,
+                "codexZstd": true,
+                "stallHints": false
+            }
+        }));
+        assert!(trusted.experimental_cache_telemetry());
+        assert!(trusted.experimental_codex_zstd());
+        assert!(!trusted.experimental_stall_hints());
+
+        trusted.set_retry_enabled(false);
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(agent.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(saved["experimental"]["unknownFlag"], json!(42));
+        assert!(saved["experimental"].get("cacheTelemetry").is_none());
+        assert!(saved["experimental"].get("codexZstd").is_none());
     }
 }
