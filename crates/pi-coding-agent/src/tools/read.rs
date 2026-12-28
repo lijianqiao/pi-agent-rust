@@ -24,6 +24,7 @@ pub struct ReadTool {
     /// Id of the current model when it has no image input (shown to the user only).
     pub auto_resize: bool,
     pub image_unsupported_model: Option<String>,
+    pub(super) current_model: Option<std::sync::Arc<std::sync::Mutex<Option<pi_ai::Model>>>>,
 }
 
 impl ReadTool {
@@ -36,6 +37,7 @@ impl ReadTool {
             ),
             auto_resize: true,
             image_unsupported_model: None,
+            current_model: None,
         }
     }
 }
@@ -53,21 +55,27 @@ fn read_window(
 ) -> anyhow::Result<(super::truncate::TruncationResult, usize, usize, usize)> {
     use std::io::{BufRead, BufReader, Read};
     let mut reader = BufReader::new(std::fs::File::open(path)?);
-    if let Some(l) = limit.filter(|l| *l < 0.0) {
-        let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes)?;
-        let text = String::from_utf8_lossy(&bytes);
-        let lines: Vec<_> = text.split('\n').collect();
-        let end = lines.len().saturating_sub((-l) as usize).max(start); // JS slice with negative end
-        let selected = lines.get(start..end).unwrap_or_default().join("\n");
-        return Ok((
-            truncate_head(&selected, Default::default()),
-            lines.len(),
-            end,
-            lines.get(start).map_or(0, |s| s.len()),
-        ));
-    }
-    let end = limit.map_or(usize::MAX, |l| start.saturating_add(l as usize));
+    let end = if let Some(l) = limit.filter(|l| *l < 0.0) {
+        // 先计行再复用普通窗口，不分配整个文件和逐行索引。
+        use std::io::Seek;
+        let mut total = 1usize;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(aborted());
+            }
+            let chunk = reader.fill_buf()?;
+            if chunk.is_empty() {
+                break;
+            }
+            total += chunk.iter().filter(|&&b| b == b'\n').count();
+            let n = chunk.len();
+            reader.consume(n);
+        }
+        reader.rewind()?;
+        total.saturating_sub((-l) as usize).max(start)
+    } else {
+        limit.map_or(usize::MAX, |l| start.saturating_add(l as usize))
+    };
     let (mut row, mut size, mut first_size, mut breaks) = (0, 0, 0, 0);
     let mut prefix = String::new();
     let mut buf = Vec::new();
@@ -164,6 +172,15 @@ impl AgentTool for ReadTool {
         if cancel.is_cancelled() {
             return Err(aborted());
         }
+        let unsupported = match &self.current_model {
+            Some(model) => model
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|m| !m.input.iter().any(|i| i == "image"))
+                .map(|m| m.id.clone()),
+            None => self.image_unsupported_model.clone(),
+        };
         let path = args["path"].as_str().unwrap_or_default().to_string();
         let offset = args.get("offset").and_then(|v| v.as_f64());
         let limit = args.get("limit").and_then(|v| v.as_f64());
@@ -176,7 +193,13 @@ impl AgentTool for ReadTool {
 
         if let Some(mime) = detect_supported_image_mime_type_from_file(&abs)? {
             // Images: base64 attachment. (Resizing is done by the image module when enabled.)
-            let bytes = tokio::fs::read(&abs).await?;
+            let bytes = tokio::task::spawn_blocking(move || {
+                crate::input_limits::read_bytes(
+                    std::fs::File::open(abs)?,
+                    crate::input_limits::INPUT_BYTES,
+                )
+            })
+            .await??;
             let auto_resize = self.auto_resize;
             let processed = tokio::task::spawn_blocking(move || {
                 crate::image::prepare(&bytes, mime, auto_resize)
@@ -191,7 +214,7 @@ impl AgentTool for ReadTool {
                         note.push('\n');
                         note.push_str(&img.hints.join("\n"));
                     }
-                    if let Some(m) = &self.image_unsupported_model {
+                    if let Some(m) = unsupported {
                         details = json!({ "imageUnsupportedByModel": m });
                     }
                     vec![

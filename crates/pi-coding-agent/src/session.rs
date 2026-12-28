@@ -200,7 +200,7 @@ pub struct AgentSession {
     pub tool_names: Vec<String>,
     /// Problems found while loading resources (skills), for stderr.
     pub diagnostics: Vec<ResourceDiagnostic>,
-    model: Mutex<Option<Model>>,
+    model: Arc<Mutex<Option<Model>>>,
 }
 
 impl Drop for AgentSession {
@@ -246,6 +246,7 @@ impl AgentSession {
             o.no_tools,
             settings.default_tools(),
         )?;
+        let current_model = Arc::new(Mutex::new(o.model.clone()));
         let tools_options = ToolsOptions {
             bash: BashToolOptions {
                 command_prefix: settings.shell_command_prefix(),
@@ -254,11 +255,8 @@ impl AgentSession {
                 spawn_hook: None,
             },
             disable_image_resize: !settings.image_auto_resize(),
-            image_unsupported_model: o
-                .model
-                .as_ref()
-                .filter(|m| !m.input.iter().any(|i| i == "image"))
-                .map(|m| m.id.clone()),
+            image_unsupported_model: None,
+            current_model: Some(current_model.clone()),
         };
         let mut tools = tool_names
             .iter()
@@ -399,7 +397,7 @@ impl AgentSession {
                 .into_iter()
                 .chain(templates.diagnostics)
                 .collect(),
-            model: Mutex::new(o.model),
+            model: current_model,
         };
         if o.no_tools != Some(NoTools::All) {
             session.refresh_extension_tools();
@@ -528,6 +526,39 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn image_hint_tracks_switches_without_changing_previous_results() {
+        let (s, _, dir) = crate::extensions::tests::session_with(ExtensionRunner::empty(), vec![]);
+        image::DynamicImage::new_rgb8(2, 2)
+            .save(dir.path().join("a.png"))
+            .unwrap();
+        let tool = s.builtin_tools.iter().find(|t| t.name() == "read").unwrap();
+        let read = || {
+            tool.execute(
+                "1",
+                serde_json::json!({"path":"a.png"}),
+                tokio_util::sync::CancellationToken::new(),
+                Arc::new(|_| {}),
+            )
+        };
+        let mut model = s.model().unwrap();
+        model.id = "text-only".into();
+        model.input = vec!["text".into()];
+        s.set_model(model.clone()).unwrap();
+        let previous = read().await.unwrap();
+        model.id = "multimodal".into();
+        model.input.push("image".into());
+        s.set_model(model).unwrap();
+        s.refresh_context();
+        assert!(read()
+            .await
+            .unwrap()
+            .details
+            .get("imageUnsupportedByModel")
+            .is_none());
+        assert_eq!(previous.details["imageUnsupportedByModel"], "text-only");
     }
 
     #[test]

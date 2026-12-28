@@ -22,6 +22,7 @@ pub mod output;
 pub mod path_utils;
 pub mod read;
 pub mod shell;
+mod staged_write;
 pub mod truncate;
 pub mod write;
 
@@ -84,6 +85,7 @@ pub struct ToolsOptions {
     /// Model id to mention when images are read but the model has no image input.
     pub disable_image_resize: bool,
     pub image_unsupported_model: Option<String>,
+    pub current_model: Option<Arc<std::sync::Mutex<Option<pi_ai::Model>>>>,
 }
 
 /// Create one built-in tool by name.
@@ -93,6 +95,7 @@ pub fn create_tool(name: &str, cwd: &Path, options: &ToolsOptions) -> anyhow::Re
             let mut t = ReadTool::new(cwd);
             t.auto_resize = !options.disable_image_resize;
             t.image_unsupported_model = options.image_unsupported_model.clone();
+            t.current_model = options.current_model.clone();
             Arc::new(t)
         }
         "bash" => Arc::new(BashTool::new(cwd, options.bash.clone())),

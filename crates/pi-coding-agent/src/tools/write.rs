@@ -66,7 +66,12 @@ impl AgentTool for WriteTool {
                 tokio::fs::create_dir_all(dir).await?;
             }
             check()?;
-            tokio::fs::write(&abs, content.as_bytes()).await?;
+            let target = abs.clone();
+            tokio::task::spawn_blocking(move || {
+                super::staged_write::Snapshot::open(&target, true)?
+                    .commit(content.as_bytes(), &cancel)
+            })
+            .await??;
             Ok(
                 AgentToolResult::text(format!("Successfully wrote to {path}"))
                     .with_details(Value::Null),
@@ -79,6 +84,25 @@ impl AgentTool for WriteTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn refuses_hard_link_without_splitting_or_truncating() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("a");
+        std::fs::write(&path, b"original").unwrap();
+        std::fs::hard_link(&path, d.path().join("b")).unwrap();
+        let tool = WriteTool::new(d.path());
+        assert!(tool
+            .execute(
+                "1",
+                json!({"path":"a","content":"new"}),
+                CancellationToken::new(),
+                std::sync::Arc::new(|_| {})
+            )
+            .await
+            .is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"original");
+    }
+
     #[tokio::test]
     async fn writes_and_creates_dirs() {
         let dir = tempfile::tempdir().unwrap();

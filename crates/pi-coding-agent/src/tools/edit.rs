@@ -147,52 +147,58 @@ impl AgentTool for EditTool {
         };
         let queue_path = candidate.absolute_path.clone();
         with_file_mutation_queue(&queue_path, || async {
-            let check = || {
-                if cancel.is_cancelled() {
-                    Err(anyhow::anyhow!("Operation aborted"))
-                } else {
-                    Ok(())
-                }
-            };
-            check()?;
-            let shown = candidate.spelling.clone();
-            let raw = tokio::fs::read(&candidate.absolute_path).await?;
-            let (final_content, diff) = if let Ok(raw) = std::str::from_utf8(&raw) {
-                check()?;
-                let (bom, content) = split_bom(raw);
-                let normalized = normalize_to_lf(content);
-                let applied = apply_edits_to_normalized_content(&normalized, &edits, &shown)?;
-                let diff = generate_edit_diff(&shown, &applied.base_content, &applied.new_content);
-                check()?;
-                let final_content = format!(
-                    "{bom}{}",
-                    if content == normalized {
-                        applied.new_content
+            tokio::task::spawn_blocking(move || {
+                let check = || {
+                    if cancel.is_cancelled() {
+                        Err(anyhow::anyhow!("Operation aborted"))
                     } else {
-                        apply_replacements_to_original(content, &applied.replacements)
+                        Ok(())
                     }
-                );
-                (final_content.into_bytes(), diff)
-            } else {
-                let bytes = edit_mixed(&raw, &edits)?;
-                let diff = generate_edit_diff(
-                    &shown,
-                    &String::from_utf8_lossy(&raw),
-                    &String::from_utf8_lossy(&bytes),
-                );
-                (bytes, diff)
-            };
-            check()?;
-            tokio::fs::write(&candidate.absolute_path, final_content).await?;
-            let mut details = json!({ "diff": diff.diff, "patch": diff.patch });
-            if let Some(l) = diff.first_changed_line {
-                details["firstChangedLine"] = json!(l);
-            }
-            Ok(AgentToolResult::text(format!(
-                "Successfully replaced {} block(s) in {shown}.",
-                edits.len()
-            ))
-            .with_details(details))
+                };
+                check()?;
+                let shown = candidate.spelling.clone();
+                let snapshot =
+                    super::staged_write::Snapshot::open(&candidate.absolute_path, false)?;
+                let raw = &snapshot.bytes;
+                let (final_content, diff) = if let Ok(raw) = std::str::from_utf8(raw) {
+                    check()?;
+                    let (bom, content) = split_bom(raw);
+                    let normalized = normalize_to_lf(content);
+                    let applied = apply_edits_to_normalized_content(&normalized, &edits, &shown)?;
+                    let diff =
+                        generate_edit_diff(&shown, &applied.base_content, &applied.new_content);
+                    check()?;
+                    let final_content = format!(
+                        "{bom}{}",
+                        if content == normalized {
+                            applied.new_content
+                        } else {
+                            apply_replacements_to_original(content, &applied.replacements)
+                        }
+                    );
+                    (final_content.into_bytes(), diff)
+                } else {
+                    let bytes = edit_mixed(raw, &edits)?;
+                    let diff = generate_edit_diff(
+                        &shown,
+                        &String::from_utf8_lossy(raw),
+                        &String::from_utf8_lossy(&bytes),
+                    );
+                    (bytes, diff)
+                };
+                check()?;
+                snapshot.commit(&final_content, &cancel)?;
+                let mut details = json!({ "diff": diff.diff, "patch": diff.patch });
+                if let Some(l) = diff.first_changed_line {
+                    details["firstChangedLine"] = json!(l);
+                }
+                Ok(AgentToolResult::text(format!(
+                    "Successfully replaced {} block(s) in {shown}.",
+                    edits.len()
+                ))
+                .with_details(details))
+            })
+            .await?
         })
         .await
     }
