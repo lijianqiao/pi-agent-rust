@@ -516,6 +516,7 @@ async fn download_archive_with_sha256(
 
 /// 从 `SHA256SUMS.txt` 中解析目标归档的期望 SHA-256 摘要。
 pub fn parse_sha256sums(content: &str, archive_name: &str) -> Result<String> {
+    let mut found = None;
     for line in content.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -530,10 +531,14 @@ pub fn parse_sha256sums(content: &str, archive_name: &str) -> Result<String> {
                 hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
                 "Invalid SHA-256 entry for {archive_name}"
             );
-            return Ok(hash.to_ascii_lowercase());
+            ensure!(
+                found.is_none(),
+                "Duplicate SHA-256 entry for {archive_name}"
+            );
+            found = Some(hash.to_ascii_lowercase());
         }
     }
-    bail!("Checksum for {archive_name} not found in {CHECKSUMS_ASSET_NAME}")
+    found.ok_or_else(|| anyhow!("Checksum for {archive_name} not found in {CHECKSUMS_ASSET_NAME}"))
 }
 
 fn normalize_archive_entry_path(path: &Path) -> Option<String> {
@@ -835,6 +840,7 @@ pub async fn run_cli(opts: SelfUpdateOptions, agent_dir: &Path) -> i32 {
         &exe_path,
         agent_dir,
         &UpdateEndpoint::default(),
+        verify_manifest,
     )
     .await
     {
@@ -869,13 +875,60 @@ pub async fn run_cli(opts: SelfUpdateOptions, agent_dir: &Path) -> i32 {
     }
 }
 
-async fn perform_update(
+/// 首次信任来自用户独立安装的 GitHub CLI 和其 Sigstore 信任根。
+/// 必须同时约束仓库、发布工作流和标签；--force 不能跳过此步骤。
+async fn verify_manifest(bytes: Vec<u8>, tag: String) -> Result<()> {
+    use std::process::Stdio;
+    let text = std::str::from_utf8(&bytes)?;
+    for script in ["install.ps1", "install.sh"] {
+        parse_sha256sums(text, script)?;
+    }
+    let dir = tempfile::tempdir()?;
+    let manifest = dir.path().join(CHECKSUMS_ASSET_NAME);
+    std::fs::write(&manifest, bytes)?;
+    let gh = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(if cfg!(windows) { "gh.exe" } else { "gh" }))
+        .find(|p| p.is_file())
+        .context("需要独立安装支持 attestation verify 的 GitHub CLI，未执行更新")?;
+    let mut command = tokio::process::Command::new(gh);
+    command
+        .current_dir(dir.path())
+        .args([
+            "attestation",
+            "verify",
+            CHECKSUMS_ASSET_NAME,
+            "--repo",
+            DEFAULT_REPO,
+            "--signer-workflow",
+            &format!("{DEFAULT_REPO}/.github/workflows/release.yml"),
+            "--source-ref",
+            &format!("refs/tags/{tag}"),
+        ])
+        .env("GH_HOST", "github.com")
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let status = tokio::time::timeout(DOWNLOAD_TIMEOUT, command.status())
+        .await
+        .context("发布证明验证超时")??;
+    ensure!(
+        status.success(),
+        "无法验证发布清单来源。请检查 GitHub CLI、登录状态和发布证明；未执行安装"
+    );
+    Ok(())
+}
+
+async fn perform_update<F: std::future::Future<Output = Result<()>>>(
     opts: &SelfUpdateOptions,
     current_version: &str,
     target: ReleaseTarget,
     exe_path: &Path,
     agent_dir: &Path,
     endpoint: &UpdateEndpoint,
+    verify_provenance: impl FnOnce(Vec<u8>, String) -> F,
 ) -> Result<UpdateOutcome> {
     let current = SemVer::parse(current_version)?;
     let requested_tag = match &opts.tag {
@@ -987,8 +1040,9 @@ async fn perform_update(
     )
     .await?;
     let checksums_text =
-        String::from_utf8(checksums_bytes).context("SHA256SUMS.txt is not valid UTF-8")?;
-    let expected_sha = parse_sha256sums(&checksums_text, &archive_name)?;
+        std::str::from_utf8(&checksums_bytes).context("SHA256SUMS.txt is not valid UTF-8")?;
+    let expected_sha = parse_sha256sums(checksums_text, &archive_name)?;
+    verify_provenance(checksums_bytes, target_tag.clone()).await?;
 
     drop(verify);
     let (downloaded_archive, actual_sha) = download_archive_with_sha256(
@@ -1076,6 +1130,21 @@ mod tests {
             writer.write_all(data).unwrap();
         }
         writer.finish().unwrap().into_inner()
+    }
+
+    // 老版归档夹具只测试提取和替换，不连接线上证明服务。
+    async fn perform_update(
+        opts: &SelfUpdateOptions,
+        version: &str,
+        target: ReleaseTarget,
+        exe: &Path,
+        dir: &Path,
+        endpoint: &UpdateEndpoint,
+    ) -> Result<UpdateOutcome> {
+        super::perform_update(opts, version, target, exe, dir, endpoint, |_, _| async {
+            Ok(())
+        })
+        .await
     }
 
     fn sha256_hex(data: &[u8]) -> String {
@@ -1205,6 +1274,8 @@ mod tests {
         );
         assert!(parse_sha256sums(&text, "missing.zip").is_err());
         assert!(parse_sha256sums("not-a-hash  a.zip", "a.zip").is_err());
+        let line = format!("{}  a.zip\n", "a".repeat(64));
+        assert!(parse_sha256sums(&line.repeat(2), "a.zip").is_err());
     }
 
     #[test]
@@ -1335,6 +1406,23 @@ mod tests {
             repo: DEFAULT_REPO.into(),
             allow_http_host: Some("127.0.0.1".into()),
         };
+        let rejected = super::perform_update(
+            &SelfUpdateOptions::default(),
+            "0.1.1",
+            target,
+            &exe,
+            &agent_dir,
+            &bad_ep,
+            |bytes, tag| async move {
+                assert_eq!(tag, "v0.1.2");
+                assert!(!bytes.is_empty());
+                bail!("模拟证明不可用")
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(rejected.to_string().contains("模拟证明不可用"));
+        assert_eq!(std::fs::read(&exe).unwrap(), b"BINARY-0.1.1");
         let err = perform_update(
             &SelfUpdateOptions::default(),
             "0.1.1",

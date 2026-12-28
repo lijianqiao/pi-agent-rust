@@ -100,6 +100,7 @@ struct Plan {
     files: Vec<(PathBuf, FileStamp)>,
     dirs: Vec<PathBuf>,
     kept: Vec<PathBuf>,
+    managed_caches: Vec<PathBuf>,
 }
 impl Plan {
     fn record(&mut self, path: &Path, meta: &fs::Metadata) -> Result<()> {
@@ -156,6 +157,7 @@ impl Plan {
                 && meta.is_dir()
                 && crate::packages::is_managed_cache(root, &path)
             {
+                self.managed_caches.push(path.clone());
                 self.scan(root, &path, true)?;
             } else {
                 self.kept.push(path);
@@ -323,6 +325,11 @@ fn confirm_cleanup(
     }
     for label in groups {
         term.write(&format!("  - {label}\r\n"))
+    }
+    for cache in &plan.managed_caches {
+        term.write(&format!(
+            "  - 整树清理受管缓存（含手工添加或修改的文件）：{cache:?}\r\n"
+        ));
     }
     term.write("Kept     Project files, shared and custom locations\r\n");
     for name in [
@@ -571,6 +578,7 @@ mod tests {
         }
         let plan = Plan::collect(&root, &exe).unwrap();
         assert_eq!(plan.files.len(), 601);
+        assert_eq!(plan.managed_caches, vec![package]);
         assert!(plan == Plan::collect(&root, &exe).unwrap());
         plan.remove().unwrap();
         assert!(!root.exists() && exe.exists());

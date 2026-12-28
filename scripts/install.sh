@@ -1,130 +1,84 @@
 #!/bin/sh
-# pi-rs Linux / macOS 一键安装脚本（POSIX sh）
-# 实现流程：
-# 1. 检测操作系统与 CPU 架构，映射到对应的 GitHub Release 发行包目标三元组。
-# 2. 解析目标版本号（优先读取 PI_RS_VERSION，否则查询 GitHub 最新 Release）。
-# 3. 下载对应 .tar.gz 压缩包与 SHA256SUMS.txt，校验 SHA-256 后解压安装到 ~/.local/bin（或 PI_RS_INSTALL_DIR）。
-# 4. 若安装目录尚未在 PATH 中，幂等追加 export PATH 到对应 Shell 配置文件并提示生效命令。
-
+# 只运行已通过发布证明验证的脚本，详见 README。兼容 POSIX sh。
 set -eu
-
-REPO="lijianqiao/pi-agent-rust"
-INSTALL_DIR="${PI_RS_INSTALL_DIR:-$HOME/.local/bin}"
-
-OS="$(uname -s)"
-ARCH="$(uname -m)"
-
-case "${OS}:${ARCH}" in
-    Linux:x86_64|Linux:amd64)
-        TARGET="x86_64-unknown-linux-gnu"
-        ;;
-    Darwin:arm64|Darwin:aarch64)
-        TARGET="aarch64-apple-darwin"
-        ;;
-    *)
-        echo "Unsupported platform: ${OS} ${ARCH}." >&2
-        echo "Prebuilt binaries currently support Linux x86_64 and macOS Apple Silicon (arm64)." >&2
-        echo "Build from source with: cargo install --locked --path crates/pi-coding-agent" >&2
-        exit 1
-        ;;
+export GH_HOST=github.com GH_PROMPT_DISABLED=1
+repo=lijianqiao/pi-agent-rust
+dir=${PI_RS_INSTALL_DIR:-$HOME/.local/bin}
+fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+case "$dir" in /*) ;; *) fail 'PI_RS_INSTALL_DIR must be absolute' ;; esac
+case "$dir" in *:*|*"'"*|*[[:cntrl:]]*) fail 'Invalid PATH directory' ;; esac
+os=$(uname -s)
+case "$os:$(uname -m)" in
+    Linux:x86_64|Linux:amd64) target=x86_64-unknown-linux-gnu ;;
+    Darwin:arm64|Darwin:aarch64) target=aarch64-apple-darwin ;;
+    *) fail 'Unsupported target. Build from source instead.' ;;
 esac
-
-if ! command -v curl >/dev/null 2>&1; then
-    echo "Error: curl is required to download pi-rs." >&2
-    exit 1
-fi
-
-if [ -n "${PI_RS_VERSION:-}" ]; then
-    TAG="$PI_RS_VERSION"
-    case "$TAG" in
-        v*) ;;
-        *) TAG="v$TAG" ;;
-    esac
-else
-    TAG="$(curl -fsSL -H 'User-Agent: pi-rs-installer' "https://api.github.com/repos/${REPO}/releases/latest" \
-        | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-        | head -n 1)"
-fi
-
-case "$TAG" in
-    v[0-9]*.[0-9]*.[0-9]*) ;;
-    *)
-        echo "Error: could not resolve a valid release tag (got: '$TAG')." >&2
-        exit 1
-        ;;
-esac
-
-ARCHIVE="pi-rs-${TAG}-${TARGET}.tar.gz"
-BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT INT TERM
-
-echo "Downloading pi-rs ${TAG} (${TARGET})..."
-curl -fsSL -o "${TMP_DIR}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
-curl -fsSL -o "${TMP_DIR}/SHA256SUMS.txt" "${BASE_URL}/SHA256SUMS.txt"
-
-EXPECTED="$(awk -v file="$ARCHIVE" '$2 == file || $2 == "*" file { print tolower($1); exit }' "${TMP_DIR}/SHA256SUMS.txt")"
-if [ -z "$EXPECTED" ]; then
-    echo "Error: checksum entry for ${ARCHIVE} not found in SHA256SUMS.txt." >&2
-    exit 1
-fi
-
+command -v gh >/dev/null 2>&1 || fail 'Install GitHub CLI with attestation support first.'
+tag=${PI_RS_VERSION:-}
+if [ -z "$tag" ]; then tag=$(gh release view --repo "$repo" --json tagName --jq .tagName); fi
+tag=v${tag#v}
+case "$tag" in *[!0-9A-Za-z.+-]*) fail 'Invalid release tag' ;; esac
+printf '%s\n' "$tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$' || fail 'Invalid release tag'
+archive=pi-rs-$tag-$target.tar.gz
+work=$(mktemp -d)
+stage=''
+cleanup() { rm -rf "$work"; if [ -n "$stage" ]; then rm -f "$stage"; fi; }
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+gh release download "$tag" --repo "$repo" --pattern SHA256SUMS.txt --dir "$work"
+gh attestation verify "$work/SHA256SUMS.txt" --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml" --source-ref "refs/tags/$tag" || fail 'Release provenance verification failed; nothing installed.'
+expected=$(awk -v asset="$archive" '($2 == asset || $2 == "*" asset) && NF==2 {n++; hash=$1} END {if(n!=1 || length(hash)!=64 || hash~/[^0-9a-fA-F]/) exit 1; print tolower(hash)}' "$work/SHA256SUMS.txt") || fail 'Missing, duplicate or invalid checksum'
+gh release download "$tag" --repo "$repo" --pattern "$archive" --dir "$work"
 if command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL="$(sha256sum "${TMP_DIR}/${ARCHIVE}" | awk '{ print tolower($1) }')"
-elif command -v shasum >/dev/null 2>&1; then
-    ACTUAL="$(shasum -a 256 "${TMP_DIR}/${ARCHIVE}" | awk '{ print tolower($1) }')"
+    actual=$(sha256sum "$work/$archive")
 else
-    echo "Error: sha256sum or shasum is required to verify the download." >&2
-    exit 1
+    actual=$(shasum -a 256 "$work/$archive")
 fi
-
-if [ "$ACTUAL" != "$EXPECTED" ]; then
-    echo "Error: SHA-256 verification failed for ${ARCHIVE}." >&2
-    echo "  expected: ${EXPECTED}" >&2
-    echo "  actual:   ${ACTUAL}" >&2
-    exit 1
+[ "${actual%% *}" = "$expected" ] || fail 'Archive checksum mismatch'
+entry=pi-rs-$tag-$target/pi-rs
+tar -xzf "$work/$archive" -C "$work" "$entry"
+[ -f "$work/$entry" ] && [ ! -L "$work/$entry" ] || fail 'Invalid archive entry'
+mkdir -p "$dir"
+dest=$dir/pi-rs
+[ ! -L "$dest" ] || fail 'Refusing to replace a symbolic link'
+stage=$(mktemp "$dir/.pi-rs.XXXXXXXX")
+install -m 755 "$work/$entry" "$stage"
+version=$("$stage" --version) || fail 'Candidate cannot run on this platform; check the GNU runtime.'
+[ "$version" = "${tag#v}" ] || fail 'Candidate version mismatch'
+if [ -e "$dest" ]; then
+    [ -f "$dest" ] && [ -x "$dest" ] || fail 'Destination is not an executable file'
+    old=$("$dest" --version) || fail 'Cannot verify installed version'
+    # 版本相同可重装；预发布标签不同且核心版本相同则保守地要求确认。
+    if ! awk -v a="$old" -v b="$version" 'BEGIN {
+        sub(/\+.*/,"",a); sub(/\+.*/,"",b); if(a==b) exit 0;
+        split(a,x,/[.-]/); split(b,y,/[.-]/);
+        for(i=1;i<=3;i++){if(x[i]!~/^[0-9]+$/) exit 1; if(x[i]+0!=y[i]+0) exit (x[i]+0>y[i]+0)}
+        exit (b~/-/)
+    }'; then
+        printf 'Possible downgrade: %s -> %s\n' "$old" "$version" >&2
+        [ "${PI_RS_ALLOW_DOWNGRADE:-}" = 1 ] || fail 'Set PI_RS_ALLOW_DOWNGRADE=1 to confirm.'
+    fi
 fi
-
-tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"
-BIN_SRC="${TMP_DIR}/pi-rs-${TAG}-${TARGET}/pi-rs"
-if [ ! -f "$BIN_SRC" ]; then
-    echo "Error: extracted archive does not contain pi-rs." >&2
-    exit 1
-fi
-
-mkdir -p "$INSTALL_DIR"
-install -m 755 "$BIN_SRC" "${INSTALL_DIR}/pi-rs"
-
-# 若安装目录尚未在当前 PATH 中，幂等写入对应 Shell 配置文件
-case ":${PATH}:" in
-    *":${INSTALL_DIR}:"*)
-        PATH_UPDATED=0
-        ;;
+mv -f "$stage" "$dest"
+stage=''
+printf 'Installed %s at %s\n' "$version" "$dest"
+case ":$PATH:" in
+    *":$dir:"*) ;;
     *)
-        SHELL_NAME="$(basename "${SHELL:-sh}")"
-        case "$SHELL_NAME" in
-            zsh)  RC_FILE="$HOME/.zshrc" ;;
-            bash)
-                if [ "$OS" = "Darwin" ] && [ ! -f "$HOME/.bashrc" ]; then
-                    RC_FILE="$HOME/.bash_profile"
-                else
-                    RC_FILE="$HOME/.bashrc"
-                fi
-                ;;
-            *)    RC_FILE="$HOME/.profile" ;;
+        rc=''
+        shell=${SHELL:-sh}
+        case "${shell##*/}" in
+            zsh) rc=$HOME/.zshrc ;;
+            bash) rc=$HOME/.bashrc; if [ "$os" = Darwin ] && [ ! -f "$rc" ]; then rc=$HOME/.bash_profile; fi ;;
+            sh|dash) rc=$HOME/.profile ;;
         esac
-        EXPORT_LINE="export PATH=\"${INSTALL_DIR}:\$PATH\""
-        if [ ! -f "$RC_FILE" ] || ! grep -Fq "$INSTALL_DIR" "$RC_FILE"; then
-            printf '\n%s\n' "$EXPORT_LINE" >> "$RC_FILE"
-            echo "Added ${INSTALL_DIR} to ${RC_FILE}."
-        fi
-        PATH_UPDATED=1
-        ;;
+        line="export PATH='$dir':\$PATH"
+        if [ -n "$rc" ] && [ "${PI_RS_NO_PATH:-}" != 1 ]; then
+            if ! grep -Fqx "$line" "$rc" 2>/dev/null; then printf '\n%s\n' "$line" >> "$rc"; fi
+            printf 'Open a new terminal to load %s.\n' "$rc"
+        else
+            printf 'Add %s to PATH manually.\n' "$dir"
+        fi ;;
 esac
-
-INSTALLED_VER="$("${INSTALL_DIR}/pi-rs" --version)"
-echo "Installed pi-rs ${INSTALLED_VER} to ${INSTALL_DIR}/pi-rs"
-if [ "$PATH_UPDATED" -eq 1 ]; then
-    echo "Restart your terminal or run: source ${RC_FILE}"
-fi
-echo "Run 'pi-rs --help' to get started."
+resolved=$(command -v pi-rs || true)
+if [ "$resolved" != "$dest" ]; then printf 'Warning: current shell resolves pi-rs to %s. Check PATH in a new terminal.\n' "${resolved:-<not found>}" >&2; fi
