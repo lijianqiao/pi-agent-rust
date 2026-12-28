@@ -1229,6 +1229,19 @@ impl SessionManager {
         v
     }
 
+    // 统计不能像导出那样跳过坏行。只在内存中迁移并校验，绝不修补样本。
+    pub(crate) fn open_for_metrics(file: &Path) -> Result<Self, String> {
+        let (mut rows, skipped, _) = read_rows(file)?;
+        if rows.is_empty() || rows.iter().any(|row| !row.is_object()) {
+            return Err("无效的会话记录".into());
+        }
+        migrate_session_entries(&mut rows);
+        validate_writable(&rows, skipped)?;
+        let mut session = Self::try_in_memory(".", Default::default())?;
+        session.load_raw(rows);
+        Ok(session)
+    }
+
     pub(crate) fn open_readonly(file: &Path) -> Result<Self, String> {
         let (mut rows, skipped, _) = read_rows(file)?;
         if rows.is_empty() {

@@ -29,6 +29,7 @@ pub mod self_update;
 pub mod session;
 pub mod session_events;
 pub mod session_manager;
+pub mod session_metrics;
 pub mod settings;
 mod share;
 pub mod skills;
