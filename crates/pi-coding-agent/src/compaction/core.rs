@@ -425,6 +425,73 @@ pub fn find_projected_cut_point(
 // Preparation
 // ---------------------------------------------------------------------------
 
+/// JSONL v3 兼容的任务状态检查点 `Custom` 条目类型名（随分支自然回溯，不改写历史前缀）。
+pub const TASK_CHECKPOINT_CUSTOM_TYPE: &str = "pi-rs:task-checkpoint";
+
+/// 可选的简短任务清单检查点，压缩后原样带入新上下文。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCheckpoint {
+    pub goal: String,
+    #[serde(default)]
+    pub constraints: Vec<String>,
+    #[serde(default)]
+    pub done: Vec<String>,
+    #[serde(default)]
+    pub todo: Vec<String>,
+    #[serde(default)]
+    pub verify_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_status: Option<String>,
+}
+
+/// 沿当前分支从根到叶提取最新一份有效任务检查点。
+pub fn latest_task_checkpoint(path: &[SessionEntry]) -> Option<TaskCheckpoint> {
+    path.iter().rev().find_map(|entry| match &entry.kind {
+        EntryKind::Custom {
+            custom_type,
+            data: Some(data),
+        } if custom_type == TASK_CHECKPOINT_CUSTOM_TYPE => {
+            serde_json::from_value::<TaskCheckpoint>(data.clone()).ok()
+        }
+        _ => None,
+    })
+}
+
+pub fn format_task_checkpoint(cp: &TaskCheckpoint) -> String {
+    let mut out = String::from("\n\n<task-checkpoint>\n");
+    out.push_str(&format!("Goal: {}\n", cp.goal));
+    if !cp.constraints.is_empty() {
+        out.push_str("Constraints:\n");
+        for c in &cp.constraints {
+            out.push_str(&format!("- {c}\n"));
+        }
+    }
+    if !cp.done.is_empty() {
+        out.push_str("Done:\n");
+        for d in &cp.done {
+            out.push_str(&format!("- [x] {d}\n"));
+        }
+    }
+    if !cp.todo.is_empty() {
+        out.push_str("Todo:\n");
+        for t in &cp.todo {
+            out.push_str(&format!("- [ ] {t}\n"));
+        }
+    }
+    if !cp.verify_commands.is_empty() {
+        out.push_str("Verify:\n");
+        for v in &cp.verify_commands {
+            out.push_str(&format!("- `{v}`\n"));
+        }
+    }
+    if let Some(status) = &cp.verification_status {
+        out.push_str(&format!("Verification Status: {status}\n"));
+    }
+    out.push_str("</task-checkpoint>");
+    out
+}
+
 #[derive(Debug, Clone)]
 pub struct CompactionPreparation {
     pub first_kept_entry_id: String,
@@ -438,6 +505,8 @@ pub struct CompactionPreparation {
     pub previous_summary: Option<String>,
     pub file_ops: FileOperations,
     pub settings: CompactionSettings,
+    /// 当前分支最新任务检查点（存在时随压缩摘要原样带入新上下文）。
+    pub task_checkpoint: Option<TaskCheckpoint>,
 }
 
 fn messages_for_compaction(e: &ProjectedEntry) -> Vec<AgentMessage> {
@@ -534,6 +603,7 @@ pub fn prepare_compaction(
         previous_summary,
         file_ops,
         settings,
+        task_checkpoint: latest_task_checkpoint(path),
     })
 }
 
@@ -561,6 +631,11 @@ Use this EXACT format:
 
 ### Blocked
 - [Issues preventing progress, if any]
+
+## Verification Status
+- Verified passing: [Exact command confirmed with direct exit code 0 for the current code, or "(none)"]
+- Failing: [Exact command, first error message, and file location, or "(none)"]
+- Unverified / Running / Stale: [Checks only started, piped/masked, timed out, or invalidated by later edits — NEVER mark these as Done or passed]
 
 ## Key Decisions
 - **[Decision]**: [Brief rationale]
@@ -599,6 +674,11 @@ Use this EXACT format:
 
 ### Blocked
 - [Current blockers - remove if resolved]
+
+## Verification Status
+- Verified passing: [Only checks with confirmed direct exit code 0 on the latest code; mark stale if files changed afterward]
+- Failing: [Current failing checks with exact first error and file location]
+- Unverified / Running / Stale: [Never promote started, timed-out, or piped/log-only checks to passing]
 
 ## Key Decisions
 - **[Decision]**: [Brief rationale] (preserve all previous, add new)
@@ -840,6 +920,9 @@ pub async fn compact(
     };
     let (read_files, modified_files) = compute_file_lists(&prep.file_ops);
     summary.push_str(&format_file_operations(&read_files, &modified_files));
+    if let Some(cp) = &prep.task_checkpoint {
+        summary.push_str(&format_task_checkpoint(cp));
+    }
     Ok(CompactionResult {
         summary,
         first_kept_entry_id: prep.first_kept_entry_id.clone(),
@@ -962,5 +1045,48 @@ mod tests {
         assert!(p.is_split_turn);
         assert!(p.messages_to_summarize.is_empty());
         assert_eq!(p.turn_prefix_messages.len(), 3); // user + 2 assistant steps
+    }
+
+    #[test]
+    fn preserves_latest_branch_task_checkpoint_and_verification_section() {
+        assert!(SUMMARIZATION_PROMPT.contains("## Verification Status"));
+        assert!(UPDATE_SUMMARIZATION_INSTRUCTIONS.contains("## Verification Status"));
+
+        let mut sm = SessionManager::in_memory("/tmp", Default::default());
+        let big = "x".repeat(4000);
+        sm.append_message(AgentMessage::user(format!("q1 {big}")))
+            .unwrap();
+        let cp1 = TaskCheckpoint {
+            goal: "Preserve Q742".into(),
+            constraints: vec!["Do not touch unrelated files".into()],
+            done: vec!["Updated limits.rs".into()],
+            todo: vec!["Run cargo test".into()],
+            verify_commands: vec!["cargo test --workspace".into()],
+            verification_status: Some("Unverified after last edit".into()),
+        };
+        sm.append_custom_entry(
+            TASK_CHECKPOINT_CUSTOM_TYPE,
+            Some(serde_json::to_value(&cp1).unwrap()),
+        )
+        .unwrap();
+        sm.append_message(assistant(&format!("a1 {big}"), 0))
+            .unwrap();
+        sm.append_message(AgentMessage::user(format!("q2 {big}")))
+            .unwrap();
+        sm.append_message(assistant(&format!("a2 {big}"), 0))
+            .unwrap();
+        let path: Vec<SessionEntry> = sm.branch(None).into_iter().cloned().collect();
+        let p = prepare_compaction(
+            &path,
+            CompactionSettings {
+                keep_recent_tokens: 1500,
+                ..DEFAULT_COMPACTION_SETTINGS
+            },
+        )
+        .unwrap();
+        assert_eq!(p.task_checkpoint, Some(cp1.clone()));
+        let formatted = format_task_checkpoint(&cp1);
+        assert!(formatted.contains("Preserve Q742"));
+        assert!(formatted.contains("Unverified after last edit"));
     }
 }

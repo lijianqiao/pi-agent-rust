@@ -116,6 +116,7 @@ impl AgentTool for Codemode {
             compactor: None,
             settings: Some(session.settings.clone()),
             verification: Some(session.verification.clone()),
+            batch_diagnostics: None,
             telemetry: None,
             stall: None,
         };
@@ -257,6 +258,7 @@ mod tests {
             compactor: None,
             settings: None,
             verification: None,
+            batch_diagnostics: None,
             telemetry: None,
             stall: None,
         }

@@ -369,6 +369,12 @@ impl AgentSession {
         let events = SessionEventBus::default();
         let run = Arc::new(RunState::default());
         let verification = Arc::new(crate::verification_tracker::VerificationTracker::new());
+        let batch_diagnostics = Arc::new(crate::verification_tracker::BatchDiagnosticsRunner::new(
+            o.cwd.clone(),
+            o.project_trusted,
+            o.settings.clone(),
+            verification.clone(),
+        ));
         let telemetry = Arc::new(crate::telemetry::CacheTelemetry::new(
             o.settings.clone(),
             &o.agent_dir,
@@ -389,6 +395,7 @@ impl AgentSession {
                 compactor: None,
                 settings: Some(o.settings.clone()),
                 verification: Some(verification.clone()),
+                batch_diagnostics: Some(batch_diagnostics.clone()),
                 telemetry: Some(telemetry.clone()),
                 stall: Some(stall.clone()),
             }),
@@ -413,6 +420,7 @@ impl AgentSession {
             compactor: Some(compactor),
             settings: Some(o.settings.clone()),
             verification: Some(verification.clone()),
+            batch_diagnostics: Some(batch_diagnostics),
             telemetry: Some(telemetry.clone()),
             stall: Some(stall.clone()),
         }));

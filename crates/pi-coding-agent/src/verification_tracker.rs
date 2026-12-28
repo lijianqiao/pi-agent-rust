@@ -3,10 +3,16 @@
 //! 2. 解析 `bash`（以及可选批次诊断）命令与输出，区分正常通过、失败、超时、中止、管道/日志掩盖失败与状态未知。
 //! 3. 提取首个有效编译或测试错误及落盘日志路径；仅在开启 `experimental.verificationTracker` 且检出掩盖或未知状态风险时返回简短核验警告。
 
+use crate::settings::SharedSettings;
+use crate::tools::bash::{exec_shell, ExecOutcome};
+use crate::tools::output::{OutputAccumulator, OutputFileResult};
+use crate::tools::shell::get_shell_env;
+use pi_agent::AgentMessage;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerificationState {
@@ -390,6 +396,208 @@ pub fn extract_first_error(text: &str) -> Option<String> {
     None
 }
 
+const MAX_DIAGNOSTIC_LINES: usize = 20;
+const MAX_DIAGNOSTIC_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchDiagnosticsOutcome {
+    pub passed: bool,
+    pub text: String,
+}
+
+impl BatchDiagnosticsOutcome {
+    pub fn to_agent_message(&self) -> AgentMessage {
+        AgentMessage::user(self.text.clone())
+    }
+}
+
+/// 受信任项目的可选批次诊断执行器（P3.1）。
+/// 严格要求同时满足 `experimental.batchDiagnostics == true`、`project_trusted == true`
+/// 以及项目 `.pi/settings.json` 显式配置了非空 `diagnostics.command` 才会启动子进程。
+pub struct BatchDiagnosticsRunner {
+    cwd: PathBuf,
+    project_trusted: bool,
+    settings: Arc<SharedSettings>,
+    verification: Arc<VerificationTracker>,
+    last_diagnosed_generation: AtomicU64,
+    pending_message: Mutex<Option<AgentMessage>>,
+}
+
+impl BatchDiagnosticsRunner {
+    pub fn new(
+        cwd: PathBuf,
+        project_trusted: bool,
+        settings: Arc<SharedSettings>,
+        verification: Arc<VerificationTracker>,
+    ) -> Self {
+        Self {
+            cwd,
+            project_trusted,
+            settings,
+            verification,
+            last_diagnosed_generation: AtomicU64::new(0),
+            pending_message: Mutex::new(None),
+        }
+    }
+
+    /// 检查全部三个门禁条件，缺一不可。
+    pub fn configured_command(&self) -> Option<(String, f64, Option<String>)> {
+        if !self.project_trusted {
+            return None;
+        }
+        let s = self.settings.read();
+        if !s.experimental_batch_diagnostics() {
+            return None;
+        }
+        let cmd = s.project_diagnostics_command()?;
+        let timeout = s.project_diagnostics_timeout_secs();
+        let shell_path = s.shell_path();
+        Some((cmd, timeout, shell_path))
+    }
+
+    fn pending_run(&self) -> Option<(String, f64, Option<String>, u64)> {
+        let (cmd, timeout, shell_path) = self.configured_command()?;
+        let current = self.verification.current_generation();
+        if current == 0 || current == self.last_diagnosed_generation.load(Ordering::SeqCst) {
+            return None;
+        }
+        if self.settings.read().experimental_verification_tracker()
+            && self.verification.has_valid_pass_for_current()
+        {
+            self.last_diagnosed_generation
+                .store(current, Ordering::SeqCst);
+            return None;
+        }
+        Some((cmd, timeout, shell_path, current))
+    }
+
+    pub fn stash_message(&self, msg: AgentMessage) {
+        *self.pending_message.lock().unwrap() = Some(msg);
+    }
+
+    pub async fn take_pending_or_run(&self, cancel: &CancellationToken) -> Option<AgentMessage> {
+        if let Some(msg) = self.pending_message.lock().unwrap().take() {
+            return Some(msg);
+        }
+        self.run_once(cancel).await.map(|o| o.to_agent_message())
+    }
+
+    pub async fn run_once(&self, cancel: &CancellationToken) -> Option<BatchDiagnosticsOutcome> {
+        let (cmd, timeout, shell_path, generation) = self.pending_run()?;
+        let mut output = OutputAccumulator::new("pi-diag");
+        let exec = exec_shell(
+            &cmd,
+            &self.cwd,
+            &get_shell_env(),
+            shell_path.as_deref(),
+            Some(timeout),
+            cancel,
+            |chunk| output.append(chunk),
+        )
+        .await;
+        output.finish();
+        output.close_temp_file();
+        let snapshot = output.snapshot(true);
+        let log_path = match &snapshot.full_output_file {
+            Some(OutputFileResult::Saved(p)) => Some(p.clone()),
+            _ => None,
+        };
+        let record_tracker = self.settings.read().experimental_verification_tracker();
+        self.last_diagnosed_generation
+            .store(generation, Ordering::SeqCst);
+
+        match exec {
+            Ok(ExecOutcome::Exited(Some(0))) => {
+                if record_tracker {
+                    self.verification.record_state(
+                        "batch-diagnostics",
+                        VerificationState::Passed { generation },
+                    );
+                }
+                Some(BatchDiagnosticsOutcome {
+                    passed: true,
+                    text: format!("[Batch diagnostics passed: {cmd}]"),
+                })
+            }
+            Ok(ExecOutcome::Aborted) => {
+                if record_tracker {
+                    self.verification.record_state(
+                        "batch-diagnostics",
+                        VerificationState::Aborted { generation },
+                    );
+                }
+                Some(BatchDiagnosticsOutcome {
+                    passed: false,
+                    text: format!("[Batch diagnostics aborted: {cmd}]"),
+                })
+            }
+            Ok(ExecOutcome::TimedOut { secs, .. }) => {
+                if record_tracker {
+                    self.verification.record_state(
+                        "batch-diagnostics",
+                        VerificationState::TimedOut { generation },
+                    );
+                }
+                let mut text = format!("[Batch diagnostics timed out after {secs}s: {cmd}]");
+                if let Some(p) = &log_path {
+                    text.push_str(&format!("\nFull output: {}", p.display()));
+                }
+                Some(BatchDiagnosticsOutcome {
+                    passed: false,
+                    text,
+                })
+            }
+            Ok(ExecOutcome::Exited(code)) => {
+                let first_error = extract_first_error(&snapshot.content);
+                if record_tracker {
+                    self.verification.record_state(
+                        "batch-diagnostics",
+                        VerificationState::Failed {
+                            generation,
+                            first_error: first_error.clone(),
+                            log_path: log_path.clone(),
+                        },
+                    );
+                }
+                let excerpt = truncate_diagnostic_head(&snapshot.content);
+                let code_str = code.map_or_else(|| "unknown".into(), |c| c.to_string());
+                let mut text =
+                    format!("[Batch diagnostics failed (exit {code_str}): {cmd}]\n{excerpt}");
+                if let Some(p) = &log_path {
+                    text.push_str(&format!("\n[Full output: {}]", p.display()));
+                }
+                Some(BatchDiagnosticsOutcome {
+                    passed: false,
+                    text,
+                })
+            }
+            Err(e) => Some(BatchDiagnosticsOutcome {
+                passed: false,
+                text: format!("[Batch diagnostics could not run ({cmd}): {e}]"),
+            }),
+        }
+    }
+}
+
+fn truncate_diagnostic_head(text: &str) -> String {
+    let mut out = String::new();
+    for (lines, line) in text.lines().enumerate() {
+        if lines >= MAX_DIAGNOSTIC_LINES || out.len() + line.len() + 1 > MAX_DIAGNOSTIC_BYTES {
+            out.push_str("\n... (truncated)");
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    if out.is_empty() {
+        "(no output)".into()
+    } else {
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,5 +710,78 @@ mod tests {
             "cargo check && cargo test 2>&1"
         ));
         assert!(command_has_background_job("cargo test &"));
+    }
+
+    #[tokio::test]
+    async fn batch_diagnostics_requires_all_three_gates_and_reuses_valid_pass() {
+        use crate::settings::SettingsManager;
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("agent");
+        let proj = dir.path().join(".pi");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+        let marker = dir.path().join("ran.txt");
+        let cmd = format!(
+            "echo ok > \"{}\"",
+            marker.display().to_string().replace('\\', "/")
+        );
+        std::fs::write(
+            proj.join("settings.json"),
+            serde_json::json!({
+                "experimental": {"batchDiagnostics": true, "verificationTracker": true},
+                "diagnostics": {"command": cmd, "timeoutSecs": 10}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 门禁 1：未信任项目绝不启动子进程
+        let tracker = Arc::new(VerificationTracker::new());
+        tracker.note_mutation();
+        let untrusted_settings = Arc::new(SharedSettings::new(SettingsManager::for_project(
+            dir.path(),
+            Some(&agent),
+            false,
+        )));
+        let runner = BatchDiagnosticsRunner::new(
+            dir.path().to_path_buf(),
+            false,
+            untrusted_settings,
+            tracker.clone(),
+        );
+        assert!(runner.run_once(&CancellationToken::new()).await.is_none());
+        assert!(!marker.exists());
+
+        // 门禁 2：受信任但已有当前代数通过记录 -> 复用结果，不重复启动子进程
+        let trusted_settings = Arc::new(SharedSettings::new(SettingsManager::for_project(
+            dir.path(),
+            Some(&agent),
+            true,
+        )));
+        tracker.record_state(
+            "cargo-test",
+            VerificationState::Passed {
+                generation: tracker.current_generation(),
+            },
+        );
+        let runner = BatchDiagnosticsRunner::new(
+            dir.path().to_path_buf(),
+            true,
+            trusted_settings.clone(),
+            tracker.clone(),
+        );
+        assert!(runner.run_once(&CancellationToken::new()).await.is_none());
+        assert!(!marker.exists());
+
+        // 再次修改文件后代数推进 -> 真正执行诊断一次，同代数二次调用不重复跑
+        tracker.note_mutation();
+        let outcome = runner
+            .run_once(&CancellationToken::new())
+            .await
+            .expect("diagnostics should run after new mutation");
+        assert!(outcome.passed);
+        assert!(outcome.text.contains("Batch diagnostics passed"));
+        assert!(marker.exists());
+        assert!(runner.run_once(&CancellationToken::new()).await.is_none());
     }
 }

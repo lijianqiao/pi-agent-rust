@@ -104,6 +104,8 @@ pub struct CodingHooks {
     pub(crate) settings: Option<std::sync::Arc<crate::settings::SharedSettings>>,
     pub(crate) verification:
         Option<std::sync::Arc<crate::verification_tracker::VerificationTracker>>,
+    pub(crate) batch_diagnostics:
+        Option<std::sync::Arc<crate::verification_tracker::BatchDiagnosticsRunner>>,
     pub(crate) telemetry: Option<std::sync::Arc<crate::telemetry::CacheTelemetry>>,
     pub(crate) stall: Option<std::sync::Arc<crate::telemetry::StallTracker>>,
 }
@@ -144,13 +146,29 @@ impl AgentHooks for CodingHooks {
         &self,
         turn: &pi_agent::AgentTurnContext<'_>,
     ) -> Option<pi_agent::TurnUpdate> {
-        let compactor = self.compactor.as_ref()?;
-        let messages = compactor.compact_before_next_turn().await?;
+        // 压缩与批次诊断的提前返回解耦：即使无需压缩，也会检查并附带批次诊断结果。
+        let compacted = match &self.compactor {
+            Some(compactor) => compactor.compact_before_next_turn().await,
+            None => None,
+        };
+        let cancel = self
+            .compactor
+            .as_ref()
+            .and_then(|c| c.cancel_token())
+            .unwrap_or_default();
+        let diag_message = match &self.batch_diagnostics {
+            Some(diag) => diag.take_pending_or_run(&cancel).await,
+            None => None,
+        };
+        if compacted.is_none() && diag_message.is_none() {
+            return None;
+        }
         Some(pi_agent::TurnUpdate {
-            context: Some(pi_agent::AgentContext {
+            context: compacted.map(|messages| pi_agent::AgentContext {
                 messages,
                 tools: turn.context.tools.clone(),
             }),
+            messages: diag_message.map(|m| vec![m]),
             ..Default::default()
         })
     }
@@ -179,10 +197,22 @@ impl AgentHooks for CodingHooks {
     async fn finish_turn(
         &self,
         turn: &pi_agent::AgentTurnContext<'_>,
-        _: &pi_ai::CancellationToken,
+        cancel: &pi_ai::CancellationToken,
     ) -> Option<pi_agent::TurnDecision> {
         if let Some(telemetry) = &self.telemetry {
             telemetry.after_response(turn.message);
+        }
+        // 交付前兜底：模型未再发工具调用准备停止时，若有未覆盖修改代数的项目批次诊断则先核验；
+        // 通过时不浪费额外模型轮次，失败时请求再跑一轮把错误交给模型修复。
+        if turn.message.stop_reason == pi_ai::StopReason::Stop && turn.tool_results.is_empty() {
+            if let Some(diag) = &self.batch_diagnostics {
+                if let Some(outcome) = diag.run_once(cancel).await {
+                    if !outcome.passed {
+                        diag.stash_message(outcome.to_agent_message());
+                        return Some(pi_agent::TurnDecision::Continue);
+                    }
+                }
+            }
         }
         None
     }

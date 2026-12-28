@@ -165,6 +165,10 @@ impl AutoCompactor {
         Some(compaction::estimate_projected_context_tokens(&projection, &branch).tokens)
     }
 
+    pub(crate) fn cancel_token(&self) -> Option<CancellationToken> {
+        self.agent.cancel_token()
+    }
+
     pub(crate) async fn compact_before_next_turn(&self) -> Option<Vec<AgentMessage>> {
         if self.agent.cancel_token().is_some_and(|c| c.is_cancelled()) {
             return None;
