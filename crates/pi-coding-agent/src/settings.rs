@@ -192,6 +192,7 @@ fn load_file(path: &Path) -> (Value, Option<String>) {
     }
 }
 
+#[derive(Clone)]
 pub struct SettingsManager {
     global_path: Option<PathBuf>,
     project_path: Option<PathBuf>,
@@ -862,6 +863,24 @@ mod tests {
                 assert_eq!(settings.theme_paths(), expected("mine.json"));
             }
         }
+    }
+
+    #[test]
+    fn failed_model_pair_is_retried_as_one_change() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let open = || SettingsManager::create(root.path(), Some(root.path()));
+        let mut settings = open();
+        std::fs::write(&path, b"{").unwrap();
+        settings.set_default_model_and_provider("faux", "faux-1");
+        assert_eq!(settings.errors.len(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
+        std::fs::write(&path, b"{}").unwrap();
+        settings.set_retry_enabled(false);
+        let saved = open();
+        assert_eq!(saved.default_provider().as_deref(), Some("faux"));
+        assert_eq!(saved.default_model().as_deref(), Some("faux-1"));
+        assert!(settings.modified.is_empty());
     }
 
     #[test]
