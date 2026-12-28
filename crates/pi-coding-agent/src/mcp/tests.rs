@@ -5,6 +5,21 @@ use crate::extensions::tests::{session_with, tool_call, tool_results};
 use crate::extensions::ExtensionRunner;
 use pi_ai::providers::faux::FauxResponse;
 
+#[test]
+fn root_uri_round_trip() {
+    let check = |path: &Path| {
+        let uri = root_uri(path).ok().unwrap();
+        let url = reqwest::Url::parse(&uri).unwrap();
+        assert!(url.fragment().is_none() && url.query().is_none(), "{uri}");
+        assert_eq!(url.to_file_path().unwrap(), path);
+    };
+    check(&std::env::temp_dir().join("中文 #100%"));
+    #[cfg(windows)]
+    check(Path::new(r"\\server\share\含 空格#%"));
+    #[cfg(unix)]
+    check(Path::new("/tmp/中文 ?#%"));
+}
+
 fn mock_server() -> Option<String> {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../pi-mcp/tests/fixtures/mock_server.py");

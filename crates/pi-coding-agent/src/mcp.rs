@@ -306,7 +306,7 @@ impl McpExtension {
             o.protocol = p;
         }
         o.roots = Some(vec![Root {
-            uri: format!("file://{}", self.cwd.display()),
+            uri: root_uri(&self.cwd)?,
             name: None,
         }]);
         let client = McpClient::new(o);
@@ -752,6 +752,12 @@ impl McpExtension {
         lines.extend(self.config_errors.iter().cloned());
         lines.join("\n")
     }
+}
+
+fn root_uri(cwd: &Path) -> Result<String, ServerState> {
+    reqwest::Url::from_file_path(cwd)
+        .map(String::from)
+        .map_err(|_| ServerState::Failed("无法将 MCP 工作目录转换为文件 URL".into()))
 }
 
 fn caps_has(caps: &pi_mcp::types::ServerCapabilities, key: &str) -> bool {
