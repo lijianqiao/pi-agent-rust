@@ -985,10 +985,16 @@ impl InteractiveUi {
             SessionEvent::CompactionEnd {
                 result,
                 aborted,
+                will_retry,
                 error_message,
                 ..
             } => {
-                self.clear_loader();
+                let continuing = !aborted && (self.session().is_streaming() || will_retry);
+                if continuing {
+                    self.set_loader("Working... (escape to interrupt)");
+                } else {
+                    self.clear_loader();
+                }
                 if aborted {
                     self.show_status("Compaction cancelled");
                 } else if let Some(e) = error_message {
@@ -997,10 +1003,15 @@ impl InteractiveUi {
                     self.live_compaction_notice_tokens = Some(result.tokens_before);
                     self.render_session(false);
                 }
-                // Prompts typed while compacting go out now.
+                // Prompts typed while compacting go out now (steer if a run continues).
                 for text in std::mem::take(&mut self.compaction_queue) {
                     self.queued.retain(|(q, _)| *q != text);
-                    self.send_prompt(text, vec![]);
+                    if continuing {
+                        self.session().steer(&text, vec![]);
+                        self.queued.push((text, "Steering"));
+                    } else {
+                        self.send_prompt(text, vec![]);
+                    }
                 }
                 self.refresh_pending();
             }

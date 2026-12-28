@@ -7,6 +7,7 @@ use crate::prompt_templates::{load_prompt_templates, LoadPromptTemplatesOptions,
 use crate::session_events::SessionEventBus;
 use crate::session_manager::SessionManager;
 use crate::skills::Skill;
+pub(crate) use run::AutoCompactor;
 use run::RunState;
 mod ext;
 mod tree;
@@ -190,7 +191,7 @@ pub struct AgentSession {
     pub skills: Vec<Skill>,
     pub templates: Vec<PromptTemplate>,
     builtin_tools: Vec<pi_agent::ArcTool>,
-    run: RunState,
+    run: Arc<RunState>,
     pub agent: Agent,
     pub registry: ModelRegistry,
     pub settings: Arc<SharedSettings>,
@@ -211,7 +212,7 @@ impl Drop for AgentSession {
     }
 }
 
-fn refresh_model_section(messages: &mut [AgentMessage], model: &Model) {
+pub(super) fn refresh_model_section(messages: &mut [AgentMessage], model: &Model) {
     if !matches!(messages.first(), Some(AgentMessage::System(_))) {
         return;
     }
@@ -352,6 +353,9 @@ impl AgentSession {
             thinking_budgets: settings.thinking_budgets(),
             ..Default::default()
         };
+        let block_images = settings.block_images();
+        let events = SessionEventBus::default();
+        let run = Arc::new(RunState::default());
         let agent = Agent::new(AgentOptions {
             initial_state: AgentInitialState {
                 system_prompt,
@@ -362,13 +366,28 @@ impl AgentSession {
             },
             hooks: Arc::new(CodingHooks {
                 extensions: extensions.clone(),
-                block_images: settings.block_images(),
+                block_images,
+                compactor: None,
             }),
             stream_options,
             steering_mode: queue_mode(settings.steering_mode()),
             follow_up_mode: queue_mode(settings.follow_up_mode()),
             ..Default::default()
         });
+        let compactor = Arc::new(AutoCompactor {
+            agent: agent.clone(),
+            session_manager: session_manager.clone(),
+            registry: o.registry.clone(),
+            settings: o.settings.clone(),
+            events: events.clone(),
+            run: run.clone(),
+            model: current_model.clone(),
+        });
+        agent.set_hooks(Arc::new(CodingHooks {
+            extensions: extensions.clone(),
+            block_images,
+            compactor: Some(compactor),
+        }));
 
         drop(settings);
         let sm = session_manager.clone();
@@ -383,8 +402,8 @@ impl AgentSession {
             settings: o.settings,
             extensions,
             session_manager,
-            events: SessionEventBus::default(),
-            run: RunState::default(),
+            events,
+            run,
             builtin_tools: tools,
             skills: skills.skills,
             templates: templates.templates,

@@ -71,27 +71,37 @@ pub enum AnyEvent<'a> {
 
 type Listener = Arc<dyn Fn(&SessionEvent) + Send + Sync>;
 
-/// Listener registry for [`SessionEvent`]s.
 #[derive(Default)]
-pub struct SessionEventBus {
+struct SessionEventBusInner {
     next: AtomicU64,
     listeners: Mutex<Vec<(u64, Listener)>>,
 }
 
+/// Listener registry for [`SessionEvent`]s.
+#[derive(Clone, Default)]
+pub struct SessionEventBus {
+    inner: Arc<SessionEventBusInner>,
+}
+
 impl SessionEventBus {
     pub fn subscribe(&self, f: impl Fn(&SessionEvent) + Send + Sync + 'static) -> u64 {
-        let id = self.next.fetch_add(1, Ordering::SeqCst);
-        self.listeners.lock().unwrap().push((id, Arc::new(f)));
+        let id = self.inner.next.fetch_add(1, Ordering::SeqCst);
+        self.inner.listeners.lock().unwrap().push((id, Arc::new(f)));
         id
     }
 
     pub fn unsubscribe(&self, id: u64) {
-        self.listeners.lock().unwrap().retain(|(i, _)| *i != id);
+        self.inner
+            .listeners
+            .lock()
+            .unwrap()
+            .retain(|(i, _)| *i != id);
     }
 
     pub fn emit(&self, event: SessionEvent) {
         // Clone the list first so a listener can subscribe without deadlocking.
         let ls: Vec<Listener> = self
+            .inner
             .listeners
             .lock()
             .unwrap()

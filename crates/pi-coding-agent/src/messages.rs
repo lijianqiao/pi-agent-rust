@@ -100,6 +100,7 @@ pub fn convert_to_llm(messages: &[AgentMessage]) -> Vec<Message> {
 pub struct CodingHooks {
     pub block_images: bool,
     pub extensions: std::sync::Arc<crate::extensions::ExtensionRunner>,
+    pub(crate) compactor: Option<std::sync::Arc<crate::session::AutoCompactor>>,
 }
 
 #[async_trait]
@@ -132,6 +133,21 @@ impl AgentHooks for CodingHooks {
         _: &pi_ai::CancellationToken,
     ) -> Vec<AgentMessage> {
         self.extensions.emit_context(messages).await
+    }
+
+    async fn prepare_next_turn(
+        &self,
+        turn: &pi_agent::AgentTurnContext<'_>,
+    ) -> Option<pi_agent::TurnUpdate> {
+        let compactor = self.compactor.as_ref()?;
+        let messages = compactor.compact_before_next_turn().await?;
+        Some(pi_agent::TurnUpdate {
+            context: Some(pi_agent::AgentContext {
+                messages,
+                tools: turn.context.tools.clone(),
+            }),
+            ..Default::default()
+        })
     }
 
     async fn before_tool_call(

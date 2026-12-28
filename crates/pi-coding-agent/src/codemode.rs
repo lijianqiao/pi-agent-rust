@@ -55,6 +55,7 @@ impl AgentTool for Codemode {
         let hooks = CodingHooks {
             extensions: self.extensions.clone(),
             block_images: session.settings.read().block_images(),
+            compactor: None,
         };
         let result = run(code, tools, hooks, cancel).await?;
         Ok(AgentToolResult::text(result))
@@ -180,6 +181,7 @@ mod tests {
         CodingHooks {
             extensions: ExtensionRunner::empty(),
             block_images: false,
+            compactor: None,
         }
     }
 

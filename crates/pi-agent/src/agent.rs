@@ -283,6 +283,9 @@ impl Agent {
     pub fn set_hooks(&self, hooks: Arc<dyn AgentHooks>) {
         self.inner.settings.lock().unwrap().hooks = hooks;
     }
+    pub fn stream_fn(&self) -> StreamFn {
+        self.inner.settings.lock().unwrap().stream_fn.clone()
+    }
     pub fn set_stream_fn(&self, stream_fn: StreamFn) {
         self.inner.settings.lock().unwrap().stream_fn = stream_fn;
     }
