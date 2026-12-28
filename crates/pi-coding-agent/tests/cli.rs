@@ -613,11 +613,21 @@ fn mcp_default_exposure_invokes_tools_only_through_codemode() {
 fn project_trust_gates_settings_and_resources() {
     let sb = Sandbox::new();
     let dir = sb.work().join(".pi");
-    std::fs::create_dir_all(dir.join("prompts")).unwrap();
-    std::fs::write(dir.join("prompts/project.md"), "loaded").unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("project.md"), "loaded").unwrap();
+    let agent = sb.dir.path().join("agent");
+    std::fs::create_dir_all(&agent).unwrap();
+    std::fs::write(
+        agent.join("settings.json"),
+        json!({"prompts":["global.md"]}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(agent.join("global.md"), "global").unwrap();
+    std::fs::write(sb.work().join("global.md"), "wrong").unwrap();
+    std::fs::write(sb.work().join("project.md"), "wrong").unwrap();
     std::fs::write(
         dir.join("settings.json"),
-        json!({"sessionDir":sb.work().join("redirect"),"defaultProjectTrust":"always"}).to_string(),
+        json!({"sessionDir":sb.work().join("redirect"),"defaultProjectTrust":"always","prompts":["project.md"]}).to_string(),
     )
     .unwrap();
     let check = |extra: &[&str], expected: &str| {
@@ -625,6 +635,9 @@ fn project_trust_gates_settings_and_resources() {
         args.extend_from_slice(extra);
         let o = sb.run(None, &args, None);
         assert_eq!(s(&o.stdout).trim(), expected, "{}", s(&o.stderr));
+        args[3] = "/global";
+        let o = sb.run(None, &args, None);
+        assert_eq!(s(&o.stdout).trim(), "faux: global", "{}", s(&o.stderr));
     };
     check(&[], "faux: /project");
     assert!(!sb.work().join("redirect").exists());

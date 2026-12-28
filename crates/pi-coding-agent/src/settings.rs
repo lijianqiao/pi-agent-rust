@@ -344,6 +344,12 @@ impl SettingsManager {
 
     /// Set `field` (or `field.nested`) in a scope and persist just that change.
     pub fn set(&mut self, scope: Scope, field: &str, nested: Option<&str>, value: Value) {
+        let s = self.stage(scope, field, nested, value);
+        self.remerge();
+        self.save(s);
+    }
+
+    fn stage(&mut self, scope: Scope, field: &str, nested: Option<&str>, value: Value) -> Scope2 {
         let (target, s2) = match scope {
             Scope::Global => (&mut self.global, Scope2::Global),
             Scope::Project => (&mut self.project, Scope2::Project),
@@ -377,8 +383,7 @@ impl SettingsManager {
         } else {
             entry.clear();
         }
-        self.remerge();
-        self.save(s2);
+        s2
     }
 
     fn save(&mut self, s2: Scope2) {
@@ -402,6 +407,8 @@ impl SettingsManager {
         if let Err(e) = persist(&path, &snapshot, &modified) {
             self.errors
                 .push(format!("Failed to save {}: {e}", path.display()));
+        } else {
+            self.modified.remove(&s2);
         }
     }
 
@@ -417,7 +424,7 @@ impl SettingsManager {
         self.get_str(&["defaultModel"])
     }
     pub fn set_default_model_and_provider(&mut self, provider: &str, model: &str) {
-        self.set(Scope::Global, "defaultProvider", None, json!(provider));
+        self.stage(Scope::Global, "defaultProvider", None, json!(provider));
         self.set(Scope::Global, "defaultModel", None, json!(model));
     }
     pub fn default_thinking_level(&self) -> Option<ThinkingLevel> {
@@ -584,17 +591,47 @@ impl SettingsManager {
     pub fn enable_skill_commands(&self) -> bool {
         self.get_bool(&["enableSkillCommands"], true)
     }
+    // 资源列表必须在合并前按各自配置文件定位；内存设置和命令行覆盖没有磁盘基准。
+    fn resource_paths(&self, key: &str) -> Vec<String> {
+        if self.global_path.is_none() || self.overrides.get(key).is_some() {
+            return self.get_strings(key);
+        }
+        let mut paths = Vec::new();
+        for (config, file) in [
+            (&self.global, &self.global_path),
+            (&self.project, &self.project_path),
+        ] {
+            let Some(base) = file.as_deref().and_then(Path::parent) else {
+                continue;
+            };
+            if let Some(items) = config.get(key).and_then(Value::as_array) {
+                for item in items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let path = crate::tools::path_utils::resolve_path(item, base)
+                        .display()
+                        .to_string();
+                    if !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                }
+            }
+        }
+        paths
+    }
     pub fn skill_paths(&self) -> Vec<String> {
-        self.get_strings("skills")
+        self.resource_paths("skills")
     }
     pub fn prompt_template_paths(&self) -> Vec<String> {
-        self.get_strings("prompts")
+        self.resource_paths("prompts")
     }
     pub fn theme_paths(&self) -> Vec<String> {
-        self.get_strings("themes")
+        self.resource_paths("themes")
     }
     pub fn extension_paths(&self) -> Vec<String> {
-        self.get_strings("extensions")
+        self.resource_paths("extensions")
     }
     pub fn packages(&self) -> Vec<Value> {
         self.get(&["packages"])
@@ -796,6 +833,46 @@ mod tests {
             Value::Object(mig),
             json!({"steeringMode": "all", "transport": "websocket", "skills": ["/s"]})
         );
+    }
+
+    #[test]
+    fn resource_paths_follow_settings_files_on_reload() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = root.path().join("agent");
+        std::fs::create_dir_all(&agent).unwrap();
+        let config = json!({"extensions":["entry.js"],"skills":["local"],"themes":["mine.json"]});
+        std::fs::write(agent.join("settings.json"), config.to_string()).unwrap();
+        for project in ["one", "two"] {
+            let cwd = root.path().join(project);
+            let pi = cwd.join(".pi");
+            std::fs::create_dir_all(&pi).unwrap();
+            std::fs::write(pi.join("settings.json"), config.to_string()).unwrap();
+            for trusted in [false, true] {
+                let mut settings = SettingsManager::for_project(&cwd, Some(&agent), trusted);
+                settings.reload();
+                let expected = |name: &str| {
+                    let mut paths = vec![agent.join(name).display().to_string()];
+                    if trusted {
+                        paths.push(pi.join(name).display().to_string());
+                    }
+                    paths
+                };
+                assert_eq!(settings.extension_paths(), expected("entry.js"));
+                assert_eq!(settings.skill_paths(), expected("local"));
+                assert_eq!(settings.theme_paths(), expected("mine.json"));
+            }
+        }
+    }
+
+    #[test]
+    fn interleaved_saves_do_not_replay_old_fields() {
+        let root = tempfile::tempdir().unwrap();
+        let open = || SettingsManager::create(root.path(), Some(root.path()));
+        let (mut a, mut b) = (open(), open());
+        a.set(Scope::Global, "theme", None, json!("dark"));
+        b.set(Scope::Global, "theme", None, json!("light"));
+        a.set(Scope::Global, "retry", Some("enabled"), json!(false));
+        assert_eq!(open().theme().as_deref(), Some("light"));
     }
 
     #[test]
