@@ -292,7 +292,13 @@ mod tests {
         std::fs::write(proj.join("AGENTS.md"), "sub").unwrap();
         std::fs::write(proj.join("CLAUDE.md"), "ignored").unwrap();
         let files = load_project_context_files(&proj, &agent);
-        let contents: Vec<_> = files.iter().map(|f| f.content.as_str()).collect();
+        // 临时目录也可能位于含 AGENTS.md 的工作树内，只比较本用例创建的层。
+        assert_eq!(files.first().unwrap().content, "global");
+        let contents: Vec<_> = files
+            .iter()
+            .filter(|f| Path::new(&f.path).starts_with(root))
+            .map(|f| f.content.as_str())
+            .collect();
         assert_eq!(&contents[..], &["global", "proj", "sub"][..]);
         assert_eq!(
             resolve_prompt_input(Some("literal text"), "x").unwrap(),

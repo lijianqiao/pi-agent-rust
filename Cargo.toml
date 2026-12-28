@@ -5,7 +5,7 @@ members = ["crates/pi-ai", "crates/pi-agent", "crates/pi-tui", "crates/pi-mcp", 
 [workspace.package]
 version = "0.1.7"
 edition = "2021"
-license = "LicenseRef-MITNC-1.0"
+license = "MIT"
 rust-version = "1.89"
 
 [workspace.dependencies]
@@ -28,6 +28,7 @@ regex = "1"
 flate2 = "1.1.11"
 tar = "0.4.47"
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+yaml-rust2 = { version = "0.13.2", default-features = false }
 pi-ai = { path = "crates/pi-ai" }
 pi-agent = { path = "crates/pi-agent" }
 pi-tui = { path = "crates/pi-tui" }

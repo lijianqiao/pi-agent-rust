@@ -634,7 +634,32 @@ impl SettingsManager {
         self.resource_paths("prompts")
     }
     pub fn theme_paths(&self) -> Vec<String> {
-        self.resource_paths("themes")
+        let mut paths = self.resource_paths("themes");
+        if let Some(base) = self.project_path.as_deref().and_then(Path::parent) {
+            let dir = base.join("themes");
+            if dir.is_dir() {
+                let items = self
+                    .project
+                    .get("themes")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut entries = vec![json!("themes")];
+                entries.extend(
+                    items
+                        .into_iter()
+                        .filter(|v| v.as_str().is_some_and(|s| s.starts_with(['+', '-', '!']))),
+                );
+                for path in crate::resource_loader::local_resources(base, "themes", &entries, false)
+                {
+                    let path = path.display().to_string();
+                    if !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                }
+            }
+        }
+        paths
     }
     pub fn extension_paths(&self) -> Vec<String> {
         self.resource_paths("extensions")

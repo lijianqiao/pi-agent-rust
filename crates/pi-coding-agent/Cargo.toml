@@ -39,7 +39,6 @@ dirs = "5"
 clap = { version = "4", features = ["derive"] }
 
 indexmap = "2"
-serde_yaml = "0.9"
 rquickjs = "0.11"
 reqwest.workspace = true
 sha2 = "0.10"
@@ -49,6 +48,7 @@ flate2 = { workspace = true }
 tar = { workspace = true }
 zip = { workspace = true }
 same-file.workspace = true
+yaml-rust2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

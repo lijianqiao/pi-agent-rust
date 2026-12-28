@@ -107,7 +107,7 @@ pi-rs
 
 在终端运行 `pi-rs uninstall`，用方向键或数字选择，再按回车。默认选项 1 仅卸载当前程序，保留配置、凭据和历史会话。选项 2 会先列出将清理的内容。输入 `y` 或 `yes` 并回车才会删除，直接回车或按 Esc 取消。
 
-清理仅限默认 `~/.pi-rs/agent` 下可识别的专属文件、受管包缓存及已标记的更新备份。原版 `~/.pi`、项目 `.pi`、自定义外部目录、手写技能和未知文件会保留。Windows 会在程序退出后尝试删除可执行文件，请按提示检查残留文件。通过 Cargo、Homebrew 或 Scoop 安装的程序请使用原包管理器卸载。
+清理仅限默认 `~/.pi-rs/agent` 下可识别的专属文件、受管包缓存整树目录（包含其中的手工添加或修改文件）及已标记的更新备份。原版 `~/.pi`、项目 `.pi`、自定义外部目录、手写技能和受管缓存之外的未知文件会保留。Windows 会在程序退出后尝试删除可执行文件，请按提示检查残留文件。通过 Cargo、Homebrew 或 Scoop 安装的程序请使用原包管理器卸载。
 
 安装包、更新和卸载耗时较长时，终端会显示单行进度。重定向输出和 CI 模式不显示动态进度。
 
@@ -173,8 +173,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 ## 许可证与致谢
 
-本仓库的 [LICENSE](LICENSE) 采用 **MIT + NO CLAUDE（MITNC-1.0）**，版权所有 © 2026 lijianqiao。该许可证在标准 MIT 条款之外另有限制，使用或分发前请阅读完整条款。
+pi-agent-rust 采用 [MIT 许可证](LICENSE)。版权所有 © 2026 lijianqiao。
 
 - 原版 [pi](https://github.com/badlogic/pi-mono)：MIT，版权所有 © 2026 Earendil Inc.。
-- [内置模型目录](crates/pi-ai/data/) 来自 `@earendil-works/pi-ai@1.10.0`（MIT）。
+- [内置模型目录](crates/pi-ai/data/) 基于 `@earendil-works/pi-ai@1.10.0`（MIT），包含 Anthropic 1.11.0 等上游同步及局部兼容修订（共 44 份目录、43 个聊天提供商）。
 - [HTML 导出模板](crates/pi-coding-agent/assets/export-html/) 来自原版 pi（MIT）。随附库保留各自的许可证声明：highlight.js（BSD-3-Clause）、marked 和 marked-cjk-friendly（MIT）。

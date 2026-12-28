@@ -112,7 +112,7 @@ Use `pi-rs self-update --check --tag <TAG>` to inspect a specific release. Downg
 
 Run `pi-rs uninstall` in a terminal. Choose with the arrow keys or 1/2, then press Enter. Option 1 removes only this executable and keeps settings, credentials, and sessions. Option 2 previews the cleanup. Type `y` or `yes` and press Enter to confirm. Press Enter alone or Esc to cancel at confirmation.
 
-Cleanup covers recognized files in the default `~/.pi-rs/agent`, managed package caches, and marked update backups. It keeps the original `~/.pi`, project `.pi`, external directories, custom skills, and unknown files. Windows schedules removal after exit. Check the displayed path if a file remains. For Cargo, Homebrew, or Scoop installations, use the original package manager.
+Cleanup covers recognized files in the default `~/.pi-rs/agent`, whole managed package cache directories (including manual edits or extra files placed inside those caches), and marked update backups. It keeps the original `~/.pi`, project `.pi`, external directories, custom skills, and unknown files outside managed caches. Windows schedules removal after exit. Check the displayed path if a file remains. For Cargo, Homebrew, or Scoop installations, use the original package manager.
 
 Slow package installs, updates, and uninstalls display a single progress line in interactive terminals. Redirected output and CI runs omit dynamic progress.
 
@@ -178,8 +178,8 @@ For a bug report, include the operating system, terminal, `pi-rs --version`, rep
 
 ## License and attribution
 
-The repository's [LICENSE](LICENSE) is **MIT + NO CLAUDE (MITNC-1.0)**, copyright © 2026 lijianqiao. It includes restrictions beyond the standard MIT license. Read the full terms before using or distributing this work.
+pi-agent-rust is licensed under the [MIT License](LICENSE). Copyright © 2026 lijianqiao.
 
 - Original [pi](https://github.com/badlogic/pi-mono): MIT, copyright © 2026 Earendil Inc.
-- The [built-in model catalog](crates/pi-ai/data/) comes from `@earendil-works/pi-ai@1.10.0` (MIT).
+- The [built-in model catalog](crates/pi-ai/data/) is based on `@earendil-works/pi-ai@1.10.0` (MIT), with subsequent upstream syncs (including Anthropic 1.11.0) and local compatibility updates (44 catalog files, 43 chat providers).
 - The [HTML export template](crates/pi-coding-agent/assets/export-html/) comes from pi (MIT). Its bundled libraries retain their own license notices: highlight.js (BSD-3-Clause), marked and marked-cjk-friendly (MIT).

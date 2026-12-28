@@ -132,7 +132,7 @@ pub const BUILTIN_COMMANDS: &[(&str, &str)] = &[
     ("resume", "Resume another session"),
     (
         "reload",
-        "Reload keybindings, extensions, skills, prompts, themes, and context files",
+        "Reload settings, keybindings, skills, prompts, themes, and context files (restart to reload extensions)",
     ),
     ("quit", "Quit pi-rs"),
 ];
