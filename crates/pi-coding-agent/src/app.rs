@@ -20,7 +20,7 @@ use crate::settings::SettingsManager;
 use crate::settings::SharedSettings;
 use clap::Parser;
 use pi_ai::ThinkingLevel;
-use std::io::{IsTerminal, Read};
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -41,14 +41,14 @@ impl Env {
     }
 }
 
-fn read_piped_stdin(is_tty: bool) -> Option<String> {
+fn read_piped_stdin(is_tty: bool) -> anyhow::Result<Option<String>> {
     if is_tty {
-        return None;
+        return Ok(None);
     }
-    let mut s = String::new();
-    std::io::stdin().read_to_string(&mut s).ok()?;
-    let t = s.trim();
-    (!t.is_empty()).then(|| t.to_string())
+    let bytes =
+        crate::input_limits::read_bytes(std::io::stdin().lock(), crate::input_limits::INPUT_BYTES)?;
+    let t = std::str::from_utf8(&bytes)?.trim();
+    Ok((!t.is_empty()).then(|| t.to_string()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -401,7 +401,13 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
         .unwrap_or(DEFAULT_THINKING_LEVEL);
 
     // --- initial message (stdin + @files + first message) ------------------------
-    let stdin = read_piped_stdin(env.stdin_is_tty || app_mode == AppMode::Rpc);
+    let stdin = match read_piped_stdin(env.stdin_is_tty || app_mode == AppMode::Rpc) {
+        Ok(value) => value,
+        Err(e) => {
+            eprintln!("读取标准输入失败：{e}");
+            return 1;
+        }
+    };
     let files = match process_files(&file_args, &invocation, settings.image_auto_resize()) {
         Ok(f) => f,
         Err(e) => {

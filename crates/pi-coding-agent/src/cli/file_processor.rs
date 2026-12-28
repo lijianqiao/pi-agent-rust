@@ -24,6 +24,7 @@ pub fn process_files(
     cwd: &Path,
     auto_resize: bool,
 ) -> Result<ProcessedFiles, String> {
+    let mut remaining = crate::input_limits::INPUT_BYTES;
     let mut out = ProcessedFiles::default();
     for arg in file_args {
         let resolved = resolve_read_path(arg, cwd);
@@ -34,12 +35,17 @@ pub fn process_files(
         if meta.len() == 0 {
             continue; // empty files are skipped
         }
+        if !meta.is_file() || meta.len() > remaining as u64 {
+            return Err(format!("附件不是普通文件或合计超过 32 MiB：{shown}"));
+        }
+        let bytes = std::fs::File::open(&abs)
+            .and_then(|f| crate::input_limits::read_bytes(f, remaining))
+            .map_err(|e| format!("Error: Could not read file {shown}: {e}"))?;
+        remaining -= bytes.len();
         let mime = detect_supported_image_mime_type_from_file(&abs)
             .ok()
             .flatten();
         if let Some(mime) = mime {
-            let bytes = std::fs::read(&abs)
-                .map_err(|e| format!("Error: Could not read file {shown}: {e}"))?;
             match prepare(&bytes, mime, auto_resize) {
                 Err(message) => {
                     out.text
@@ -57,9 +63,7 @@ pub fn process_files(
                 }
             }
         } else {
-            let content = std::fs::read(&abs)
-                .map_err(|e| format!("Error: Could not read file {shown}: {e}"))?;
-            let content = String::from_utf8_lossy(&content);
+            let content = String::from_utf8_lossy(&bytes);
             out.text.push_str(&format!(
                 "<file name=\"{shown}\">\n{}\n</file>\n",
                 strip_bom(&content)
@@ -72,6 +76,14 @@ pub fn process_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_attachments_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = std::fs::File::create(dir.path().join("large.txt")).unwrap();
+        file.set_len(32 * 1024 * 1024 + 1).unwrap();
+        assert!(process_files(&["large.txt".into()], dir.path(), false).is_err());
+    }
 
     #[test]
     fn image_file_respects_resize_setting() {

@@ -11,6 +11,7 @@ pub mod export_html;
 pub mod extensions;
 pub mod frontmatter;
 pub mod image;
+mod input_limits;
 mod keybindings;
 pub mod mcp;
 pub mod messages;

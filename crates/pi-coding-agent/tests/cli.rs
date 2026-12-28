@@ -357,6 +357,29 @@ impl RpcClient {
 }
 
 #[test]
+fn invalid_rpc_fields_are_rejected_before_dispatch() {
+    let sb = Sandbox::new();
+    let mut rpc = RpcClient::start(&sb, json!([]), &[]);
+    for cmd in [
+        json!({"type":"set_auto_retry","enabled":"false"}),
+        json!({"type":"set_auto_compaction"}),
+        json!({"type":"set_follow_up_mode","mode":"bad"}),
+        json!({"type":"prompt","images":[]}),
+        json!({"type":"steer","message":"x","images":[{"type":"image","data":"?","mimeType":"image/png"}]}),
+        json!({"type":"bash","command":7}),
+    ] {
+        let r = rpc.call("bad", cmd);
+        assert_eq!(r["success"], false, "{r}");
+    }
+    assert_eq!(
+        rpc.call("live", json!({"type":"get_state"}))["success"],
+        true
+    );
+    drop(rpc.stdin.take());
+    assert!(rpc.child.wait().unwrap().success());
+}
+
+#[test]
 fn rpc_settings_do_not_overwrite_global_defaults() {
     let sb = Sandbox::new();
     let file = sb.dir.path().join("agent/settings.json");

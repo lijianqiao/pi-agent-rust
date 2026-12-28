@@ -10,12 +10,13 @@
 
 use super::json_event::to_json_event;
 pub use super::runtime::SessionRuntime as RpcRuntime;
+use crate::input_limits::{read_line, PROTOCOL_BYTES};
 use crate::session::{AgentSession, SessionOptions, StreamingBehavior};
 use pi_ai::{ImageContent, ThinkingLevel};
 use serde_json::{json, Value};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
-use tokio::io::AsyncBufReadExt;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Write one JSON line to stdout.
 fn output(v: &Value) {
@@ -44,10 +45,84 @@ fn error(id: &Option<Value>, command: &str, message: &str) -> Value {
     v
 }
 
-fn images(v: &Value) -> Vec<ImageContent> {
-    v.get("images")
-        .and_then(|i| serde_json::from_value(i.clone()).ok())
-        .unwrap_or_default()
+fn validate(cmd: &Value) -> Result<Vec<ImageContent>, String> {
+    use base64::Engine;
+    let ty = str_field(cmd, "type").ok_or("缺少命令类型")?;
+    let required = |k: &str| str_field(cmd, k).ok_or_else(|| format!("{k} 必须为字符串"));
+    match ty {
+        "prompt" | "steer" | "follow_up" => {
+            required("message")?;
+            if cmd.get("streamingBehavior").is_some()
+                && !matches!(
+                    str_field(cmd, "streamingBehavior"),
+                    Some("steer" | "followUp")
+                )
+            {
+                return Err("streamingBehavior 无效".into());
+            }
+            if let Some(images) = cmd.get("images") {
+                let items = images.as_array().ok_or("images 必须为数组")?;
+                if items.len() > 16 {
+                    return Err("每条命令最多 16 张图片".into());
+                }
+                let mut result = vec![];
+                for item in items {
+                    if item.get("type").is_some_and(|v| v != "image") {
+                        return Err("图片类型无效".into());
+                    }
+                    let img: ImageContent =
+                        serde_json::from_value(item.clone()).map_err(|_| "图片字段无效")?;
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(&img.data)
+                        .map_err(|_| "图片 Base64 无效")?;
+                    if crate::tools::mime::detect_supported_image_mime_type(&bytes)
+                        != Some(img.mime_type.as_str())
+                    {
+                        return Err("图片格式与 MIME 类型不符".into());
+                    }
+                    result.push(img);
+                }
+                return Ok(result);
+            }
+        }
+        "set_auto_retry" | "set_auto_compaction" => {
+            cmd["enabled"].as_bool().ok_or("enabled 必须为布尔值")?;
+        }
+        "set_steering_mode" | "set_follow_up_mode" => {
+            if !matches!(required("mode")?, "all" | "one-at-a-time") {
+                return Err("队列模式无效".into());
+            }
+        }
+        "set_model" => {
+            required("provider")?;
+            required("modelId")?;
+        }
+        "bash" => {
+            required("command")?;
+            if cmd
+                .get("excludeFromContext")
+                .is_some_and(|v| !v.is_boolean())
+            {
+                return Err("excludeFromContext 必须为布尔值".into());
+            }
+        }
+        "switch_session" => {
+            required("sessionPath")?;
+        }
+        "fork" => {
+            required("entryId")?;
+        }
+        "set_session_name" => {
+            required("name")?;
+        }
+        _ => {}
+    }
+    for key in ["parentSession", "outputPath", "since", "customInstructions"] {
+        if cmd.get(key).is_some() {
+            required(key)?;
+        }
+    }
+    Ok(vec![])
 }
 
 fn str_field<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
@@ -55,7 +130,12 @@ fn str_field<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
 }
 
 /// Handle one command. `None` when the response is sent later (prompt).
-async fn handle_command(rt: &Arc<RpcRuntime>, cmd: &Value) -> Result<Option<Value>, String> {
+async fn handle_command(
+    rt: &Arc<RpcRuntime>,
+    cmd: &Value,
+    permit: Option<OwnedSemaphorePermit>,
+) -> Result<Option<Value>, String> {
+    let imgs = validate(cmd)?;
     let id = cmd.get("id").cloned();
     let ty = str_field(cmd, "type").unwrap_or("");
     let s = rt.session();
@@ -68,10 +148,10 @@ async fn handle_command(rt: &Arc<RpcRuntime>, cmd: &Value) -> Result<Option<Valu
                 Some("followUp") => Some(StreamingBehavior::FollowUp),
                 _ => None,
             };
-            let imgs = images(cmd);
             // The run continues in the background; the response goes out once the prompt
             // is accepted, and errors before that become the response.
             tokio::spawn(async move {
+                let _permit = permit;
                 let accepted = Arc::new(Mutex::new(false));
                 let acc = accepted.clone();
                 let id2 = id.clone();
@@ -90,11 +170,11 @@ async fn handle_command(rt: &Arc<RpcRuntime>, cmd: &Value) -> Result<Option<Valu
             Ok(None)
         }
         "steer" => {
-            let d = s.steer(str_field(cmd, "message").unwrap_or_default(), images(cmd));
+            let d = s.steer(str_field(cmd, "message").unwrap_or_default(), imgs);
             ok(Some(json!({ "disposition": d })))
         }
         "follow_up" => {
-            let d = s.follow_up(str_field(cmd, "message").unwrap_or_default(), images(cmd));
+            let d = s.follow_up(str_field(cmd, "message").unwrap_or_default(), imgs);
             ok(Some(json!({ "disposition": d })))
         }
         "abort" => {
@@ -275,6 +355,8 @@ async fn handle_command(rt: &Arc<RpcRuntime>, cmd: &Value) -> Result<Option<Valu
                     None => return Ok(Some(error(&id, ty, &format!("Entry not found: {since}")))),
                 }
             }
+            let start = sm.entries().len() - entries.len();
+            let entries = sm.wire_entries().skip(start).collect::<Vec<_>>();
             ok(Some(json!({ "entries": entries, "leafId": sm.leaf_id() })))
         }
         "get_tree" => {
@@ -332,17 +414,23 @@ pub async fn run_rpc_mode(template: SessionOptions, session: AgentSession) -> i3
         (a, b)
     });
     rt.session().start_extensions("startup").await;
-    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let mut input = tokio::io::BufReader::new(tokio::io::stdin());
+    let tasks = Arc::new(Semaphore::new(8));
+    let mut code = 0;
     loop {
-        let line = match lines.next_line().await {
+        let line = match read_line(&mut input, PROTOCOL_BYTES).await {
             Ok(Some(l)) => l,
-            Ok(None) | Err(_) => break,
+            Ok(None) => break,
+            Err(e) => {
+                output(&error(&None, "read", &e.to_string()));
+                code = 1;
+                break;
+            }
         };
-        let line = line.strip_suffix('\r').unwrap_or(&line);
-        if line.trim().is_empty() {
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let cmd: Value = match serde_json::from_str(line) {
+        let cmd: Value = match serde_json::from_slice(&line) {
             Ok(v) => v,
             Err(e) => {
                 output(&error(
@@ -370,8 +458,17 @@ pub async fn run_rpc_mode(template: SessionOptions, session: AgentSession) -> i3
         let rt2 = rt.clone();
         // Long commands (compact, bash) run concurrently so `abort` and queries still work.
         let concurrent = matches!(ty.as_str(), "compact" | "bash");
+        let permit = if concurrent || ty == "prompt" {
+            let Ok(guard) = tasks.clone().try_acquire_owned() else {
+                output(&error(&id, &ty, "并发任务已达上限"));
+                continue;
+            };
+            Some(guard)
+        } else {
+            None
+        };
         let fut = async move {
-            match handle_command(&rt2, &cmd).await {
+            match handle_command(&rt2, &cmd, permit).await {
                 Ok(Some(resp)) => output(&resp),
                 Ok(None) => {}
                 Err(e) => output(&error(&id, &ty, &e)),
@@ -388,5 +485,5 @@ pub async fn run_rpc_mode(template: SessionOptions, session: AgentSession) -> i3
     s.abort();
     s.abort_bash();
     s.extensions.shutdown().await;
-    0
+    code
 }

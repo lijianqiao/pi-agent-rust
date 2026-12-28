@@ -13,7 +13,7 @@
 //! notifications `pi/toolUpdate {toolCallId, partial}`, `pi/subscribe {events}`,
 //! `pi/toolsChanged {tools}`, `pi/commandsChanged {commands}`, `pi/error {event, error}`.
 //!
-//! stderr is the extension's log: printed outside the TUI, dropped inside it.
+//! 扩展的非协议输出不能直接进入终端或持久化记录。
 
 use super::{Extension, ExtensionManifest, HostHandle};
 use async_trait::async_trait;
@@ -25,7 +25,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -96,14 +96,8 @@ impl ProcessExtension {
             child: Mutex::new(Some(child)),
         });
 
-        // stderr: the extension's log.
-        let host = ext.host.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let h = host.read().unwrap().clone();
-                h.log(&line);
-            }
+            let _ = tokio::io::copy(&mut { stderr }, &mut tokio::io::sink()).await;
         });
 
         // stdout: responses, requests and notifications from the extension.
@@ -115,11 +109,12 @@ impl ProcessExtension {
             spec.path.clone(),
         );
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let Ok(msg) = serde_json::from_str::<Value>(&line) else {
-                    // Not protocol: something the extension printed by mistake.
-                    host.read().unwrap().clone().log(&line);
+            let mut lines = BufReader::new(stdout);
+            while let Ok(Some(line)) =
+                crate::input_limits::read_line(&mut lines, crate::input_limits::PROTOCOL_BYTES)
+                    .await
+            {
+                let Ok(msg) = serde_json::from_slice::<Value>(&line) else {
                     continue;
                 };
                 let method = msg["method"].as_str().map(str::to_string);
