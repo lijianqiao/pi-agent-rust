@@ -6,6 +6,107 @@ use crate::tools::path_utils::resolve_path;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+/// 每个配置层独立筛选。过滤表达式不是文件名，尤其不能把它当作可执行扩展。
+pub(crate) fn local_resources(
+    base: &Path,
+    kind: &str,
+    entries: &[serde_json::Value],
+    discover_extensions: bool,
+) -> Vec<PathBuf> {
+    use crate::extensions::loader;
+    let mut plain = vec![];
+    let (mut include, mut exclude) = (vec![], vec![]);
+    let (mut force, mut deny) = (HashSet::new(), HashSet::new());
+    for value in entries
+        .iter()
+        .filter_map(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+    {
+        if let Some(s) = value.strip_prefix('+') {
+            force.insert(resolve_path(s, base));
+            continue;
+        }
+        if let Some(s) = value.strip_prefix('-') {
+            deny.insert(resolve_path(s, base));
+            continue;
+        }
+        let (patterns, pattern) = if let Some(s) = value.strip_prefix('!') {
+            (&mut exclude, s)
+        } else if value.contains(['*', '?']) {
+            (&mut include, value)
+        } else {
+            plain.push(resolve_path(value, base));
+            continue;
+        };
+        let Ok(glob) = globset::GlobBuilder::new(&pattern.replace('\\', "/"))
+            .literal_separator(true)
+            .build()
+        else {
+            eprintln!("资源过滤表达式无效，已跳过该层 {kind}");
+            return vec![];
+        };
+        patterns.push(glob.compile_matcher());
+    }
+    let filtered =
+        !include.is_empty() || !exclude.is_empty() || !force.is_empty() || !deny.is_empty();
+    let mut files = vec![];
+    for path in plain {
+        if !filtered || !path.is_dir() {
+            files.push(path);
+            continue;
+        }
+        match kind {
+            "extensions" => files.extend(
+                loader::resolve_extension_entries(&path)
+                    .unwrap_or_else(|| loader::discover_extensions_in_dir(&path)),
+            ),
+            "skills" => files.extend(
+                crate::skills::load_skills_from_dir(&path, "path")
+                    .skills
+                    .into_iter()
+                    .map(|s| s.file_path),
+            ),
+            _ => {
+                let ext = if kind == "themes" { "json" } else { "md" };
+                files.extend(
+                    std::fs::read_dir(path)
+                        .into_iter()
+                        .flatten()
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_file() && p.extension().is_some_and(|s| s == ext)),
+                );
+            }
+        }
+    }
+    let enabled = |path: &Path, auto: bool| {
+        let parent = path.parent().filter(|_| path.ends_with("SKILL.md"));
+        let exact =
+            |set: &HashSet<PathBuf>| set.contains(path) || parent.is_some_and(|p| set.contains(p));
+        let matches = |patterns: &[globset::GlobMatcher]| {
+            std::iter::once(path).chain(parent).any(|p| {
+                patterns.iter().any(|g| {
+                    g.is_match(p)
+                        || p.strip_prefix(base).is_ok_and(|rel| g.is_match(rel))
+                        || p.file_name().is_some_and(|name| g.is_match(name))
+                })
+            })
+        };
+        !exact(&deny)
+            && (exact(&force)
+                || ((auto || include.is_empty() || matches(&include)) && !matches(&exclude)))
+    };
+    files.retain(|p| enabled(p, false));
+    if discover_extensions {
+        files.extend(
+            loader::discover_extensions_in_dir(&base.join("extensions"))
+                .into_iter()
+                .filter(|p| enabled(p, true)),
+        );
+    }
+    files
+}
+
 const CONTEXT_CANDIDATES: &[&str] = &[
     "AGENTS.override.md",
     "AGENTS.md",

@@ -540,7 +540,7 @@ impl ResourcePolicy {
             let configured = if self.no_extensions {
                 vec![]
             } else {
-                settings.extension_paths()
+                settings.discover_extensions()
             };
             (
                 configured,
@@ -563,7 +563,8 @@ impl ResourcePolicy {
             cwd,
             agent_dir,
             configured,
-            discover: !self.no_extensions,
+            // 自动发现已按配置来源执行；这里仅合并包和显式 CLI 并按真实路径去重。
+            discover: false,
             project_trusted: trusted,
         });
         let (mut exts, errors) =

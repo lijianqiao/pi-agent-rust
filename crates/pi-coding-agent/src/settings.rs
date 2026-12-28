@@ -594,29 +594,34 @@ impl SettingsManager {
     }
     // 资源列表必须在合并前按各自配置文件定位；内存设置和命令行覆盖没有磁盘基准。
     fn resource_paths(&self, key: &str) -> Vec<String> {
+        self.resolve_resources(key, false)
+    }
+    pub(crate) fn discover_extensions(&self) -> Vec<String> {
+        self.resolve_resources("extensions", true)
+    }
+    fn resolve_resources(&self, key: &str, discover_extensions: bool) -> Vec<String> {
         if self.global_path.is_none() || self.overrides.get(key).is_some() {
             return self.get_strings(key);
         }
         let mut paths = Vec::new();
         for (config, file) in [
-            (&self.global, &self.global_path),
             (&self.project, &self.project_path),
+            (&self.global, &self.global_path),
         ] {
             let Some(base) = file.as_deref().and_then(Path::parent) else {
                 continue;
             };
-            if let Some(items) = config.get(key).and_then(Value::as_array) {
-                for item in items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    let path = crate::tools::path_utils::resolve_path(item, base)
-                        .display()
-                        .to_string();
-                    if !paths.contains(&path) {
-                        paths.push(path);
-                    }
+            let items = config
+                .get(key)
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            for path in
+                crate::resource_loader::local_resources(base, key, items, discover_extensions)
+            {
+                let path = path.display().to_string();
+                if !paths.contains(&path) {
+                    paths.push(path);
                 }
             }
         }
@@ -837,6 +842,26 @@ mod tests {
     }
 
     #[test]
+    fn filters_are_not_extension_executables() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::create_dir_all(root.join("plugins")).unwrap();
+        for name in ["one.js", "two.js", "three.js"] {
+            std::fs::write(root.join("plugins").join(name), b"").unwrap();
+        }
+        std::fs::create_dir_all(root.join("extensions")).unwrap();
+        std::fs::write(root.join("extensions/skip.js"), b"").unwrap();
+        let config = json!({"extensions":["plugins","!*.js","+plugins/one.js","+plugins/two.js","-plugins/two.js"]});
+        std::fs::write(root.join("settings.json"), config.to_string()).unwrap();
+        let settings = SettingsManager::for_project(root, Some(root), false);
+        assert_eq!(
+            settings.extension_paths(),
+            [root.join("plugins").join("one.js").display().to_string()]
+        );
+        assert_eq!(settings.discover_extensions(), settings.extension_paths());
+    }
+
+    #[test]
     fn resource_paths_follow_settings_files_on_reload() {
         let root = tempfile::tempdir().unwrap();
         let agent = root.path().join("agent");
@@ -852,10 +877,11 @@ mod tests {
                 let mut settings = SettingsManager::for_project(&cwd, Some(&agent), trusted);
                 settings.reload();
                 let expected = |name: &str| {
-                    let mut paths = vec![agent.join(name).display().to_string()];
+                    let mut paths = vec![];
                     if trusted {
                         paths.push(pi.join(name).display().to_string());
                     }
+                    paths.push(agent.join(name).display().to_string());
                     paths
                 };
                 assert_eq!(settings.extension_paths(), expected("entry.js"));
