@@ -3092,7 +3092,7 @@ mod tests {
             ui.start(InteractiveOptions::default()).unwrap();
             type_line(&term, "first question");
             step_until(&mut ui, &term, |s| s.contains("faux: first question"));
-            step_until(&mut ui, &term, |_| false || true);
+            step_until(&mut ui, &term, |_| true);
             while !ui.is_idle() {
                 ui.step(Duration::from_millis(5));
             }

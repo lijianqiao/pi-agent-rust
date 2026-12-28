@@ -999,7 +999,7 @@ impl AutocompleteProvider for CombinedAutocompleteProvider {
         let current_line = line_at(lines, cursor_line);
         let text_before = &current_line[..clamp_to_boundary(current_line, cursor_col)];
         let trimmed = text_before.trim();
-        !(trimmed.starts_with('/') && !trimmed.contains(' '))
+        !trimmed.starts_with('/') || trimmed.contains(' ')
     }
 }
 

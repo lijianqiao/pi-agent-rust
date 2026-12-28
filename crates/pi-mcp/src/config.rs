@@ -485,7 +485,7 @@ fn validate_oauth(value: Option<&Value>) -> Result<(), String> {
         return Err("oauth.scope must be a string".into());
     }
     if let Some(n) = o.get("clientName") {
-        if !n.as_str().is_some_and(|s| !s.trim().is_empty()) {
+        if n.as_str().is_none_or(|s| s.trim().is_empty()) {
             return Err("oauth.clientName must be a non-empty string".into());
         }
     }
