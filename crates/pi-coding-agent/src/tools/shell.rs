@@ -87,6 +87,48 @@ pub fn sanitize_binary_output(s: &str) -> String {
         .collect()
 }
 
+/// Windows 的进程树不能在父进程退出后再按 PID 查找；启动后立即登记到独立作业。
+#[cfg(windows)]
+pub(crate) struct ShellJob(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+impl ShellJob {
+    pub fn attach(child: &tokio::process::Child) -> std::io::Result<Self> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateJobObjectW(attrs: *const std::ffi::c_void, name: *const u16) -> RawHandle;
+            fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
+        }
+        let process = child
+            .raw_handle()
+            .ok_or_else(|| std::io::Error::other("子进程没有有效句柄"))?;
+        // SAFETY: 使用默认安全属性和匿名作业。成功返回的句柄由 OwnedHandle 独占。
+        let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if raw.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: raw 已验证非空，child 和作业句柄在登记期间均存活。
+        let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(job))
+    }
+    pub fn terminate(&self) -> std::io::Result<()> {
+        use std::os::windows::io::{AsRawHandle, RawHandle};
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn TerminateJobObject(job: RawHandle, code: u32) -> i32;
+        }
+        // SAFETY: 仅终止本次启动创建并持有的作业，句柄在调用期间不释放。
+        if unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
 /// Kill a detached child's whole process group with SIGKILL (falls back to the pid).
 pub fn kill_process_tree(pid: u32) {
     #[cfg(unix)]

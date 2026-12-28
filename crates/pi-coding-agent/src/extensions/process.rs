@@ -32,6 +32,15 @@ use tokio_util::sync::CancellationToken;
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
+// 调用方取消 future 时也要注销请求，不能依赖对端最终回复。
+struct PendingCall<'a>(&'a Pending, u64);
+
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
+}
+
 /// How to start an extension process.
 pub struct ProcessSpec {
     /// Shown in errors and used as the extension's identity.
@@ -110,6 +119,7 @@ impl ProcessExtension {
         );
         tokio::spawn(async move {
             let mut lines = BufReader::new(stdout);
+            let mut requests = tokio::task::JoinSet::new();
             while let Ok(Some(line)) =
                 crate::input_limits::read_line(&mut lines, crate::input_limits::PROTOCOL_BYTES)
                     .await
@@ -135,10 +145,15 @@ impl ProcessExtension {
                     // A request from the extension: answer it without blocking the reader
                     // (the answer may need another round trip, e.g. a UI dialog).
                     (Some(method), Some(id)) => {
+                        while requests.try_join_next().is_some() {}
+                        // 不阻塞响应读取。超出预算时关闭协议管道并取消全部宿主请求。
+                        if requests.len() >= 32 {
+                            break;
+                        }
                         let h = host.read().unwrap().clone();
                         let stdin = stdin.clone();
                         let params = msg.get("params").cloned().unwrap_or(Value::Null);
-                        tokio::spawn(async move {
+                        requests.spawn(async move {
                             let reply = match h.request(&method, params).await {
                                 Ok(v) => json!({"jsonrpc": "2.0", "id": id, "result": v}),
                                 Err(e) => {
@@ -182,7 +197,7 @@ impl ProcessExtension {
                             "pi/error" => h.report_error(
                                 &path,
                                 p["event"].as_str().unwrap_or("unknown"),
-                                p["error"].as_str().unwrap_or("unknown error"),
+                                "扩展报告错误，已隐藏外部诊断内容",
                             ),
                             _ => {}
                         }
@@ -215,25 +230,22 @@ impl ProcessExtension {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
+        let _pending = PendingCall(&self.pending, id);
         let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        if let Err(e) = write_line(&self.stdin, &req).await {
-            self.pending.lock().unwrap().remove(&id);
-            anyhow::bail!("Extension process is not running: {e}");
-        }
-        let r = match timeout {
-            Some(t) => match tokio::time::timeout(t, rx).await {
-                Ok(r) => r,
-                Err(_) => {
-                    self.pending.lock().unwrap().remove(&id);
-                    anyhow::bail!("Extension did not answer {method} in time");
-                }
-            },
-            None => rx.await,
+        // 初始化与关闭的期限包含等待写锁和写管道，子进程可能已停止读取。
+        let exchange = async {
+            write_line(&self.stdin, &req)
+                .await
+                .map_err(|e| anyhow::anyhow!("Extension process is not running: {e}"))?;
+            rx.await
+                .map_err(|_| anyhow::anyhow!("Extension process exited"))?
+                .map_err(|_| anyhow::anyhow!("扩展请求 {method} 失败"))
         };
-        match r {
-            Ok(Ok(v)) => Ok(v),
-            Ok(Err(e)) => Err(anyhow::anyhow!(e)),
-            Err(_) => Err(anyhow::anyhow!("Extension process exited")),
+        match timeout {
+            Some(t) => tokio::time::timeout(t, exchange)
+                .await
+                .map_err(|_| anyhow::anyhow!("Extension did not answer {method} in time"))?,
+            None => exchange.await,
         }
     }
 
@@ -316,7 +328,7 @@ impl Extension for ProcessExtension {
             .await;
         let child = self.child.lock().unwrap().take();
         if let Some(mut c) = child {
-            let _ = c.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), c.kill()).await;
         }
     }
 }

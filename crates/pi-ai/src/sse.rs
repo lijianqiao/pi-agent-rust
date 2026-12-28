@@ -10,12 +10,16 @@ pub struct SseEvent {
     pub id: Option<String>,
 }
 
+const MAX_LINE: usize = 4 * 1024 * 1024;
+const MAX_EVENT: usize = 8 * 1024 * 1024;
+
 /// Incremental SSE parser. Feed bytes, get complete events.
 #[derive(Default)]
 pub struct SseParser {
     buf: Vec<u8>,
     current: SseEvent,
     has_data: bool,
+    failed: bool,
 }
 
 impl SseParser {
@@ -25,8 +29,15 @@ impl SseParser {
 
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<SseEvent> {
         let mut out = vec![];
+        if self.failed {
+            return out;
+        }
         let mut tail = chunk;
         while let Some(pos) = tail.iter().position(|&b| b == b'\n') {
+            if self.buf.len().saturating_add(pos) > MAX_LINE {
+                self.failed = true;
+                return out;
+            }
             let line = &tail[..pos];
             tail = &tail[pos + 1..];
             if self.buf.is_empty() {
@@ -47,9 +58,20 @@ impl SseParser {
                 }
                 self.buf = buf;
             }
+            if self.failed {
+                return out;
+            }
+        }
+        if self.buf.len().saturating_add(tail.len()) > MAX_LINE {
+            self.failed = true;
+            return out;
         }
         self.buf.extend_from_slice(tail);
         out
+    }
+
+    pub fn exceeded_limit(&self) -> bool {
+        self.failed
     }
 
     /// Flush a trailing event without a final blank line.
@@ -66,6 +88,9 @@ impl SseParser {
     }
 
     fn line(&mut self, line: &str, out: &mut Vec<SseEvent>) {
+        if self.failed {
+            return;
+        }
         if line.is_empty() {
             if self.has_data || self.current.event.is_some() {
                 out.push(std::mem::take(&mut self.current));
@@ -83,6 +108,19 @@ impl SseParser {
             }
             None => (line, ""),
         };
+        let size = self.current.data.len()
+            + self.current.event.as_ref().map_or(0, String::len)
+            + self.current.id.as_ref().map_or(0, String::len);
+        let next = match field {
+            "data" => size + value.len() + usize::from(self.has_data),
+            "event" => size - self.current.event.as_ref().map_or(0, String::len) + value.len(),
+            "id" => size - self.current.id.as_ref().map_or(0, String::len) + value.len(),
+            _ => return,
+        };
+        if next > MAX_EVENT {
+            self.failed = true;
+            return;
+        }
         match field {
             "event" => self.current.event = Some(value.to_string()),
             "data" => {
@@ -104,9 +142,23 @@ where
     S: Stream<Item = Result<Bytes, E>> + Unpin,
     E: std::fmt::Display,
 {
+    // 即使传输层一次给出大量短事件，也只解析一小段后让消费者排空。
+    let body = body.flat_map(|item| {
+        let mut item = Some(item);
+        futures::stream::iter(std::iter::from_fn(move || match item.take()? {
+            Ok(mut b) => {
+                let part = b.split_to(b.len().min(65536));
+                if !b.is_empty() {
+                    item = Some(Ok(b));
+                }
+                Some(Ok(part))
+            }
+            Err(e) => Some(Err(e)),
+        }))
+    });
     futures::stream::unfold(
         (
-            body,
+            Box::pin(body),
             SseParser::new(),
             std::collections::VecDeque::new(),
             false,
@@ -116,14 +168,20 @@ where
                 if let Some(ev) = queue.pop_front() {
                     return Some((Ok(ev), (body, parser, queue, done)));
                 }
+                if parser.exceeded_limit() {
+                    return Some((
+                        Err("SSE 行或事件超出输入预算".into()),
+                        (body, SseParser::new(), queue, true),
+                    ));
+                }
                 if done {
                     return None;
                 }
                 match body.next().await {
                     Some(Ok(chunk)) => queue.extend(parser.feed(&chunk)),
-                    Some(Err(e)) => {
+                    Some(Err(_)) => {
                         done = true;
-                        return Some((Err(e.to_string()), (body, parser, queue, done)));
+                        return Some((Err("SSE 响应读取失败".into()), (body, parser, queue, done)));
                     }
                     None => {
                         done = true;
@@ -174,6 +232,24 @@ mod tests {
         whole.feed(&vec![b'x'; 262144]);
         whole.feed(b"\n");
         assert!(whole.buf.capacity() <= 65536);
+    }
+
+    #[tokio::test]
+    async fn oversized_fragment_and_multi_line_event_are_terminal() {
+        for chunk in [
+            vec![b'x'; 4 * 1024 * 1024 + 1],
+            [b"data: ".as_slice(), &vec![b'x'; 1024 * 1024], b"\n"]
+                .concat()
+                .repeat(9),
+        ] {
+            let body = futures::stream::iter([
+                Ok::<_, String>(Bytes::from(chunk)),
+                Ok(Bytes::from_static(b"\n\ndata: ignored\n\n")),
+            ]);
+            let mut events = Box::pin(sse_stream(body));
+            assert!(events.next().await.unwrap().is_err());
+            assert!(events.next().await.is_none());
+        }
     }
 
     #[test]

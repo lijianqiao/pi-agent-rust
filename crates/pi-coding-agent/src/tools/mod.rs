@@ -23,6 +23,7 @@ pub mod path_utils;
 pub mod read;
 pub mod shell;
 mod staged_write;
+pub(crate) use staged_write::replace as replace_file;
 pub mod truncate;
 pub mod write;
 

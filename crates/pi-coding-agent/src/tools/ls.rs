@@ -74,27 +74,34 @@ impl AgentTool for LsTool {
         if !dir.is_dir() {
             anyhow::bail!("Not a directory: {}", dir.display());
         }
-        let mut entries: Vec<String> = std::fs::read_dir(&dir)
-            .map_err(|e| anyhow::anyhow!("Cannot read directory: {e}"))?
-            .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
-            .collect();
-        entries.sort_by(|a, b| {
-            a.to_lowercase()
-                .cmp(&b.to_lowercase())
-                .then_with(|| a.cmp(b))
-        });
-        let mut results = vec![];
-        let mut limit_reached = false;
-        for e in entries {
-            if results.len() >= limit {
-                limit_reached = true;
-                break;
+        // 每个文件名至少一个字节；超出输出预算后无需保留后续排序项。
+        let (results, limit_reached) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let keep = limit.min(DEFAULT_MAX_BYTES + 1);
+            let mut heap = std::collections::BinaryHeap::new();
+            let mut count = 0usize;
+            for item in std::fs::read_dir(&dir)
+                .map_err(|e| anyhow::anyhow!("Cannot read directory: {e}"))?
+            {
+                anyhow::ensure!(!cancel.is_cancelled(), "Operation aborted");
+                let item = item?;
+                let name = item.file_name().to_string_lossy().into_owned();
+                let Ok(meta) = std::fs::metadata(item.path()) else {
+                    continue;
+                };
+                count += 1;
+                heap.push((name.to_lowercase(), name, meta.is_dir()));
+                if heap.len() > keep {
+                    heap.pop();
+                }
             }
-            let Ok(meta) = std::fs::metadata(dir.join(&e)) else {
-                continue;
-            };
-            results.push(if meta.is_dir() { format!("{e}/") } else { e });
-        }
+            let results: Vec<_> = heap
+                .into_sorted_vec()
+                .into_iter()
+                .map(|(_, name, is_dir)| if is_dir { format!("{name}/") } else { name })
+                .collect();
+            Ok((results, count > limit))
+        })
+        .await??;
         if results.is_empty() {
             return Ok(AgentToolResult::text("(empty directory)").with_details(Value::Null));
         }
@@ -111,7 +118,7 @@ impl AgentTool for LsTool {
         if limit_reached {
             notices.push(format!(
                 "{limit} entries limit reached. Use limit={} for more",
-                limit * 2
+                limit.saturating_mul(2)
             ));
             details.insert("entryLimitReached".into(), json!(limit));
         }

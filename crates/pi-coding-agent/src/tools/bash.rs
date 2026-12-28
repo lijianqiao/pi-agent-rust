@@ -5,7 +5,7 @@
 //! throttled partial updates, and supports timeout (seconds) and abort (kills the group).
 
 use super::output::{OutputAccumulator, OutputFileResult, OutputSnapshot};
-use super::shell::{get_shell_config, get_shell_env, kill_process_tree};
+use super::shell::{get_shell_config, get_shell_env};
 use super::truncate::{format_size, TruncatedBy, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES};
 use async_trait::async_trait;
 use pi_agent::{AgentTool, AgentToolResult, ToolUpdateFn};
@@ -130,7 +130,26 @@ pub async fn exec_shell(
     let mut child = cmd.spawn()?;
     let started = tokio::time::Instant::now();
     let deadline = timeout_ms.map(|ms| started + Duration::from_millis(ms as u64));
+    #[cfg(windows)]
+    let job = super::shell::ShellJob::attach(&child)?;
+    #[cfg(not(windows))]
     let pid = child.id();
+    let terminate = || -> anyhow::Result<()> {
+        #[cfg(windows)]
+        job.terminate()
+            .map_err(|e| anyhow::anyhow!("无法终止 Shell 作业：{e}"))?;
+        #[cfg(unix)]
+        if let Some(pid) = pid {
+            // SAFETY: 子进程以独立进程组启动；仅向该组发送终止信号。
+            if unsafe { libc::kill(-(pid as i32), libc::SIGKILL) } != 0 {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(e.into());
+                }
+            }
+        }
+        Ok(())
+    };
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
     let mut readers = vec![];
     if let Some(mut out) = child.stdout.take() {
@@ -183,22 +202,29 @@ pub async fn exec_shell(
                 shell_exited_after = Some(started.elapsed().as_secs_f64() * 1000.0);
             },
             _ = cancel.cancelled() => {
-                if let Some(pid) = pid { kill_process_tree(pid); }
-                let _ = child.wait().await;
+                terminate()?;
+                for r in &readers {r.abort();}
+                tokio::time::timeout(Duration::from_secs(2),child.wait()).await.map_err(|_|anyhow::anyhow!("取消后等待 Shell 退出超时"))??;
                 return Ok(ExecOutcome::Aborted);
             },
             _ = sleep => {
                 timed_out = true;
                 exited_before_deadline = shell_exited_after;
-                if let Some(pid) = pid { kill_process_tree(pid); }
+                terminate()?;
+                if status.is_none(){status=Some(tokio::time::timeout(Duration::from_secs(2),child.wait()).await.map_err(|_|anyhow::anyhow!("超时后 Shell 未退出"))??);}
             },
         }
         if timed_out && status.is_some() && streams_open {
-            // drain whatever is left quickly once killed
-            while let Ok(Some(c)) =
-                tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
-            {
+            // 持续输出不能重置收尾期限。
+            let until = tokio::time::Instant::now() + Duration::from_millis(200);
+            while tokio::time::Instant::now() < until {
+                let Ok(Some(c)) = tokio::time::timeout_at(until, rx.recv()).await else {
+                    break;
+                };
                 on_data(&c);
+            }
+            for r in &readers {
+                r.abort();
             }
             streams_open = false;
         }
@@ -550,6 +576,22 @@ mod tests {
             .and_then(|(_, s)| s.split_whitespace().next())
             .and_then(|s| s.parse::<f64>().ok());
         assert!(after.is_some_and(|s| (0.2..=1.0).contains(&s)), "{e}");
+    }
+
+    #[tokio::test]
+    async fn deadline_stops_descendant_after_shell_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = BashTool::new(dir.path(), Default::default());
+        let start = std::time::Instant::now();
+        let result=t.execute("1",json!({"command":"(sleep 1.5; echo alive > marker) & sleep 0.1; exit 0","timeout":0.5}),CancellationToken::new(),noop()).await;
+        let elapsed = start.elapsed();
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        assert!(result.is_err());
+        assert!(
+            !dir.path().join("marker").exists(),
+            "子进程仍在运行，返回耗时 {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(2));
     }
 
     #[tokio::test]

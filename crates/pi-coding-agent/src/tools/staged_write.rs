@@ -102,13 +102,13 @@ impl Snapshot {
 }
 
 #[cfg(not(windows))]
-fn replace(file: tempfile::NamedTempFile, target: &Path) -> Result<()> {
+pub(crate) fn replace(file: tempfile::NamedTempFile, target: &Path) -> Result<()> {
     file.persist(target)?;
     Ok(())
 }
 
 #[cfg(windows)]
-fn replace(file: tempfile::NamedTempFile, target: &Path) -> Result<()> {
+pub(crate) fn replace(file: tempfile::NamedTempFile, target: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     extern "system" {

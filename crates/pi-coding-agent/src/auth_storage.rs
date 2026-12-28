@@ -143,7 +143,6 @@ fn acquire_lock(path: &Path) -> anyhow::Result<DirLock> {
 fn parse_data(content: Option<&str>) -> anyhow::Result<Data> {
     match content {
         None => Ok(Data::new()),
-        Some(c) if c.trim().is_empty() => Ok(Data::new()),
         Some(c) => Ok(serde_json::from_str::<Value>(strip_bom(c))?
             .as_object()
             .cloned()
@@ -380,14 +379,97 @@ impl AuthStorage {
     }
 }
 
-fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
+#[cfg(windows)]
+fn private_temp(dir: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    use std::ffi::c_void;
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: u32,
+        descriptor: *mut c_void,
+        inherit_handle: i32,
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text: *const u16,
+            revision: u32,
+            descriptor: *mut *mut c_void,
+            size: *mut u32,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            path: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut SecurityAttributes,
+            disposition: u32,
+            flags: u32,
+            template: *mut c_void,
+        ) -> *mut c_void;
+        fn LocalFree(ptr: *mut c_void) -> *mut c_void;
+    }
+
+    // 创建时就禁用目录继承，仅所有者和 SYSTEM 可访问，临时文件也不例外。
+    let sddl: Vec<u16> = "D:P(A;;FA;;;OW)(A;;FA;;;SY)\0".encode_utf16().collect();
+    let mut attr = SecurityAttributes {
+        length: std::mem::size_of::<SecurityAttributes>() as u32,
+        descriptor: std::ptr::null_mut(),
+        inherit_handle: 0,
+    };
+    // SAFETY: UTF-16 串以 NUL 终止，输出指针有效。成功后描述符由 LocalFree 释放。
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut attr.descriptor,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let result = tempfile::Builder::new().make_in(dir, |p| {
+        let path: Vec<_> = p.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: 路径与 SECURITY_ATTRIBUTES 在调用期间有效。读写、共享删除、
+        // CREATE_NEW，绝不打开已有文件。成功时仅向 File 转移一次句柄所有权。
+        let handle = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                0xc000_0000,
+                4,
+                &mut attr,
+                1,
+                0x80,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle as isize == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: CreateFileW 返回的新句柄有效且由调用者独占所有权。
+        Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+    });
+    // SAFETY: 创建调用已结束，返回的文件句柄不再引用描述符。
+    unsafe { LocalFree(attr.descriptor) };
+    result
+}
+
+fn write_private(path: &Path, content: &str) -> anyhow::Result<()> {
     use std::io::Write;
     let target = match path.symlink_metadata() {
         Ok(_) => path.canonicalize()?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_owned(),
-        Err(e) => return Err(e),
+        Err(e) => return Err(e.into()),
     };
-    let mut tmp = tempfile::NamedTempFile::new_in(target.parent().unwrap_or(Path::new(".")))?;
+    let dir = target.parent().unwrap_or(Path::new("."));
+    #[cfg(windows)]
+    let mut tmp = private_temp(dir)?;
+    #[cfg(not(windows))]
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -396,7 +478,11 @@ fn write_private(path: &Path, content: &str) -> std::io::Result<()> {
     }
     tmp.write_all(content.as_bytes())?;
     tmp.as_file().sync_all()?;
-    tmp.persist(target)?;
+    if target.try_exists()? {
+        crate::tools::replace_file(tmp, &target)?;
+    } else {
+        tmp.into_temp_path().persist_noclobber(target)?;
+    }
     Ok(())
 }
 
@@ -415,12 +501,52 @@ pub fn read_stored_credential(provider: &str, auth_path: Option<&Path>) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn replacement_keeps_explicit_acl() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("auth.json");
+        let store = AuthStorage::create(Some(file.clone()));
+        store.set("test", Credential::api_key("dummy")).unwrap();
+        let acl = |init: bool| {
+            let script = r#"
+$ErrorActionPreference='Stop'
+$p=$env:PI_ACL_FIXTURE
+$a=[IO.File]::GetAccessControl($p)
+if (!$a.AreAccessRulesProtected) { throw 'Unexpected inheritance' }
+if ($env:PI_INIT -eq '1') {
+    $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
+    $rule=[Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','Allow')
+    $a.AddAccessRule($rule)
+    [IO.File]::SetAccessControl($p,$a)
+}
+[IO.File]::GetAccessControl($p).GetSecurityDescriptorSddlForm('Access')
+"#;
+            let out = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .env("PI_ACL_FIXTURE", &file)
+                .env("PI_INIT", if init { "1" } else { "0" })
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        let before = acl(true);
+        assert!(!before.is_empty());
+        store.set("test", Credential::api_key("rotated")).unwrap();
+        assert_eq!(acl(false), before);
+    }
+
     #[test]
     fn malformed_auth_is_not_overwritten() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("auth.json");
         let s = AuthStorage::create(Some(p.clone()));
-        for bad in ["[]", "null", "{"] {
+        for bad in ["", "  ", "[]", "null", "{"] {
             std::fs::write(&p, bad).unwrap();
             assert!(s.delete("x").is_err());
             assert_eq!(std::fs::read_to_string(&p).unwrap(), bad);
@@ -459,6 +585,14 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(p.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
             assert_eq!(
                 std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
                 0o600

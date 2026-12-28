@@ -168,7 +168,9 @@ impl SessionEntry {
     fn is_conversation(&self) -> bool {
         matches!(
             self.message(),
-            Some(AgentMessage::User(_)) | Some(AgentMessage::Assistant(_))
+            Some(
+                AgentMessage::User(_) | AgentMessage::Assistant(_) | AgentMessage::BashExecution(_)
+            )
         )
     }
 }
@@ -371,11 +373,16 @@ fn read_rows(path: &Path) -> Result<(Vec<Value>, usize, bool), String> {
     loop {
         line.clear();
         if reader
+            .by_ref()
+            .take(crate::input_limits::INPUT_BYTES as u64 + 1)
             .read_until(b'\n', &mut line)
             .map_err(|e| e.to_string())?
             == 0
         {
             break;
+        }
+        if line.len() > crate::input_limits::INPUT_BYTES {
+            return Err("会话记录超过 32 MiB，未修改原文件".into());
         }
         missing = !line.ends_with(b"\n");
         if line.iter().all(u8::is_ascii_whitespace) {
@@ -589,8 +596,21 @@ fn session_info(path: &Path, full: bool) -> Option<SessionInfo> {
     let mut first = String::new();
     let mut all: Vec<String> = vec![];
     let mut last_activity: Option<i64> = None;
-    for line in reader.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(&line.ok()?) else {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = reader
+            .by_ref()
+            .take(crate::input_limits::INPUT_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .ok()?;
+        if n == 0 {
+            break;
+        }
+        if n > crate::input_limits::INPUT_BYTES {
+            return None;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(&line) else {
             continue;
         };
         if v["type"] == "session_info" {
@@ -1438,6 +1458,10 @@ impl SessionManager {
         let (true, Some(f)) = (self.persist, self.session_file.clone()) else {
             return Ok(());
         };
+        let encoded = serde_json::to_vec(entry)?;
+        if encoded.len() >= crate::input_limits::INPUT_BYTES {
+            return Err(std::io::Error::other("会话记录超过 32 MiB"));
+        }
         if !self.flushed {
             if !self.has_conversation() {
                 return Ok(());
@@ -1455,7 +1479,7 @@ impl SessionManager {
             file.lock()?;
             use std::io::{Seek, SeekFrom};
             let len = file.seek(SeekFrom::End(0))?;
-            if let Err(err) = file.write_all((serde_json::to_string(entry)? + "\n").as_bytes()) {
+            if let Err(err) = file.write_all(&encoded).and_then(|_| file.write_all(b"\n")) {
                 file.set_len(len)?;
                 return Err(err);
             }
@@ -1871,6 +1895,7 @@ impl SessionManager {
 
     /// Replace the session with a new one holding only root → `leaf_id` (labels re-added).
     pub fn create_branched_session(&mut self, leaf_id: &str) -> Result<Option<PathBuf>, String> {
+        self.check_saved()?;
         let previous = self.session_file.clone();
         let path: Vec<SessionEntry> = self.branch(Some(leaf_id)).into_iter().cloned().collect();
         if path.is_empty() {

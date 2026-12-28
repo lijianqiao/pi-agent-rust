@@ -119,16 +119,17 @@ pub fn normalize_for_fuzzy_match(text: &str) -> String {
         .map(|l| l.trim_end())
         .collect::<Vec<_>>()
         .join("\n");
-    joined
-        .chars()
-        .map(|c| match c {
-            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
-            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
-            '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
-            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
-            c => c,
-        })
-        .collect()
+    joined.chars().map(fuzzy_char).collect()
+}
+
+fn fuzzy_char(c: char) -> char {
+    match c {
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => '"',
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+        '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+        c => c,
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -179,8 +180,46 @@ fn apply_replacements(content: &str, replacements: &[TextReplacement], offset: u
     result
 }
 
-/// Widen fuzzy-space replacements to whole lines of the original, keeping untouched lines' bytes.
-fn widen_replacements_to_lines(
+/// 将规范化后的字节边界映射回原行。若一个字符被 NFKC 展开，不能只替换其一部分。
+fn original_boundary(
+    raw: &str,
+    normalized: &str,
+    offset: usize,
+    start: bool,
+) -> anyhow::Result<usize> {
+    if raw == normalized {
+        return Ok(offset);
+    }
+    if offset == normalized.len() && normalized.ends_with('\n') {
+        return Ok(raw.len());
+    }
+    let text = raw.trim_end();
+    let mut cursor = 0;
+    for (i, c) in text.char_indices() {
+        if cursor == offset {
+            return Ok(i);
+        }
+        for ch in std::iter::once(c).nfkc().map(fuzzy_char) {
+            anyhow::ensure!(
+                normalized[cursor..].starts_with(ch),
+                "无法唯一映射组合字符，请使用精确文本"
+            );
+            cursor += ch.len_utf8();
+        }
+        anyhow::ensure!(
+            cursor <= offset,
+            "匹配边界位于规范化字符内部，请使用精确文本"
+        );
+    }
+    anyhow::ensure!(cursor == offset, "无法唯一映射模糊匹配范围，请使用精确文本");
+    Ok(if start {
+        raw.strip_suffix('\n').unwrap_or(raw).len()
+    } else {
+        text.len()
+    })
+}
+
+fn map_fuzzy_replacements(
     original: &str,
     base: &str,
     replacements: &[TextReplacement],
@@ -192,33 +231,31 @@ fn widen_replacements_to_lines(
             "Cannot preserve unchanged lines because the base content has a different line count."
         );
     }
-    let mut sorted = replacements.to_vec();
-    sorted.sort_by_key(|r| r.match_index);
-    let mut groups: Vec<(usize, usize, Vec<TextReplacement>)> = vec![];
-    for r in sorted {
-        let (s, e) = replacement_line_range(&bl, &r)?;
-        if let Some(cur) = groups.last_mut() {
-            if s < cur.1 {
-                cur.1 = cur.1.max(e);
-                cur.2.push(r);
-                continue;
-            }
-        }
-        groups.push((s, e, vec![r]));
-    }
-    Ok(groups
-        .into_iter()
-        .map(|(s, e, reps)| {
-            let gs = bl[s].start;
-            let ge = bl[e - 1].end;
-            let os = ol[s].start;
-            TextReplacement {
-                match_index: os,
-                match_length: ol[e - 1].end - os,
-                new_text: apply_replacements(&base[gs..ge], &reps, gs),
-            }
+    let boundary = |line: usize, offset: usize, start: bool| -> anyhow::Result<usize> {
+        let (raw, norm) = (ol[line], bl[line]);
+        Ok(raw.start
+            + original_boundary(
+                &original[raw.start..raw.end],
+                &base[norm.start..norm.end],
+                offset - norm.start,
+                start,
+            )?)
+    };
+    replacements
+        .iter()
+        .map(|r| {
+            anyhow::ensure!(r.match_length > 0, "模糊匹配不能为空，请使用精确文本");
+            let (s, e) = replacement_line_range(&bl, r)?;
+            let from = boundary(s, r.match_index, true)?;
+            let to = boundary(e - 1, r.match_index + r.match_length, false)?;
+            anyhow::ensure!(to > from, "无法唯一映射模糊匹配范围，请使用精确文本");
+            Ok(TextReplacement {
+                match_index: from,
+                match_length: to - from,
+                new_text: r.new_text.clone(),
+            })
         })
-        .collect())
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -336,7 +373,7 @@ pub fn apply_edits_to_normalized_content(
     }
     let reps: Vec<TextReplacement> = matched.into_iter().map(|(_, r)| r).collect();
     let replacements = if used_fuzzy {
-        widen_replacements_to_lines(normalized, base, &reps)?
+        map_fuzzy_replacements(normalized, base, &reps)?
     } else {
         reps
     };
@@ -585,7 +622,17 @@ mod tests {
     fn fuzzy_keeps_other_lines() {
         let c = "say \u{201C}hi\u{201D}   \nkeep  \u{2014} me  \n";
         let r = apply_edits_to_normalized_content(c, &[e("say \"hi\"", "say bye")], "f").unwrap();
-        assert_eq!(r.new_content, "say bye\nkeep  \u{2014} me  \n");
+        assert_eq!(r.new_content, "say bye   \nkeep  \u{2014} me  \n");
+    }
+
+    #[test]
+    fn fuzzy_preserves_unmatched_punctuation_and_rejects_partial_ligatures() {
+        let text = "Ａ — “one”\u{a0}and ‘two’  \n";
+        let changed =
+            apply_edits_to_normalized_content(text, &[e("\"one\"", "1"), e("'two'", "2")], "f")
+                .unwrap();
+        assert_eq!(changed.new_content, "Ａ — 1\u{a0}and 2  \n");
+        assert!(apply_edits_to_normalized_content("ﬁle", &[e("f", "x")], "f").is_err());
     }
 
     #[test]

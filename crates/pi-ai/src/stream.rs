@@ -135,20 +135,42 @@ impl AssistantMessageEvent {
     }
 }
 
+// 同步写端不能等待消费者；保留一个终止槽，超预算明确失败而不丢中间事件。
+const MAX_EVENTS: usize = 1024;
+const MAX_QUEUE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+type Queued = (
+    AssistantMessageEvent,
+    Option<tokio::sync::OwnedSemaphorePermit>,
+);
+
+struct CountBytes(usize);
+impl std::io::Write for CountBytes {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(b.len());
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Receiving end of a provider stream.
 pub struct AssistantStream {
-    rx: mpsc::UnboundedReceiver<AssistantMessageEvent>,
+    rx: mpsc::Receiver<Queued>,
+    fragment: String,
     final_message: Option<AssistantMessage>,
 }
 
 impl AssistantStream {
     /// Create a connected writer/stream pair.
     pub fn channel(model: &Model) -> (StreamWriter, AssistantStream) {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(MAX_EVENTS + 1);
         (
             StreamWriter::new(tx, model),
             AssistantStream {
                 rx,
+                fragment: String::new(),
                 final_message: None,
             },
         )
@@ -159,7 +181,31 @@ impl AssistantStream {
         if self.final_message.is_some() {
             return None;
         }
-        let ev = self.rx.recv().await?;
+        let (mut ev, _permit) = self.rx.recv().await?;
+        // 仅在出队时还原当前块的前缀，外部事件顺序和快照格式不变。
+        match &mut ev {
+            AssistantMessageEvent::TextDelta {
+                content_index,
+                delta,
+                partial,
+            } => {
+                self.fragment.push_str(delta);
+                if let Some(Content::Text(t)) = partial.content.get_mut(*content_index) {
+                    t.text.clone_from(&self.fragment);
+                }
+            }
+            AssistantMessageEvent::ThinkingDelta {
+                content_index,
+                delta,
+                partial,
+            } => {
+                self.fragment.push_str(delta);
+                if let Some(Content::Thinking(t)) = partial.content.get_mut(*content_index) {
+                    t.thinking.clone_from(&self.fragment);
+                }
+            }
+            _ => self.fragment.clear(),
+        }
         if ev.is_terminal() {
             self.final_message = Some(ev.message().clone());
         }
@@ -199,7 +245,9 @@ enum Block {
 
 /// Provider side of a stream. Maintains the partial message and sends events.
 pub struct StreamWriter {
-    tx: mpsc::UnboundedSender<AssistantMessageEvent>,
+    tx: mpsc::Sender<Queued>,
+    budget: std::sync::Arc<tokio::sync::Semaphore>,
+    message_bytes: usize,
     pub partial: AssistantMessage,
     started: bool,
     finished: bool,
@@ -211,9 +259,11 @@ pub struct StreamWriter {
 }
 
 impl StreamWriter {
-    fn new(tx: mpsc::UnboundedSender<AssistantMessageEvent>, model: &Model) -> Self {
+    fn new(tx: mpsc::Sender<Queued>, model: &Model) -> Self {
         StreamWriter {
             tx,
+            budget: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_QUEUE_BYTES)),
+            message_bytes: 0,
             partial: AssistantMessage::empty(model),
             started: false,
             finished: false,
@@ -223,8 +273,54 @@ impl StreamWriter {
         }
     }
 
-    fn send(&self, ev: AssistantMessageEvent) {
-        let _ = self.tx.send(ev);
+    fn send(&mut self, ev: AssistantMessageEvent) {
+        if ev.is_terminal() {
+            let _ = self.tx.try_send((ev, None));
+            return;
+        }
+        if self.finished {
+            return;
+        }
+        let mut bytes = CountBytes(0);
+        let _ = serde_json::to_writer(&mut bytes, &ev);
+        let permit = u32::try_from(bytes.0)
+            .ok()
+            .and_then(|n| self.budget.clone().try_acquire_many_owned(n).ok());
+        if permit.is_none() || self.tx.capacity() <= 1 {
+            self.error("模型事件队列超出预算，消费者读取过慢".into());
+            return;
+        }
+        if self.tx.try_send((ev, permit)).is_err() {
+            self.finished = true;
+        }
+    }
+
+    fn accept(&mut self, bytes: usize) -> bool {
+        if self.finished {
+            return false;
+        }
+        self.message_bytes = self.message_bytes.saturating_add(bytes);
+        if self.message_bytes > MAX_MESSAGE_BYTES {
+            self.error("模型消息超过 16 MiB".into());
+            return false;
+        }
+        true
+    }
+
+    fn delta_snapshot(&mut self, idx: usize) -> AssistantMessage {
+        let slot = |c: &mut Content| match c {
+            Content::Text(t) => std::mem::take(&mut t.text),
+            Content::Thinking(t) => std::mem::take(&mut t.thinking),
+            _ => String::new(),
+        };
+        let prefix = slot(&mut self.partial.content[idx]);
+        let snapshot = self.partial.clone();
+        match &mut self.partial.content[idx] {
+            Content::Text(t) => t.text = prefix,
+            Content::Thinking(t) => t.thinking = prefix,
+            _ => {}
+        }
+        snapshot
     }
 
     pub fn is_finished(&self) -> bool {
@@ -316,6 +412,9 @@ impl StreamWriter {
     }
 
     pub fn text_start(&mut self) {
+        if !self.accept(1) {
+            return;
+        }
         let idx = self.open_block(Block::Text, Content::text(""));
         self.send(AssistantMessageEvent::TextStart {
             content_index: idx,
@@ -325,20 +424,23 @@ impl StreamWriter {
 
     /// Append text, opening a text block if needed.
     pub fn text_delta(&mut self, delta: &str) {
-        if delta.is_empty() {
+        if delta.is_empty() || !self.accept(delta.len()) {
             return;
         }
         if !matches!(self.open, Some((Block::Text, _))) {
             self.text_start();
         }
-        let idx = self.open.unwrap().1;
+        let Some((Block::Text, idx)) = self.open else {
+            return;
+        };
         if let Content::Text(t) = &mut self.partial.content[idx] {
             t.text.push_str(delta);
         }
+        let partial = self.delta_snapshot(idx);
         self.send(AssistantMessageEvent::TextDelta {
             content_index: idx,
             delta: delta.to_string(),
-            partial: self.partial.clone(),
+            partial,
         });
     }
 
@@ -351,6 +453,9 @@ impl StreamWriter {
     }
 
     pub fn thinking_start(&mut self) {
+        if !self.accept(1) {
+            return;
+        }
         let idx = self.open_block(
             Block::Thinking,
             Content::Thinking(ThinkingContent {
@@ -366,20 +471,26 @@ impl StreamWriter {
     }
 
     pub fn thinking_delta(&mut self, delta: &str) {
+        if !self.accept(delta.len()) {
+            return;
+        }
         if !matches!(self.open, Some((Block::Thinking, _))) {
             self.thinking_start();
         }
         if delta.is_empty() {
             return;
         }
-        let idx = self.open.unwrap().1;
+        let Some((Block::Thinking, idx)) = self.open else {
+            return;
+        };
         if let Content::Thinking(t) = &mut self.partial.content[idx] {
             t.thinking.push_str(delta);
         }
+        let partial = self.delta_snapshot(idx);
         self.send(AssistantMessageEvent::ThinkingDelta {
             content_index: idx,
             delta: delta.to_string(),
-            partial: self.partial.clone(),
+            partial,
         });
     }
 
@@ -404,6 +515,9 @@ impl StreamWriter {
     }
 
     pub fn toolcall_start(&mut self, id: &str, name: &str) {
+        if !self.accept(1 + id.len() + name.len()) {
+            return;
+        }
         let idx = self.open_block(
             Block::ToolCall,
             Content::ToolCall(ToolCall {
@@ -427,7 +541,8 @@ impl StreamWriter {
     }
 
     pub fn set_toolcall_json(&mut self, json: &str) {
-        if self.has_open_toolcall() {
+        if self.has_open_toolcall() && self.accept(json.len().saturating_sub(self.tool_json.len()))
+        {
             self.tool_json = json.to_owned();
             if let Some(args) = parse_partial_json(json) {
                 self.with_open_toolcall(|tc| tc.arguments = args);
@@ -440,6 +555,9 @@ impl StreamWriter {
         let Some((Block::ToolCall, idx)) = self.open else {
             return;
         };
+        if !self.accept(delta.len()) {
+            return;
+        }
         self.tool_json.push_str(delta);
         if let Content::ToolCall(tc) = &mut self.partial.content[idx] {
             if let Some(v @ Value::Object(_)) = parse_partial_json(&self.tool_json) {
@@ -488,6 +606,9 @@ impl StreamWriter {
         }
         self.start();
         self.end_block();
+        if self.finished {
+            return;
+        }
         let mut reason = reason;
         // A response that contains tool calls but reported "stop" is a tool-use stop.
         if reason == StopReason::Stop
@@ -553,6 +674,24 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn slow_consumer_receives_one_terminal_error() {
+        let model = Model::new("m", "faux", "faux", "");
+        let (mut writer, mut stream) = AssistantStream::channel(&model);
+        for _ in 0..2048 {
+            writer.text_delta("x");
+        }
+        writer.done(StopReason::Stop);
+        let mut terminal = 0;
+        while let Some(ev) = stream.next().await {
+            if ev.is_terminal() {
+                terminal += 1;
+                assert_eq!(ev.message().stop_reason, StopReason::Error);
+            }
+        }
+        assert_eq!(terminal, 1);
+    }
+
+    #[tokio::test]
     async fn writer_produces_ordered_events() {
         let model = Model::new("m", "faux", "faux", "");
         let (mut w, mut s) = AssistantStream::channel(&model);
@@ -565,6 +704,12 @@ mod tests {
         drop(w);
         let mut types = vec![];
         while let Some(ev) = s.next().await {
+            if ev.type_name() == "text_delta" {
+                assert_eq!(
+                    ev.message().text(),
+                    if types.len() == 2 { "Hel" } else { "Hello" }
+                );
+            }
             types.push(ev.type_name());
         }
         assert_eq!(
