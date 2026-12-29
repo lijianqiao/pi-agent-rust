@@ -507,6 +507,21 @@ impl SettingsManager {
             .filter(|s| s == "all")
             .unwrap_or_else(|| defaults::FOLLOW_UP_MODE.into())
     }
+    pub(crate) fn global_transport(&self) -> &str {
+        self.global["transport"]
+            .as_str()
+            .unwrap_or(defaults::TRANSPORT)
+    }
+
+    pub(crate) fn cycle_transport(&mut self, ws: bool) {
+        let next = match self.global_transport() {
+            "auto" => "sse",
+            "sse" if ws => "websocket",
+            _ => "auto",
+        };
+        self.set(Scope::Global, "transport", None, json!(next));
+    }
+
     pub fn transport(&self) -> String {
         self.get_str(&["transport"])
             .unwrap_or_else(|| defaults::TRANSPORT.into())
@@ -1140,6 +1155,23 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(agent.join("settings.json")).unwrap())
                 .unwrap();
         assert_eq!(saved["checkForUpdates"], json!(false));
+    }
+
+    #[test]
+    fn transport_support_and_overrides() {
+        let mut m = SettingsManager::in_memory(json!({}));
+        m.apply_overrides(json!({"transport":"sse"}));
+        for (ws, expected) in [
+            (true, "sse"),
+            (true, "websocket"),
+            (true, "auto"),
+            (false, "sse"),
+            (false, "auto"),
+        ] {
+            m.cycle_transport(ws);
+            assert_eq!(m.global_transport(), expected);
+            assert_eq!(m.transport(), "sse");
+        }
     }
 
     #[test]

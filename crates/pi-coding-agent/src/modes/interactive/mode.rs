@@ -1931,6 +1931,28 @@ impl InteractiveUi {
                 }
                 Err(_) => "invalid defaultTools".into(),
             }),
+            SelectItem::new("transport", "Transport").with_description({
+                let mut value = settings.global_transport().to_owned();
+                let actual = settings.transport();
+                if actual != value {
+                    value.push_str(&format!(
+                        " ({}: {actual})",
+                        if settings.is_overridden_by_project("transport", None) {
+                            "project"
+                        } else {
+                            "override"
+                        }
+                    ));
+                }
+                if !pi_ai::supports_codex_ws() {
+                    value.push_str(" (WS unavailable)");
+                } else if actual == "websocket"
+                    && s.model().is_some_and(|m| m.api != "openai-codex-responses")
+                {
+                    value.push_str(" (Codex only)");
+                }
+                value
+            }),
             SelectItem::new("checkForUpdates", "Check for updates")
                 .with_description(on(settings.check_for_updates()).to_string()),
         ];
@@ -2176,6 +2198,12 @@ impl InteractiveUi {
             "efficiency" => {
                 s.settings.write().toggle_efficiency();
                 ("experimental", None)
+            }
+            "transport" => {
+                s.settings
+                    .write()
+                    .cycle_transport(pi_ai::supports_codex_ws());
+                ("transport", None)
             }
             "checkForUpdates" => {
                 let enabled = !s.settings.read().check_for_updates();
