@@ -455,6 +455,51 @@ mod ws_transport {
     use tokio_tungstenite::tungstenite::Message as WsMessage;
     use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+    // 终帧可能仅有 id。沿用历史回放的转换器，无法证明输出完整时放弃续传。
+    fn continuation(
+        model: &Model,
+        req: &CodexRequest,
+        body: &Value,
+        reply: &AssistantMessage,
+        terminal: &Value,
+    ) -> Option<WsIncrementalState> {
+        let id = terminal.get("id")?.as_str().filter(|id| !id.is_empty())?;
+        if terminal["status"] != "completed" || reply.content.is_empty() {
+            return None;
+        }
+        let (items, _) = convert_input_with(
+            model,
+            "",
+            &[Message::Assistant(reply.clone())],
+            true,
+            &InputOptions {
+                tool_call_providers: &CODEX_TOOL_CALL_PROVIDERS,
+                configuration_update_effort: None,
+                effort_baseline_initial: true,
+                grammar_inputs: &req.grammar_inputs,
+            },
+        );
+        if items.len() != reply.content.len()
+            || terminal.get("output").is_some_and(|out| {
+                out.as_array().is_none_or(|o| {
+                    o.len() != items.len()
+                        || o.iter()
+                            .zip(&items)
+                            .any(|(a, b)| a["type"] != b["type"] || a["id"] != b["id"])
+                })
+            })
+        {
+            return None;
+        }
+        let mut prefix = body.get("input")?.as_array()?.clone();
+        prefix.extend(items);
+        Some(WsIncrementalState {
+            invariant_body: ws_invariant_body(body),
+            confirmed_prefix: prefix,
+            previous_response_id: id.into(),
+        })
+    }
+
     const WS_IDLE_TTL: Duration = Duration::from_secs(300);
 
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -524,18 +569,11 @@ mod ws_transport {
             }
         }
         let connect_fut = tokio_tungstenite::connect_async(request);
-        let res = match options.timeout {
-            Some(t) => tokio::select! {
-                _ = options.cancel.cancelled() => return Err(ABORTED.into()),
-                r = tokio::time::timeout(t, connect_fut) => match r {
-                    Ok(inner) => inner.map_err(|e| format!("WebSocket connect failed: {e}"))?,
-                    Err(_) => return Err("WebSocket connect timed out".into()),
-                },
-            },
-            None => tokio::select! {
-                _ = options.cancel.cancelled() => return Err(ABORTED.into()),
-                r = connect_fut => r.map_err(|e| format!("WebSocket connect failed: {e}"))?,
-            },
+        let t = options.timeout.unwrap_or(Duration::from_secs(15));
+        let res = tokio::select! {
+            biased;
+            _=options.cancel.cancelled()=>return Err(ABORTED.into()),
+            r=tokio::time::timeout(t,connect_fut)=>r.map_err(|_|"WebSocket connect timed out".to_owned())?.map_err(|e|format!("WebSocket connect failed: {e}"))?,
         };
         Ok(res.0)
     }
@@ -555,8 +593,14 @@ mod ws_transport {
             })
         });
 
+        let timeout = options.timeout.unwrap_or(Duration::from_secs(120));
         let mut pooled_guard = match &slot {
-            Some(s) => Some(s.lock().await),
+            Some(s) => Some(tokio::select! {
+                biased;
+                _=options.cancel.cancelled()=>return WsAttempt::Error(ABORTED.into()),
+                _=tokio::time::sleep(timeout)=>return WsAttempt::Error("WebSocket lock timed out".into()),
+                guard=s.lock()=>guard,
+            }),
             None => None,
         };
 
@@ -591,6 +635,8 @@ mod ws_transport {
         };
 
         let send_res = tokio::select! {
+            biased;
+            _=tokio::time::sleep(timeout)=>return WsAttempt::Error("WebSocket send timed out".into()),
             _ = options.cancel.cancelled() => return WsAttempt::Error(ABORTED.into()),
             r = conn.stream.send(WsMessage::Text(payload.into())) => r,
         };
@@ -605,10 +651,10 @@ mod ws_transport {
 
         loop {
             let next_msg = tokio::select! {
-                _ = options.cancel.cancelled() => {
-                    let _ = conn.stream.close(None).await;
-                    return WsAttempt::Error(ABORTED.into());
-                }
+                biased;
+                // 直接丢弃连接，取消时不能再等待 close 握手。
+                _ = options.cancel.cancelled() => return WsAttempt::Error(ABORTED.into()),
+                _=tokio::time::sleep(timeout)=>return WsAttempt::Error("WebSocket idle timed out".into()),
                 m = conn.stream.next() => m,
             };
             let msg = match next_msg {
@@ -670,7 +716,12 @@ mod ws_transport {
                     }
                 }
                 WsMessage::Ping(p) => {
-                    let _ = conn.stream.send(WsMessage::Pong(p)).await;
+                    tokio::select! {
+                        _=options.cancel.cancelled()=>return WsAttempt::Error(ABORTED.into()),
+                        r=tokio::time::timeout(timeout,conn.stream.send(WsMessage::Pong(p)))=>{
+                            if !matches!(r,Ok(Ok(()))){return WsAttempt::Error("WebSocket pong failed".into())}
+                        }
+                    }
                 }
                 WsMessage::Pong(_) => {}
                 WsMessage::Close(_) => {
@@ -687,27 +738,9 @@ mod ws_transport {
         match state.finish(w, "Codex WebSocket stream ended without a stop reason") {
             Ok(reason) => {
                 // 仅在完整成功结束时更新增量状态并归还连接池。
-                if let Some(resp) = completed_response {
-                    if let Some(resp_id) = resp.get("id").and_then(Value::as_str) {
-                        let mut prefix = body
-                            .get("input")
-                            .and_then(Value::as_array)
-                            .cloned()
-                            .unwrap_or_default();
-                        if let Some(out) = resp.get("output").and_then(Value::as_array) {
-                            prefix.extend(out.iter().cloned());
-                        }
-                        conn.incremental = Some(WsIncrementalState {
-                            invariant_body: ws_invariant_body(body),
-                            confirmed_prefix: prefix,
-                            previous_response_id: resp_id.to_string(),
-                        });
-                    } else {
-                        conn.incremental = None;
-                    }
-                } else {
-                    conn.incremental = None;
-                }
+                conn.incremental = completed_response
+                    .as_ref()
+                    .and_then(|resp| continuation(model, req, body, &w.partial, resp));
                 conn.last_used = Instant::now();
                 if let Some(mut guard) = pooled_guard {
                     *guard = Some(conn);
@@ -793,6 +826,9 @@ async fn run(
             ws_transport::WsAttempt::Error(e) => return Err(e),
             ws_transport::WsAttempt::FallbackToSse => {}
         }
+    }
+    if options.cancel.is_cancelled() {
+        return Err(ABORTED.into());
     }
     run_sse(model, req, body, options, w).await
 }
@@ -1387,5 +1423,98 @@ pub(crate) mod tests {
             .await;
         assert_eq!(dropped.stop_reason, StopReason::Error);
         assert_eq!(drop_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+    #[cfg(feature = "codex-ws")]
+    #[tokio::test]
+    async fn ws_missing_terminal_output_never_duplicates_reply() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let m = model(&format!("http://{}", listener.local_addr().unwrap()));
+        let mut o = opts();
+        o.transport = crate::provider::Transport::WebSocket;
+        o.session_id = Some("review".into());
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            ws.next().await.unwrap().unwrap();
+            for e in [
+                json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"m1","content":[]}}),
+                json!({"type":"response.output_text.delta","output_index":0,"delta":"hello"}),
+                json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"m1","content":[{"type":"output_text","text":"hello"}]}}),
+                json!({"type":"response.done","response":{"id":"r1","status":"completed"}}),
+            ] {
+                ws.send(WsMsg::Text(e.to_string().into())).await.unwrap();
+            }
+            let frame: Value =
+                serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            ws.send(WsMsg::Text(
+                json!({"type":"response.done","response":{"id":"r2","status":"completed"}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            frame
+        });
+        let ctx = normalize_context("", &[], vec![Message::User(UserMessage::new("one"))]);
+        let r1 = OpenAICodexResponsesProvider
+            .stream(&m, &ctx, &o)
+            .result()
+            .await;
+        assert_eq!(r1.text(), "hello");
+        let ctx = normalize_context(
+            "",
+            &[],
+            vec![
+                Message::User(UserMessage::new("one")),
+                Message::Assistant(r1),
+                Message::User(UserMessage::new("two")),
+            ],
+        );
+        OpenAICodexResponsesProvider
+            .stream(&m, &ctx, &o)
+            .result()
+            .await;
+        let frame = server.await.unwrap();
+        assert!(
+            frame.get("previous_response_id").is_none()
+                || frame["input"].as_array().unwrap().len() == 1,
+            "{}",
+            frame
+        );
+    }
+    #[cfg(feature = "codex-ws")]
+    #[tokio::test]
+    async fn ws_idle_timeout_after_created() {
+        use futures::{SinkExt, StreamExt};
+        use tokio::time::{timeout, Duration};
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let m = model(&format!("http://{}", listener.local_addr().unwrap()));
+        let mut o = opts();
+        o.transport = crate::provider::Transport::WebSocket;
+        o.timeout = Some(Duration::from_millis(150));
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            ws.next().await.unwrap().unwrap();
+            ws.send(WsMsg::Text(
+                json!({"type":"response.created","response":{"id":"r1"}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_secs(4)).await;
+        });
+        let ctx = normalize_context("", &[], vec![Message::User(UserMessage::new("one"))]);
+        let result = timeout(
+            Duration::from_millis(900),
+            OpenAICodexResponsesProvider.stream(&m, &ctx, &o).result(),
+        )
+        .await;
+        o.cancel.cancel();
+        assert_eq!(result.unwrap().stop_reason, StopReason::Error);
     }
 }
