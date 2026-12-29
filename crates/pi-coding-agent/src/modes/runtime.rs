@@ -34,6 +34,19 @@ impl SessionRuntime {
         self.session.lock().unwrap().clone()
     }
 
+    pub(crate) fn selected_tools(
+        &self,
+        defaults: Option<Vec<String>>,
+    ) -> Result<Vec<String>, String> {
+        let o = self.template.lock().unwrap();
+        crate::session::select_tool_names(
+            o.tools.as_deref(),
+            o.exclude_tools.as_deref(),
+            o.no_tools,
+            defaults,
+        )
+    }
+
     /// Forward the current session's events to stdout.
     fn bind(&self) {
         let s = self.session();

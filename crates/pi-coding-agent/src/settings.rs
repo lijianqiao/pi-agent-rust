@@ -713,6 +713,49 @@ impl SettingsManager {
             patterns.map(|p| json!(p)).unwrap_or(Value::Null),
         );
     }
+    pub(crate) fn global_tools(&self) -> Result<Vec<String>, String> {
+        match self.global.get("defaultTools") {
+            None | Some(Value::Null) => {
+                Ok(DEFAULT_TOOL_NAMES.iter().map(|s| s.to_string()).collect())
+            }
+            Some(v) => {
+                let entries: Vec<String> = serde_json::from_value(v.clone())
+                    .map_err(|_| "defaultTools 必须为字符串数组")?;
+                if let Some(problem) = get_tool_list_error(&entries) {
+                    return Err(problem);
+                }
+                Ok(resolve_default_tools(&entries))
+            }
+        }
+    }
+
+    pub(crate) fn toggle_tool(&mut self, name: &str) -> Result<(), String> {
+        let enabled = self.global_tools()?.iter().any(|s| s == name);
+        let mut entries: Vec<String> = self
+            .global
+            .get("defaultTools")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let modifiers =
+            entries.iter().any(|s| is_tool_modifier(s)) || self.global["defaultTools"].is_null();
+        entries.retain(|s| s.trim_start_matches(['+', '-']) != name);
+        if !enabled {
+            entries.push(if modifiers {
+                format!("+{name}")
+            } else {
+                name.to_owned()
+            });
+        }
+        // 删除最后一个修饰符恢复默认四项；显式空白名单则必须保留。
+        let value = if modifiers && entries.is_empty() {
+            Value::Null
+        } else {
+            json!(entries)
+        };
+        self.set(Scope::Global, "defaultTools", None, value);
+        Ok(())
+    }
+
     /// The resolved `defaultTools` selection; `None` when no layer sets it.
     pub fn default_tools(&self) -> Option<Vec<String>> {
         self.get(&["defaultTools"])
@@ -1097,6 +1140,38 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(agent.join("settings.json")).unwrap())
                 .unwrap();
         assert_eq!(saved["checkForUpdates"], json!(false));
+    }
+
+    #[test]
+    fn optional_tools_preserve_original_selection() {
+        for (before, key, after) in [
+            (Value::Null, "grep", json!(["+grep"])),
+            (json!(["+grep"]), "grep", Value::Null),
+            (
+                json!(["-bash", "+find"]),
+                "ls",
+                json!(["-bash", "+find", "+ls"]),
+            ),
+            (
+                json!(["read", "write"]),
+                "grep",
+                json!(["read", "write", "grep"]),
+            ),
+            (json!(["grep"]), "grep", json!([])),
+            (json!([]), "find", json!(["find"])),
+            (
+                json!(["-bash", "+grep", "-grep"]),
+                "grep",
+                json!(["-bash", "+grep"]),
+            ),
+        ] {
+            let mut m = SettingsManager::in_memory(json!({"defaultTools":before}));
+            m.toggle_tool(key).unwrap();
+            assert_eq!(m.global["defaultTools"], after);
+        }
+        let mut m = SettingsManager::in_memory(json!({"defaultTools":["bash","+grep"]}));
+        assert!(m.toggle_tool("find").is_err());
+        assert_eq!(m.global["defaultTools"], json!(["bash", "+grep"]));
     }
 
     #[test]

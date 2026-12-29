@@ -93,9 +93,18 @@ enum PickerKind {
     TreeSummary(String),
     Fork,
     Settings,
+    Tools,
     Theme,
     Logout,
 }
+
+const OPTIONAL_TOOLS: [(&str, &str); 5] = [
+    ("grep", "Search file contents"),
+    ("find", "Find files by pattern"),
+    ("ls", "List directory contents"),
+    ("codemode", "Run tools with JavaScript"),
+    ("apply_patch", "Apply multi-file patches"),
+];
 
 /// Built-in slash commands (`BUILTIN_SLASH_COMMANDS`).
 pub const BUILTIN_COMMANDS: &[(&str, &str)] = &[
@@ -1912,6 +1921,16 @@ impl InteractiveUi {
             SelectItem::new("thinking", "Thinking level")
                 .with_description(s.thinking_level().as_str().to_string()),
             SelectItem::new("efficiency", "Efficiency mode").with_description(efficiency),
+            SelectItem::new("tools", "Tools").with_description(match settings.global_tools() {
+                Ok(names) => {
+                    let n = OPTIONAL_TOOLS
+                        .iter()
+                        .filter(|(k, _)| names.iter().any(|v| v == k))
+                        .count();
+                    format!("{n}/5 enabled ›")
+                }
+                Err(_) => "invalid defaultTools".into(),
+            }),
             SelectItem::new("checkForUpdates", "Check for updates")
                 .with_description(on(settings.check_for_updates()).to_string()),
         ];
@@ -1925,6 +1944,51 @@ impl InteractiveUi {
             p.set_selected(key);
         }
         self.open_picker(PickerKind::Settings, p);
+    }
+
+    fn open_tools_picker(&mut self, selected: Option<&str>) {
+        let s = self.session();
+        let settings = s.settings.read();
+        let names = match settings.global_tools() {
+            Ok(names) => names,
+            Err(e) => {
+                drop(settings);
+                self.show_error(&e);
+                return self.open_settings_picker_selected(Some("tools"));
+            }
+        };
+        let defaults = settings.default_tools();
+        let effective = self.rt.selected_tools(defaults.clone()).unwrap_or_default();
+        let items = OPTIONAL_TOOLS
+            .iter()
+            .map(|&(key, help)| {
+                let on = names.iter().any(|n| n == key);
+                let active = effective.iter().any(|n| n == key);
+                let help = if on != active {
+                    let project = defaults
+                        .as_ref()
+                        .is_some_and(|d| d.iter().any(|n| n == key) == active);
+                    format!(
+                        "{help} ({}: {})",
+                        if project { "project" } else { "CLI" },
+                        if active { "on" } else { "off" }
+                    )
+                } else {
+                    help.to_owned()
+                };
+                SelectItem::new(key, format!("[{}] {key}", if on { "✓" } else { " " }))
+                    .with_description(help)
+            })
+            .collect();
+        drop(settings);
+        let mut picker = Picker::new(&self.theme, "Settings › Tools", items)
+            .without_search()
+            .with_space_selection()
+            .with_hint("↑/↓: select · space/enter: toggle · escape: back");
+        if let Some(name) = selected {
+            picker.set_selected(name);
+        }
+        self.open_picker(PickerKind::Tools, picker);
     }
 
     fn open_logout_picker(&mut self) {
@@ -1951,6 +2015,9 @@ impl InteractiveUi {
 
     fn handle_picker_result(&mut self, kind: PickerKind, r: PickerResult) {
         let PickerResult::Selected(value) = r else {
+            if kind == PickerKind::Tools {
+                self.open_settings_picker_selected(Some("tools"));
+            }
             if kind == PickerKind::Theme {
                 self.open_settings_picker_selected(Some("theme"));
             }
@@ -2004,7 +2071,19 @@ impl InteractiveUi {
                 }
             }
             PickerKind::TreeSummary(target) => self.navigate(target, value == "yes"),
+            PickerKind::Tools => {
+                let before = s.settings.read().errors.len();
+                let result = s.settings.write().toggle_tool(&value);
+                match result {
+                    Ok(()) => self.report_setting_save("defaultTools", None, before),
+                    Err(e) => self.show_error(&e),
+                }
+                self.open_tools_picker(Some(&value));
+            }
             PickerKind::Settings => {
+                if value == "tools" {
+                    return self.open_tools_picker(None);
+                }
                 self.change_setting(&value);
                 // Stay in the menu so several values can be changed.
                 if value != "theme" {

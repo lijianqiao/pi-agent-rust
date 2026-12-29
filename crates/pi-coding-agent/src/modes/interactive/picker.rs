@@ -26,6 +26,7 @@ pub struct Picker {
     searchable: bool,
     searchable_value: bool,
     compact_values: bool,
+    space_selects: bool,
     max_visible: usize,
     size: Option<pi_tui::SizeHandle>,
     list: SelectList,
@@ -48,6 +49,7 @@ impl Picker {
             searchable: true,
             searchable_value: true,
             compact_values: false,
+            space_selects: false,
             max_visible: 10,
             size: None,
             list,
@@ -64,6 +66,11 @@ impl Picker {
     /// Lists with a few fixed choices don't need a search line.
     pub fn without_search(mut self) -> Self {
         self.searchable = false;
+        self
+    }
+
+    pub fn with_space_selection(mut self) -> Self {
+        self.space_selects = true;
         self
     }
 
@@ -232,6 +239,10 @@ impl Component for Picker {
         }
         // 同一帧可能先缩放或过滤，再翻页，不能等到渲染时才更新步长。
         self.sync_layout();
+        if self.space_selects && key.matches("space") {
+            self.result = self.selected_value().map(PickerResult::Selected);
+            return true;
+        }
         if self.list.handle_input(key) {
             self.capture_result();
             return true;
