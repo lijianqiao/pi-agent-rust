@@ -86,6 +86,12 @@ impl SessionRuntime {
         let new = AgentSession::new(o)?;
         old.check_saved()?;
         publish()?;
+        self.install(template, new);
+        Ok(())
+    }
+
+    fn install(&self, template: SessionOptions, new: AgentSession) {
+        let old = self.session();
         // 构造失败时旧会话必须仍可接收事件。
         old.abort();
         old.abort_bash();
@@ -95,6 +101,38 @@ impl SessionRuntime {
         old.events.unsubscribe(b);
         *self.session.lock().unwrap() = Arc::new(new);
         self.bind();
+    }
+
+    pub(crate) fn apply_menu_settings(&self) -> Result<(), String> {
+        let old = self.session();
+        old.check_saved()?;
+        let mut options = self.template.lock().unwrap().template();
+        options.model = old.model();
+        options.thinking_level = old.thinking_level();
+        options.extensions = Some(old.extensions.clone());
+        options.settings = old.settings.clone();
+        let template = options.template();
+        let current = old.session_manager.lock().unwrap();
+        if let Some(path) = current.session_file() {
+            if path.try_exists().map_err(|e| e.to_string())? {
+                let header =
+                    crate::session_manager::read_session_header(path).ok_or("无法读取会话头")?;
+                if header.id != current.session_id() || header.cwd != current.header().cwd {
+                    return Err("会话文件已被替换".into());
+                }
+            }
+        }
+        options.session_manager = Some(current.reload_snapshot());
+        drop(current);
+        let new = AgentSession::build(options, Some(&old))?;
+        let (steering, follow_up) = old.agent.take_all_queued();
+        for msg in steering {
+            new.agent.steer(msg);
+        }
+        for msg in follow_up {
+            new.agent.follow_up(msg);
+        }
+        self.install(template, new);
         Ok(())
     }
 

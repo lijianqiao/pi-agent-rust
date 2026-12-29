@@ -98,6 +98,13 @@ enum PickerKind {
     Logout,
 }
 
+#[derive(PartialEq)]
+struct MenuPreferences {
+    efficiency: [bool; 6],
+    tools: Vec<String>,
+    transport: String,
+}
+
 const OPTIONAL_TOOLS: [(&str, &str); 5] = [
     ("grep", "Search file contents"),
     ("find", "Find files by pattern"),
@@ -180,6 +187,7 @@ pub struct InteractiveUi {
     actions: Rc<RefCell<VecDeque<Action>>>,
     session_list_generation: u64,
     picker_open: Rc<Cell<bool>>,
+    menu_baseline: Option<(std::sync::Weak<AgentSession>, MenuPreferences)>,
     picker: Option<(PickerKind, Rc<RefCell<Picker>>)>,
 
     streaming: Option<Rc<RefCell<AssistantMessageView>>>,
@@ -287,6 +295,7 @@ impl InteractiveUi {
             picker_open,
             session_list_generation: 0,
             picker: None,
+            menu_baseline: None,
             streaming: None,
             pending_tools: HashMap::new(),
             expandables: Vec::new(),
@@ -504,6 +513,7 @@ impl InteractiveUi {
                     self.close_picker();
                 }
                 self.handle_picker_result(kind, r);
+                self.apply_pending_preferences();
             }
         }
     }
@@ -525,6 +535,7 @@ impl InteractiveUi {
             self.tui.request_render();
         }
 
+        self.apply_pending_preferences();
         // 刷新加载动画。
         let mut tick = false;
         if let Some(l) = &self.loader {
@@ -1467,6 +1478,7 @@ impl InteractiveUi {
 
     /// After new/resume/fork/clone: the chat, footer and completions follow the new session.
     fn after_session_switch(&mut self) {
+        self.menu_baseline = None;
         self.session_list_generation += 1;
         let s = self.session();
         let settings = s.settings.read();
@@ -1883,7 +1895,58 @@ impl InteractiveUi {
         self.open_picker(PickerKind::Fork, p);
     }
 
+    fn menu_preferences(&self) -> MenuPreferences {
+        let s = self.session();
+        let settings = s.settings.read();
+        MenuPreferences {
+            efficiency: settings.efficiency_flags(false),
+            tools: self
+                .rt
+                .selected_tools(settings.default_tools())
+                .unwrap_or_default(),
+            transport: settings.transport(),
+        }
+    }
+
+    fn apply_pending_preferences(&mut self) {
+        if self.menu_baseline.is_none()
+            || self.picker.is_some()
+            || !self.is_idle()
+            || self.loader.is_some()
+        {
+            return;
+        }
+        let Some((session, before)) = self.menu_baseline.take() else {
+            return;
+        };
+        if !session.ptr_eq(&Arc::downgrade(&self.session())) || before == self.menu_preferences() {
+            return;
+        }
+        let s = self.session();
+        let settings = s.settings.read();
+        if settings.global_load_failed() || !settings.errors.is_empty() {
+            self.show_warning(
+                "设置保存或读取异常，保留当前会话。请检查 settings.json 后用 /reload 重试",
+            );
+            return;
+        }
+        drop(settings);
+        if let Err(error) = self.rt.apply_menu_settings() {
+            self.show_warning(&format!(
+                "偏好已保存，当前会话未能应用：{error}。请用 /reload 重试"
+            ));
+            return;
+        }
+        self.setup_autocomplete();
+        self.footer.borrow_mut().set_session(self.session());
+        self.refresh_header();
+        self.show_status("设置已应用，项目和命令行覆盖仍然有效");
+    }
+
     fn open_settings_picker(&mut self) {
+        if self.menu_baseline.is_none() {
+            self.menu_baseline = Some((Arc::downgrade(&self.session()), self.menu_preferences()));
+        }
         self.open_settings_picker_selected(None);
     }
 
@@ -2220,6 +2283,10 @@ impl InteractiveUi {
         let settings = s.settings.read();
         if settings.global_load_failed() || settings.errors.len() > errors_before {
             self.show_warning("设置仅在当前进程生效：无法保存全局设置，请检查 settings.json");
+        } else if matches!(field, "experimental" | "defaultTools" | "transport") {
+            if settings.is_overridden_by_project(field, nested) {
+                self.show_warning("已保存全局偏好，项目配置仍优先");
+            }
         } else if settings.is_overridden_by_project(field, nested) {
             self.show_warning("当前会话已更新；新会话将优先使用项目设置");
         }
@@ -3058,6 +3125,62 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settings_apply_once_after_leaving_tools_and_main_menu() {
+        let term = VirtualTerminal::new(100, 18);
+        let (mut ui, dir) = make_ui(&term);
+        tokio::task::block_in_place(|| {
+            let agent = dir.path().join("agent");
+            std::fs::create_dir_all(&agent).unwrap();
+            *ui.session().settings.write() = SettingsManager::create(dir.path(), Some(&agent));
+            ui.start(InteractiveOptions::default()).unwrap();
+            let send = |ui: &mut InteractiveUi, s: &str| {
+                term.send_input(s);
+                ui.step(Duration::from_millis(5));
+            };
+            let old = ui.session();
+            old.verification.note_mutation();
+            ui.editor.borrow_mut().set_text("草稿");
+            ui.open_settings_picker();
+            for _ in 0..7 {
+                send(&mut ui, "\x1b[B");
+            }
+            for key in [
+                "\r", "\x1b[B", "\r", " ", "\x1b[B", "\r", "\x1b", "\x1b[B", "\r",
+            ] {
+                send(&mut ui, key);
+            }
+            let saved = SettingsManager::create(dir.path(), Some(&agent));
+            assert_eq!(saved.efficiency_flags(true), [true; 6]);
+            assert_eq!(saved.transport(), "sse");
+            assert!(Arc::ptr_eq(&old, &ui.session()));
+            old.steer("待处理", vec![]);
+            send(&mut ui, "\x1b");
+            let now = ui.session();
+            assert!(!Arc::ptr_eq(&old, &now));
+            assert!(Arc::ptr_eq(&old.verification, &now.verification));
+            assert!(now.agent.has_queued_messages());
+            assert_eq!(ui.editor.borrow().text(), "草稿");
+            assert_eq!(
+                old.session_manager.lock().unwrap().session_id(),
+                now.session_manager.lock().unwrap().session_id()
+            );
+            assert!(now.agent.system_prompt().contains("Issue independent"));
+            for name in ["grep", "find"] {
+                assert!(now.agent.tools().iter().any(|t| t.name() == name));
+            }
+            ui.open_settings_picker();
+            for _ in 0..7 {
+                send(&mut ui, "\x1b[B");
+            }
+            for key in ["\r", "\r", "\x1b"] {
+                send(&mut ui, key);
+            }
+            assert!(Arc::ptr_eq(&now, &ui.session()));
+            ui.shutdown();
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn settings_arrow_navigation() {
         let term = VirtualTerminal::new(100, 40);
         let (mut ui, _d) = make_ui(&term);

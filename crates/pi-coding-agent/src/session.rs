@@ -203,6 +203,7 @@ pub struct AgentSession {
     /// Problems found while loading resources (skills), for stderr.
     pub diagnostics: Vec<ResourceDiagnostic>,
     pub verification: Arc<crate::verification_tracker::VerificationTracker>,
+    batch_diagnostics: Arc<crate::verification_tracker::BatchDiagnosticsRunner>,
     pub telemetry: Arc<crate::telemetry::CacheTelemetry>,
     pub stall: Arc<crate::telemetry::StallTracker>,
     model: Arc<Mutex<Option<Model>>>,
@@ -230,6 +231,11 @@ pub(super) fn refresh_model_section(messages: &mut [AgentMessage], model: &Model
 
 impl AgentSession {
     pub fn new(o: SessionOptions) -> Result<Self, String> {
+        Self::build(o, None)
+    }
+
+    // 菜单只更新本会话的偏好，保留修改代数、已诊断批次及队列状态。
+    pub(crate) fn build(o: SessionOptions, previous: Option<&Self>) -> Result<Self, String> {
         let settings = o.settings.read();
         let extensions = o.extensions.unwrap_or_else(ExtensionRunner::empty);
         let manager = o.session_manager.unwrap_or_else(|| {
@@ -252,7 +258,7 @@ impl AgentSession {
             settings.default_tools(),
         )?;
         let current_model = Arc::new(Mutex::new(o.model.clone()));
-        let verification = Arc::new(crate::verification_tracker::VerificationTracker::new());
+        let verification = previous.map(|s| s.verification.clone()).unwrap_or_default();
         let tools_options = ToolsOptions {
             bash: BashToolOptions {
                 command_prefix: settings.shell_command_prefix(),
@@ -385,13 +391,17 @@ impl AgentSession {
         };
         let block_images = settings.block_images();
         let events = SessionEventBus::default();
-        let run = Arc::new(RunState::default());
-        let batch_diagnostics = Arc::new(crate::verification_tracker::BatchDiagnosticsRunner::new(
-            o.cwd.clone(),
-            o.project_trusted,
-            o.settings.clone(),
-            verification.clone(),
-        ));
+        let run = previous.map(|s| s.run.clone()).unwrap_or_default();
+        let batch_diagnostics = previous
+            .map(|s| s.batch_diagnostics.clone())
+            .unwrap_or_else(|| {
+                Arc::new(crate::verification_tracker::BatchDiagnosticsRunner::new(
+                    o.cwd.clone(),
+                    o.project_trusted,
+                    o.settings.clone(),
+                    verification.clone(),
+                ))
+            });
         let telemetry = Arc::new(crate::telemetry::CacheTelemetry::new(
             o.settings.clone(),
             &o.agent_dir,
@@ -437,7 +447,7 @@ impl AgentSession {
             compactor: Some(compactor),
             settings: Some(o.settings.clone()),
             verification: Some(verification.clone()),
-            batch_diagnostics: Some(batch_diagnostics),
+            batch_diagnostics: Some(batch_diagnostics.clone()),
             telemetry: Some(telemetry.clone()),
             stall: Some(stall.clone()),
         }));
@@ -470,6 +480,7 @@ impl AgentSession {
                 .chain(templates.diagnostics)
                 .collect(),
             verification,
+            batch_diagnostics,
             telemetry,
             stall,
             model: current_model,
