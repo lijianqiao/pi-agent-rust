@@ -1881,6 +1881,22 @@ impl InteractiveUi {
     fn open_settings_picker_selected(&mut self, selected: Option<&str>) {
         let s = self.session();
         let on = |b: bool| if b { "on" } else { "off" };
+        let settings = s.settings.read();
+        let mut efficiency = settings.efficiency_mode(true).to_owned();
+        if settings.efficiency_flags(true) != settings.efficiency_flags(false) {
+            efficiency.push_str(&format!(
+                " ({}: {})",
+                if settings.project_settings().get("experimental").is_some() {
+                    "project"
+                } else {
+                    "override"
+                },
+                settings.efficiency_mode(false)
+            ));
+        }
+        if settings.experimental_codex_zstd() && !pi_ai::supports_codex_zstd() {
+            efficiency.push_str(" (Zstd unavailable)");
+        }
         let items = vec![
             SelectItem::new("autoCompact", "Auto-compact")
                 .with_description(on(s.auto_compaction_enabled()).to_string()),
@@ -1895,9 +1911,11 @@ impl InteractiveUi {
             SelectItem::new("theme", "Theme").with_description(self.theme_setting.clone()),
             SelectItem::new("thinking", "Thinking level")
                 .with_description(s.thinking_level().as_str().to_string()),
+            SelectItem::new("efficiency", "Efficiency mode").with_description(efficiency),
             SelectItem::new("checkForUpdates", "Check for updates")
-                .with_description(on(s.settings.read().check_for_updates()).to_string()),
+                .with_description(on(settings.check_for_updates()).to_string()),
         ];
+        drop(settings);
         let p = Picker::new(&self.theme, "Settings", items)
             .with_compact_value_column()
             .without_search()
@@ -2075,6 +2093,10 @@ impl InteractiveUi {
                     .without_search()
                     .with_selected(&current);
                 return self.open_picker(PickerKind::Theme, p);
+            }
+            "efficiency" => {
+                s.settings.write().toggle_efficiency();
+                ("experimental", None)
             }
             "checkForUpdates" => {
                 let enabled = !s.settings.read().check_for_updates();

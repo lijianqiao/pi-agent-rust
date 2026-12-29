@@ -213,7 +213,38 @@ enum Scope2 {
     Project,
 }
 
+const EFFICIENCY_KEYS: [&str; 6] = [
+    "parallelPromptRules",
+    "searchPromptRules",
+    "codemodeInlineSignatures",
+    "verificationTracker",
+    "stallHints",
+    "codexZstd",
+];
+
 impl SettingsManager {
+    pub(crate) fn efficiency_flags(&self, global: bool) -> [bool; 6] {
+        let source = if global { &self.global } else { &self.merged };
+        EFFICIENCY_KEYS.map(|key| source["experimental"][key].as_bool().unwrap_or(false))
+    }
+
+    pub(crate) fn efficiency_mode(&self, global: bool) -> &'static str {
+        match self.efficiency_flags(global) {
+            [true, true, true, true, true, true] => "on",
+            [false, false, false, false, false, false] => "off",
+            _ => "custom",
+        }
+    }
+
+    pub(crate) fn toggle_efficiency(&mut self) {
+        let enable = self.efficiency_mode(true) != "on";
+        for key in EFFICIENCY_KEYS {
+            self.stage(Scope::Global, "experimental", Some(key), json!(enable));
+        }
+        self.remerge();
+        self.save(Scope2::Global);
+    }
+
     pub fn create(cwd: &Path, agent_dir: Option<&Path>) -> Self {
         Self::for_project(cwd, agent_dir, true)
     }
@@ -1066,6 +1097,33 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(agent.join("settings.json")).unwrap())
                 .unwrap();
         assert_eq!(saved["checkForUpdates"], json!(false));
+    }
+
+    #[test]
+    fn efficiency_updates_only_six_global_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = dir.path().join("agent");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(dir.path().join(".pi")).unwrap();
+        let path = agent.join("settings.json");
+        std::fs::write(&path,r#"{"experimental":{"cacheTelemetry":true,"parallelPromptRules":true,"batchDiagnostics":true,"future":7},"transport":"sse"}"#).unwrap();
+        let project = dir.path().join(".pi/settings.json");
+        let raw = r#"{"experimental":{"parallelPromptRules":false}}"#;
+        std::fs::write(&project, raw).unwrap();
+        let load = || SettingsManager::create(dir.path(), Some(&agent));
+        let mut m = load();
+        assert_eq!(m.efficiency_mode(true), "custom");
+        m.toggle_efficiency();
+        let mut m = load();
+        assert_eq!(m.efficiency_mode(true), "on");
+        assert_eq!(m.efficiency_mode(false), "custom");
+        m.toggle_efficiency();
+        let m = load();
+        assert_eq!(m.efficiency_mode(true), "off");
+        assert!(m.experimental_cache_telemetry() && m.experimental_batch_diagnostics());
+        assert_eq!(m.global["experimental"]["future"], 7);
+        assert_eq!(m.transport(), "sse");
+        assert_eq!(std::fs::read_to_string(project).unwrap(), raw);
     }
 
     #[test]
