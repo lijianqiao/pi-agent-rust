@@ -204,6 +204,8 @@ For a bug report, include the operating system, terminal, `pi-rs --version`, rep
 
 pi-agent-rust is licensed under the [MIT License](LICENSE). Copyright © 2026 lijianqiao.
 
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for full copyright notices and license texts of bundled third-party components:
+
 - Original [pi](https://github.com/badlogic/pi-mono): MIT, copyright © 2026 Earendil Inc.
 - The [built-in model catalog](crates/pi-ai/data/) is based on `@earendil-works/pi-ai@1.10.0` (MIT), with subsequent upstream syncs (including Anthropic 1.11.0) and local compatibility updates (44 catalog files, 43 chat providers).
 - The [HTML export template](crates/pi-coding-agent/assets/export-html/) comes from pi (MIT). Its bundled libraries retain their own license notices: highlight.js (BSD-3-Clause), marked and marked-cjk-friendly (MIT).

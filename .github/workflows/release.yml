@@ -169,7 +169,7 @@ jobs:
           mkdir -p "$stage_dir"
           cp "target/${TARGET}/release/${BIN_NAME}" "${stage_dir}/${BIN_NAME}"
           chmod +x "${stage_dir}/${BIN_NAME}"
-          cp LICENSE README.md README_zh.md "$stage_dir/"
+          cp LICENSE THIRD_PARTY_NOTICES.md README.md README_zh.md "$stage_dir/"
           tar -C dist -czf "dist/${pkg_name}.${ARCHIVE_EXT}" "$pkg_name"
           rm -rf "$stage_dir"
 
@@ -187,7 +187,7 @@ jobs:
           $stageDir = Join-Path "dist" $pkgName
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
           Copy-Item "target/$env:TARGET/release/$env:BIN_NAME" (Join-Path $stageDir $env:BIN_NAME)
-          Copy-Item "LICENSE", "README.md", "README_zh.md" $stageDir
+          Copy-Item "LICENSE", "THIRD_PARTY_NOTICES.md", "README.md", "README_zh.md" $stageDir
           $archivePath = Join-Path "dist" "$pkgName.$env:ARCHIVE_EXT"
           Compress-Archive -Path $stageDir -DestinationPath $archivePath -Force
           Remove-Item -Recurse -Force $stageDir

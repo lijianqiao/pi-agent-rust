@@ -1,8 +1,9 @@
-# 文档与流程文件（docs/ 全部本地；根目录只保留中英文 README）
+# 文档与流程文件（docs/ 全部本地；根目录只保留中英文 README 与第三方许可声明）
 /docs/
 /*.md
 !/README.md
 !/README_zh.md
+!/THIRD_PARTY_NOTICES.md
 /AGENTS.md
 /.agents/
 /.pi/

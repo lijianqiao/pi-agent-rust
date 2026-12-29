@@ -199,6 +199,8 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 pi-agent-rust 采用 [MIT 许可证](LICENSE)。版权所有 © 2026 lijianqiao。
 
+随附第三方组件的完整版权声明与许可证全文见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)：
+
 - 原版 [pi](https://github.com/badlogic/pi-mono)：MIT，版权所有 © 2026 Earendil Inc.。
 - [内置模型目录](crates/pi-ai/data/) 基于 `@earendil-works/pi-ai@1.10.0`（MIT），包含 Anthropic 1.11.0 等上游同步及局部兼容修订（共 44 份目录、43 个聊天提供商）。
 - [HTML 导出模板](crates/pi-coding-agent/assets/export-html/) 来自原版 pi（MIT）。随附库保留各自的许可证声明：highlight.js（BSD-3-Clause）、marked 和 marked-cjk-friendly（MIT）。
