@@ -140,7 +140,29 @@ pi-rs
 
 交互模式启动时会在后台检查 GitHub 最新发行版（结果在 `update-check.json` 缓存 24 小时），有新版时在顶部标题行给出提示。可在 `/settings` 中关闭 **Check for updates**、在全局 `settings.json` 中设置 `"checkForUpdates": false`，或设置环境变量 `PI_DISABLE_UPDATE_CHECK=1`。
 
-`settings.json` 还支持默认关闭的 `experimental.*` 效率与观测开关（如并行与检索提示、Codemode 短签名内联、验证防误报、脱敏缓存归因观测、无进展停滞提示、受信任项目批次诊断、Codex SSE Zstd 压缩）以及 `transport: "websocket"`（官方预编译版已编入 `codex-zstd` 与 `codex-ws`，源码构建默认不启用，可按需加 `--features codex-zstd,codex-ws`）。
+### 效率模式、工具和传输
+
+输入 `/settings`，在 **Thinking level** 下方选择对应项。每次操作自动写入当前 agent 目录下的 `settings.json`。退出主菜单后，程序会在空闲时一次应用有效变更。受信任项目的设置、命令行限制和运行时覆盖仍然有效。如果已保存但应用失败，请按提示检查后执行 `/reload`。
+
+| 设置 | 默认值 | 操作 |
+| --- | --- | --- |
+| Efficiency mode | `off` | 回车切换并行与检索提示、Codemode 短签名、验证警告、停滞提示和 Codex SSE Zstd。部分开启显示 `custom`，回车后全部开启。关闭会将这六项全部设为关闭。观测日志和批次诊断独立控制。 |
+| Tools | `0/5` | 回车进入，↑↓ 移动，空格或回车勾选 `grep`、`find`、`ls`、`codemode`、`apply_patch`，Esc 返回。新安装默认启用 `read`、`bash`、`edit`、`write`。 |
+| Transport | `auto` | 回车依次切换 `auto`、`sse`、`websocket`。Codex 在自动模式下使用 SSE。未编入 WebSocket 的构建会跳过该项。 |
+
+发行包编入 `codex-zstd` 和 `codex-ws`，源码构建可加 `--features codex-zstd,codex-ws`。压缩仅作用于符合条件的 Codex SSE 请求。要恢复初始工具选择，可以删除全局 `defaultTools` 后执行 `/reload`。这也会删除自定义白名单。
+
+### 技能目录
+
+同名技能按下列顺序保留首个。pi-rs 保留了已有来源的优先级，与原版 pi 的项目优先顺序有差异。
+
+1. 当前 agent 目录的 `skills/`，通常是 `~/.pi-rs/agent/skills/`。
+2. 受信任项目当前目录的 `.pi/skills/`，随后是原有设置路径及显式 `--skill` 路径。
+3. 受信任项目当前目录的 `.pi-rs/skills/`。这里只发现技能。
+4. 受信任项目的 `.agents/skills/`，从当前目录向上搜索到最近的 Git 根目录，包含 worktree 根目录。没有仓库时查到文件系统根。
+5. 用户目录 `~/.agents/skills/`。自定义 agent 目录或使用 `--no-project` 时仍有效。
+
+共享目录使用 `名称/SKILL.md`。升级后，已有共享技能的名称、描述和路径可能进入模型请求。设置 `disable-model-invocation: true` 可从清单隐藏技能，仍可输入 `/skill:名称` 手动调用。要排除用户共享技能 `demo`，可在全局 `skills` 数组中加入 `"!skills/demo"`。修改后执行 `/reload`。用 `--no-project` 跳过项目自动发现，或用 `--no-skills` 跳过默认目录和配置路径，保留显式 `--skill`。
 
 **打开不熟悉的仓库前**，请先检查项目配置、扩展和 MCP 服务器。助手可以使用当前用户的权限修改文件、执行命令。如果只想查看代码，可以限制内置工具，并跳过项目资源、扩展和 MCP：
 

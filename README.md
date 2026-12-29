@@ -145,7 +145,29 @@ Common API key variables include `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `GEM
 
 In interactive mode, `pi-rs` checks GitHub Releases in the background (cached for 24 hours in `update-check.json`) and shows a header notice when a newer version is available. To disable automatic update checks, toggle **Check for updates** in `/settings`, set `"checkForUpdates": false` in global `settings.json`, or set `PI_DISABLE_UPDATE_CHECK=1`.
 
-`settings.json` also supports opt-in (default-off) `experimental.*` switches (parallel/search prompt rules, Codemode inline signatures, verification masking warnings, redacted cache telemetry, stall hints, trusted-project batch diagnostics, and Codex SSE Zstd compression) as well as `transport: "websocket"`. Official prebuilt binaries include `codex-zstd` and `codex-ws`; source builds keep them optional via `--features codex-zstd,codex-ws`.
+### Efficiency, tools and transport
+
+Open `/settings` and move down from **Thinking level**. Each change saves to the current agent directory’s `settings.json`. Leaving the main menu applies the effective changes together when idle. Trusted project settings, command-line restrictions and runtime overrides still apply. If a saved change cannot be applied, check the warning and run `/reload`.
+
+| Setting | Default | Controls |
+| --- | --- | --- |
+| Efficiency mode | `off` | Enter toggles parallel and search guidance, inline Codemode signatures, verification warnings, stall hints and Codex SSE Zstd. Mixed selections show `custom`. Enter turns all six on. Turning it off clears all six. Telemetry and automatic diagnostics stay independent. |
+| Tools | `0/5` | Enter opens the checklist. Use ↑/↓ and Space or Enter to toggle `grep`, `find`, `ls`, `codemode` and `apply_patch`. Esc returns to Settings. New installations start with `read`, `bash`, `edit` and `write`. |
+| Transport | `auto` | Enter cycles through `auto`, `sse` and `websocket`. Codex uses SSE in auto mode. Builds without WebSocket support skip that choice. |
+
+Release builds include `codex-zstd` and `codex-ws`. For source builds add `--features codex-zstd,codex-ws`. Compression applies only to eligible Codex SSE requests. To restore the original tool selection, remove the global `defaultTools` key and run `/reload`. This also removes a custom whitelist.
+
+### Skill discovery
+
+The first skill with a given name wins. pi-rs keeps its existing precedence when adding shared skills, which differs from upstream pi’s project-first order.
+
+1. `skills/` under the agent directory, normally `~/.pi-rs/agent/skills/`.
+2. Trusted current project’s `.pi/skills/`, then existing configured and explicit `--skill` paths.
+3. Trusted current project’s `.pi-rs/skills/`. Only skills are discovered here.
+4. Trusted project’s `.agents/skills/`, nearest first through the closest Git root (including worktrees), or the filesystem root if there is no repository.
+5. `~/.agents/skills/` even with a custom agent directory or `--no-project`.
+
+Use `name/SKILL.md` in shared directories. After upgrading, existing shared names, descriptions and paths may appear in model requests. A skill marked `disable-model-invocation: true` stays off that list and can still be invoked with `/skill:name`. To exclude the shared user skill `demo`, add `"!skills/demo"` to the global `skills` array. Run `/reload` after changes. Use `--no-project` to skip automatic project discovery or `--no-skills` to skip defaults and settings while retaining explicit `--skill` paths.
 
 **Before opening an unfamiliar repository**, review its project settings, extensions, and MCP servers. The agent can change files and execute commands with your permissions. To limit the built-in tools to inspection and skip project resources, extensions, and MCP, run:
 
