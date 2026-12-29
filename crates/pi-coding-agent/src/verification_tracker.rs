@@ -44,6 +44,7 @@ pub enum VerificationState {
 pub struct VerificationRecord {
     pub kind: String,
     pub state: VerificationState,
+    command: Option<String>,
 }
 
 #[derive(Default)]
@@ -85,9 +86,15 @@ impl VerificationTracker {
 
     pub fn record_state(&self, kind: impl Into<String>, state: VerificationState) {
         *self.last.lock().unwrap() = Some(VerificationRecord {
+            command: None,
             kind: kind.into(),
             state,
         });
+    }
+
+    fn can_reuse(&self, command: &str) -> bool {
+        self.last_record().is_some_and(|r|r.command.as_deref()==Some(command.trim()) &&
+            matches!(r.state,VerificationState::Passed{generation} if generation==self.current_generation()))
     }
 
     /// 观察一次 `bash` 工具执行结果。
@@ -100,6 +107,25 @@ impl VerificationTracker {
         details: &Value,
         is_error: bool,
         emit_warnings: bool,
+    ) -> Option<String> {
+        self.observe_started(
+            command,
+            text,
+            details,
+            is_error,
+            emit_warnings,
+            self.current_generation(),
+        )
+    }
+
+    pub(crate) fn observe_started(
+        &self,
+        command: &str,
+        text: &str,
+        details: &Value,
+        is_error: bool,
+        emit_warnings: bool,
+        started: u64,
     ) -> Option<String> {
         let is_verify = is_verification_command(command);
         let mutates = command_may_mutate_files(command);
@@ -123,9 +149,7 @@ impl VerificationTracker {
             .map(PathBuf::from);
         let first_error = extract_first_error(text);
         let has_failure_marker = first_error.is_some() || contains_failure_marker(text);
-        let has_pipe = command_has_unprotected_pipe(command);
-        let has_bg = command_has_background_job(command);
-        let log_read = command_reads_log(command);
+        let uncertain = uncertain_status(command) || exit_code != Some(0) || started != generation;
 
         if !is_verify && !has_failure_marker {
             return None;
@@ -154,7 +178,7 @@ impl VerificationTracker {
         }
 
         // 外层退出码为 0（或未报错），排查是否被管道、后台任务或仅读日志掩盖。
-        if has_failure_marker && (has_pipe || has_bg || log_read || !is_verify) {
+        if has_failure_marker {
             let err_hint = first_error.clone();
             self.record_state(
                 kind,
@@ -176,23 +200,27 @@ impl VerificationTracker {
             return None;
         }
 
-        if is_verify && (has_pipe || has_bg) {
+        if is_verify && uncertain {
             self.record_state(
                 kind,
                 VerificationState::StatusUnknown {
-                    reason: "pipeline_or_background".into(),
+                    reason: "indirect_or_stale".into(),
                 },
             );
             if emit_warnings {
                 return Some(
-                    "[Verification warning: this check used a pipeline or background job so the underlying process exit status is unknown; do not report it as passed until you obtain its direct exit status.]".into(),
+                    "[Verification warning: the current revision or direct check exit status is unknown; do not report it as passed until you obtain its direct exit status.]".into(),
                 );
             }
             return None;
         }
 
         if is_verify {
-            self.record_state(kind, VerificationState::Passed { generation });
+            *self.last.lock().unwrap() = Some(VerificationRecord {
+                kind,
+                state: VerificationState::Passed { generation },
+                command: Some(command.trim().to_owned()),
+            });
         }
         None
     }
@@ -223,7 +251,11 @@ pub fn is_verification_command(command: &str) -> bool {
         "mypy",
         "ruff check",
     ];
-    patterns.iter().any(|p| lower.contains(p))
+    let cmd = lower.trim_start();
+    patterns.iter().any(|p| {
+        cmd.strip_prefix(p)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace))
+    })
 }
 
 fn verification_kind(command: &str) -> String {
@@ -268,11 +300,50 @@ fn command_may_mutate_files(command: &str) -> bool {
     .any(|p| lower.contains(p))
 }
 
-fn command_reads_log(command: &str) -> bool {
-    let trimmed = command.trim_start().to_ascii_lowercase();
-    ["cat ", "tail ", "head ", "less ", "more ", "rg ", "grep "]
-        .iter()
-        .any(|p| trimmed.starts_with(p))
+// 只认可可直接核实退出码的单命令。复合 shell 语法即便最后成功也不能为前序步骤背书。
+fn uncertain_status(command: &str) -> bool {
+    command_has_unprotected_pipe(command)
+        || command_has_background_job(command)
+        || command.contains(['|', ';', '\n', '\r', '\x60', '$', '(', ')'])
+        || command.contains("&&")
+}
+
+// 在日志进入滚动尾缓冲之前逐行检查。只留一行和首错位置，超长行有固定上限。
+#[derive(Default)]
+pub(crate) struct FirstError {
+    line: Vec<u8>,
+    first: Option<String>,
+    done: bool,
+}
+impl FirstError {
+    pub(crate) fn append(&mut self, data: &[u8]) {
+        for part in data.split_inclusive(|b| *b == b'\n') {
+            if self.done {
+                break;
+            }
+            let n = part.len().min(4096 - self.line.len());
+            self.line.extend_from_slice(&part[..n]);
+            if part.ends_with(b"\n") {
+                let line = String::from_utf8_lossy(&self.line);
+                if let Some(first) = &mut self.first {
+                    if line.trim_start().starts_with("--> ") {
+                        first.push_str(&format!(
+                            " ({})",
+                            line.trim().chars().take(120).collect::<String>()
+                        ));
+                    }
+                    self.done = true;
+                } else {
+                    self.first = extract_first_error(&line);
+                }
+                self.line.clear();
+            }
+        }
+    }
+    pub(crate) fn finish(mut self) -> Option<String> {
+        self.append(b"\n");
+        self.first
+    }
 }
 
 /// 检测命令中是否存在未受 `pipefail` 保护的管道 `|`（忽略 `||` 与引号内字符）。
@@ -407,7 +478,13 @@ pub struct BatchDiagnosticsOutcome {
 
 impl BatchDiagnosticsOutcome {
     pub fn to_agent_message(&self) -> AgentMessage {
-        AgentMessage::user(self.text.clone())
+        AgentMessage::Custom(pi_agent::types::CustomMessage {
+            custom_type: "pi-rs:batch-diagnostics".into(),
+            content: pi_ai::MessageContent::Text(self.text.clone()),
+            display: true,
+            details: None,
+            timestamp: chrono::Utc::now().timestamp_millis(),
+        })
     }
 }
 
@@ -462,7 +539,7 @@ impl BatchDiagnosticsRunner {
             return None;
         }
         if self.settings.read().experimental_verification_tracker()
-            && self.verification.has_valid_pass_for_current()
+            && self.verification.can_reuse(&cmd)
         {
             self.last_diagnosed_generation
                 .store(current, Ordering::SeqCst);
@@ -485,6 +562,7 @@ impl BatchDiagnosticsRunner {
     pub async fn run_once(&self, cancel: &CancellationToken) -> Option<BatchDiagnosticsOutcome> {
         let (cmd, timeout, shell_path, generation) = self.pending_run()?;
         let mut output = OutputAccumulator::new("pi-diag");
+        let mut first = FirstError::default();
         let exec = exec_shell(
             &cmd,
             &self.cwd,
@@ -492,7 +570,10 @@ impl BatchDiagnosticsRunner {
             shell_path.as_deref(),
             Some(timeout),
             cancel,
-            |chunk| output.append(chunk),
+            |chunk| {
+                first.append(chunk);
+                output.append(chunk)
+            },
         )
         .await;
         output.finish();
@@ -506,7 +587,40 @@ impl BatchDiagnosticsRunner {
         self.last_diagnosed_generation
             .store(generation, Ordering::SeqCst);
 
+        let first_error = first
+            .finish()
+            .or_else(|| extract_first_error(&snapshot.content));
         match exec {
+            Ok(ExecOutcome::Exited(Some(0)))
+                if uncertain_status(&cmd)
+                    || generation != self.verification.current_generation()
+                    || first_error.is_some()
+                    || contains_failure_marker(&snapshot.content) =>
+            {
+                let status = if first_error.is_some() || contains_failure_marker(&snapshot.content)
+                {
+                    VerificationState::PipelineMaskedFailure {
+                        generation,
+                        first_error: first_error.clone(),
+                    }
+                } else {
+                    VerificationState::StatusUnknown {
+                        reason: "indirect_or_stale".into(),
+                    }
+                };
+                if record_tracker {
+                    self.verification.record_state("batch-diagnostics", status);
+                }
+                Some(BatchDiagnosticsOutcome {
+                    passed: false,
+                    text: format!(
+                        "[Batch diagnostics unverified: {cmd}] {}",
+                        first_error
+                            .as_deref()
+                            .unwrap_or("Obtain a direct exit status on the latest revision.")
+                    ),
+                })
+            }
             Ok(ExecOutcome::Exited(Some(0))) => {
                 if record_tracker {
                     self.verification.record_state(
@@ -548,7 +662,6 @@ impl BatchDiagnosticsRunner {
                 })
             }
             Ok(ExecOutcome::Exited(code)) => {
-                let first_error = extract_first_error(&snapshot.content);
                 if record_tracker {
                     self.verification.record_state(
                         "batch-diagnostics",
@@ -559,7 +672,10 @@ impl BatchDiagnosticsRunner {
                         },
                     );
                 }
-                let excerpt = truncate_diagnostic_head(&snapshot.content);
+                let mut excerpt = truncate_diagnostic_head(&snapshot.content);
+                if let Some(error) = first_error.filter(|e| !excerpt.contains(e)) {
+                    excerpt = truncate_diagnostic_head(&format!("{error}\n{excerpt}"));
+                }
                 let code_str = code.map_or_else(|| "unknown".into(), |c| c.to_string());
                 let mut text =
                     format!("[Batch diagnostics failed (exit {code_str}): {cmd}]\n{excerpt}");
@@ -640,6 +756,57 @@ mod tests {
             Some(VerificationState::StatusUnknown { .. })
         ));
         assert!(!tracker.has_valid_pass_for_current());
+    }
+
+    #[test]
+    fn captures_split_first_error_before_tail_truncation() {
+        let mut scan = FirstError::default();
+        scan.append(b"error[E03");
+        scan.append(b"08]: mismatch\n  --> src/lib.rs:1:5\n");
+        scan.append(&vec![b'x'; 100_000]);
+        assert_eq!(
+            scan.finish().unwrap(),
+            "error[E0308]: mismatch (--> src/lib.rs:1:5)"
+        );
+    }
+    #[test]
+    fn verification_requires_direct_exit_and_matching_command() {
+        let tracker = VerificationTracker::new();
+        let ok = json!({"structuredContent":{"exit_code":0}});
+        for command in [
+            "echo 'cargo test'",
+            "cargo test || true",
+            "cargo test; echo done",
+            "cargo test | tail",
+            "cargo test && cargo fmt",
+        ] {
+            tracker.observe_bash_result(command, "", &ok, false, true);
+            assert!(!tracker.has_valid_pass_for_current(), "{command}");
+        }
+        tracker.observe_bash_result("cargo test", "", &Value::Null, false, true);
+        assert!(!tracker.has_valid_pass_for_current());
+    }
+
+    #[tokio::test]
+    async fn verification_rejects_masked_diagnostic() {
+        use crate::settings::SettingsManager;
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join(".pi");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("settings.json"),json!({"experimental":{"batchDiagnostics":true,"verificationTracker":true},"diagnostics":{"command":"echo 'test result: FAILED' | tail -n 1"}}).to_string()).unwrap();
+        let settings = Arc::new(SharedSettings::new(SettingsManager::for_project(
+            dir.path(),
+            Some(&dir.path().join("agent")),
+            true,
+        )));
+        let tracker = Arc::new(VerificationTracker::new());
+        let runner =
+            BatchDiagnosticsRunner::new(dir.path().to_owned(), true, settings, tracker.clone());
+        tracker.note_mutation();
+        let res = runner.run_once(&CancellationToken::new()).await.unwrap();
+        assert!(!res.passed);
+        assert!(!tracker.has_valid_pass_for_current());
+        assert!(runner.run_once(&CancellationToken::new()).await.is_none());
     }
 
     #[test]
@@ -752,26 +919,36 @@ mod tests {
         assert!(runner.run_once(&CancellationToken::new()).await.is_none());
         assert!(!marker.exists());
 
-        // 门禁 2：受信任但已有当前代数通过记录 -> 复用结果，不重复启动子进程
+        // 门禁 2：只复用范围和代数都匹配的检查。
         let trusted_settings = Arc::new(SharedSettings::new(SettingsManager::for_project(
             dir.path(),
             Some(&agent),
             true,
         )));
-        tracker.record_state(
-            "cargo-test",
-            VerificationState::Passed {
-                generation: tracker.current_generation(),
-            },
-        );
+        // 相同代数的其他命令不能替代配置的检查。
+        let ok = json!({"structuredContent":{"exit_code":0}});
+        tracker.observe_bash_result("cargo check", "", &ok, false, true);
+        assert!(!tracker.can_reuse(&cmd));
+        assert!(tracker.can_reuse("cargo check"));
+        let start = tracker.current_generation();
+        tracker.note_mutation();
+        tracker.observe_started("cargo check", "", &ok, false, true, start);
+        assert!(!tracker.can_reuse("cargo check"));
         let runner = BatchDiagnosticsRunner::new(
             dir.path().to_path_buf(),
             true,
             trusted_settings.clone(),
             tracker.clone(),
         );
-        assert!(runner.run_once(&CancellationToken::new()).await.is_none());
-        assert!(!marker.exists());
+        assert!(
+            runner
+                .run_once(&CancellationToken::new())
+                .await
+                .unwrap()
+                .passed
+        );
+        assert!(marker.exists());
+        std::fs::remove_file(&marker).unwrap();
 
         // 再次修改文件后代数推进 -> 真正执行诊断一次，同代数二次调用不重复跑
         tracker.note_mutation();

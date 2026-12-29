@@ -252,12 +252,17 @@ impl AgentSession {
             settings.default_tools(),
         )?;
         let current_model = Arc::new(Mutex::new(o.model.clone()));
+        let verification = Arc::new(crate::verification_tracker::VerificationTracker::new());
         let tools_options = ToolsOptions {
             bash: BashToolOptions {
                 command_prefix: settings.shell_command_prefix(),
                 shell_path: settings.shell_path(),
                 session_env: None,
                 spawn_hook: None,
+                verification: Some((
+                    verification.clone(),
+                    settings.experimental_verification_tracker(),
+                )),
             },
             disable_image_resize: !settings.image_auto_resize(),
             image_unsupported_model: None,
@@ -370,7 +375,6 @@ impl AgentSession {
         let block_images = settings.block_images();
         let events = SessionEventBus::default();
         let run = Arc::new(RunState::default());
-        let verification = Arc::new(crate::verification_tracker::VerificationTracker::new());
         let batch_diagnostics = Arc::new(crate::verification_tracker::BatchDiagnosticsRunner::new(
             o.cwd.clone(),
             o.project_trusted,

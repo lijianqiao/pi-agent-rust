@@ -45,6 +45,7 @@ pub struct BashToolOptions {
     /// `None` hides the PI_* guideline and variables.
     pub session_env: Option<SessionEnvFn>,
     pub spawn_hook: Option<SpawnHook>,
+    pub verification: Option<(Arc<crate::verification_tracker::VerificationTracker>, bool)>,
 }
 
 pub struct BashTool {
@@ -411,6 +412,12 @@ impl AgentTool for BashTool {
                 ..Default::default()
             });
         };
+        let generation = self
+            .options
+            .verification
+            .as_ref()
+            .map(|(v, _)| v.current_generation());
+        let mut first = crate::verification_tracker::FirstError::default();
         let outcome = exec_shell(
             &ctx.command,
             &ctx.cwd,
@@ -419,6 +426,9 @@ impl AgentTool for BashTool {
             timeout,
             &cancel,
             |data| {
+                if generation.is_some() {
+                    first.append(data);
+                }
                 output.append(data);
                 dirty = true;
                 // Throttle: at most one partial update per BASH_UPDATE_THROTTLE_MS.
@@ -437,9 +447,41 @@ impl AgentTool for BashTool {
         output.close_temp_file();
         let snapshot = output.snapshot(true);
         let outcome = match outcome {
-            Ok(o) => o,
-            Err(e) => return Err(e),
+            Ok(outcome) => outcome,
+            Err(e) => {
+                if let Some((tracker, _)) = &self.options.verification {
+                    tracker.observe_bash_result(&ctx.command, "", &Value::Null, true, false);
+                }
+                return Err(e);
+            }
         };
+        let mut warning = None;
+        if let (Some((tracker, warn)), Some(generation)) = (&self.options.verification, generation)
+        {
+            let (code, status) = match &outcome {
+                ExecOutcome::Exited(code) => (*code, ""),
+                ExecOutcome::TimedOut { .. } => (None, "Command timed out"),
+                ExecOutcome::Aborted => (None, "Command aborted"),
+            };
+            let path = match &snapshot.full_output_file {
+                Some(OutputFileResult::Saved(p)) => Some(p),
+                _ => None,
+            };
+            let details = json!({"structuredContent":{"exit_code":code},"fullOutputPath":path});
+            let evidence = format!(
+                "{status}\n{}\n{}",
+                first.finish().unwrap_or_default(),
+                snapshot.content
+            );
+            warning = tracker.observe_started(
+                &ctx.command,
+                &evidence,
+                &details,
+                code != Some(0),
+                *warn,
+                generation,
+            );
+        }
         match outcome {
             ExecOutcome::Aborted => {
                 let (text, _) = format_output(&snapshot, output.last_line_bytes(), "");
@@ -496,6 +538,10 @@ impl AgentTool for BashTool {
                         terminate: false,
                     });
                 }
+                let text = match warning {
+                    Some(note) => append_status(&text, &note),
+                    None => text,
+                };
                 Ok(AgentToolResult {
                     content: vec![pi_ai::Content::text(text)],
                     details,

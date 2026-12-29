@@ -237,10 +237,6 @@ impl AgentHooks for CodingHooks {
             .as_ref()
             .and_then(|o| o.content.as_deref())
             .unwrap_or(&ctx.result.content);
-        let effective_details = ext_override
-            .as_ref()
-            .and_then(|o| o.details.as_ref())
-            .unwrap_or(&ctx.result.details);
         let effective_is_error = ext_override
             .as_ref()
             .and_then(|o| o.is_error)
@@ -262,25 +258,6 @@ impl AgentHooks for CodingHooks {
                     .is_some_and(|a| !a.is_empty());
             if applied || (!ctx.is_error && matches!(name, "edit" | "write" | "apply_patch")) {
                 verification.note_mutation();
-            } else if ctx.tool_call.name == "bash" {
-                let emit_warnings = self
-                    .settings
-                    .as_ref()
-                    .is_some_and(|s| s.read().experimental_verification_tracker());
-                let cmd = ctx
-                    .args
-                    .get("command")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or_default();
-                if let Some(warn) = verification.observe_bash_result(
-                    cmd,
-                    &outcome_text,
-                    effective_details,
-                    effective_is_error,
-                    emit_warnings,
-                ) {
-                    extra_notes.push(warn);
-                }
             }
         }
 
