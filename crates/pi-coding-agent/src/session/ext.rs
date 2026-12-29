@@ -81,6 +81,17 @@ impl AgentSession {
         self.agent.append_message(message);
     }
 
+    // 同一会话更换 Agent 后沿用原有事件队列，保持顺序且不重复触发 session_start。
+    pub(super) fn forward_extension_events(&self) {
+        if let Some(tx) = self.run.extension_events.get().cloned() {
+            self.subscribe(move |e| {
+                if let Some(v) = agent_event_for_extensions(e) {
+                    let _ = tx.send(v);
+                }
+            });
+        }
+    }
+
     /// Bind the extensions to this session, forward agent events to them and fire
     /// `session_start` (`reason`: startup, new, resume, fork).
     pub async fn start_extensions(self: &Arc<Self>, reason: &str) {
@@ -92,11 +103,10 @@ impl AgentSession {
         // Agent listeners are synchronous; events go through a channel to one task so
         // extensions see them in order.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        self.subscribe(move |e| {
-            if let Some(v) = agent_event_for_extensions(e) {
-                let _ = tx.send(v);
-            }
-        });
+        if self.run.extension_events.set(tx).is_err() {
+            return;
+        }
+        self.forward_extension_events();
         let weak = Arc::downgrade(&runner);
         tokio::spawn(async move {
             while let Some(v) = rx.recv().await {

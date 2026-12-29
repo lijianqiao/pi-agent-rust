@@ -247,6 +247,58 @@ async fn rust_extension_events_tools_and_commands() {
     assert!(seen.contains(&"ping:hi there".to_string()));
 }
 
+#[tokio::test]
+async fn settings_refresh_preserves_extension_events_and_active_tools() {
+    let ext = Arc::new(TestExt::default());
+    let dir = tempfile::tempdir().unwrap();
+    let settings = Arc::new(SharedSettings::new(SettingsManager::in_memory(json!({}))));
+    let registry = ModelRegistry::new(Arc::new(AuthStorage::in_memory(Default::default())), None);
+    let mut o = SessionOptions::new(
+        dir.path().to_owned(),
+        dir.path().join("agent"),
+        settings.clone(),
+        registry,
+    );
+    o.extensions = Some(ExtensionRunner::new(vec![ext.clone()]));
+    o.model = Some(FauxProvider::model());
+    o.no_skills = true;
+    o.no_context_files = true;
+    let rt = crate::modes::runtime::SessionRuntime::new(
+        o.template(),
+        AgentSession::new(o).unwrap(),
+        |_| (0, 0),
+    );
+    let old = rt.session();
+    old.start_extensions("startup").await;
+    old.set_active_tools(&["read".into(), "hello".into()]);
+    settings.write().toggle_tool("grep").unwrap();
+    rt.apply_menu_settings().unwrap();
+    settings.write().toggle_efficiency();
+    rt.apply_menu_settings().unwrap();
+    let now = rt.session();
+    let fake = FauxProvider::new();
+    fake.push_all(vec![FauxResponse::text("done")]);
+    now.agent.set_stream_fn(Arc::new(move |m, c, o| {
+        use pi_ai::provider::ApiProvider;
+        fake.stream(m, c, o)
+    }));
+    now.prompt("hello", vec![]).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !ext.seen.lock().unwrap().iter().any(|e| e == "agent_end") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("设置更新后扩展仍应收到 agent_end");
+    let seen = ext.seen.lock().unwrap();
+    for key in ["session_start", "agent_end"] {
+        assert_eq!(seen.iter().filter(|e| e.as_str() == key).count(), 1);
+    }
+    let mut names = now.tool_names_active();
+    names.sort();
+    assert_eq!(names, ["grep", "hello", "read"]);
+}
+
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/extensions")

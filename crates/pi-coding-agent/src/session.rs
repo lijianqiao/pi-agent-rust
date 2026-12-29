@@ -488,6 +488,19 @@ impl AgentSession {
         if o.no_tools != Some(NoTools::All) {
             session.refresh_extension_tools();
         }
+        if let Some(old) = previous {
+            // 保留扩展主动选取的工具，只增减本次菜单变更的内置工具。
+            let mut active = old.tool_names_active();
+            active
+                .retain(|name| !old.tool_names.contains(name) || session.tool_names.contains(name));
+            for name in &session.tool_names {
+                if !old.tool_names.contains(name) && !active.contains(name) {
+                    active.push(name.clone());
+                }
+            }
+            session.set_active_tools(&active);
+            session.forward_extension_events();
+        }
         Ok(session)
     }
 

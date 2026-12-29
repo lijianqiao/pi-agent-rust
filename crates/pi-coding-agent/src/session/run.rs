@@ -19,6 +19,8 @@ pub(super) struct RunState {
     pub bash_cancels: Mutex<Vec<CancellationToken>>,
     retry_cancel: Mutex<Option<CancellationToken>>,
     busy: tokio::sync::Mutex<()>,
+    pub(super) extension_events:
+        std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<serde_json::Value>>,
 }
 
 #[derive(Clone)]
@@ -253,6 +255,11 @@ impl AutoCompactor {
 }
 
 impl AgentSession {
+    // 包含尚未开始流式输出的鉴权、压缩以及重试间隔。
+    pub(crate) fn run_busy(&self) -> bool {
+        self.run.busy.try_lock().is_err()
+    }
+
     pub fn conversation_messages(&self) -> Vec<AgentMessage> {
         self.messages()
             .into_iter()

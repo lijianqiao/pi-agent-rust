@@ -194,6 +194,7 @@ pub struct InteractiveUi {
     pending_tools: HashMap<String, Rc<RefCell<ToolExecutionView>>>,
     expandables: Vec<Rc<RefCell<dyn Expandable>>>,
     assistant_views: Vec<Rc<RefCell<AssistantMessageView>>>,
+    pending_prompts: usize,
     running_bash: Option<Rc<RefCell<BashExecutionView>>>,
     loader: Option<Rc<RefCell<Loader>>>,
     last_status: Option<ComponentRef>,
@@ -300,6 +301,7 @@ impl InteractiveUi {
             pending_tools: HashMap::new(),
             expandables: Vec::new(),
             assistant_views: Vec::new(),
+            pending_prompts: 0,
             running_bash: None,
             loader: None,
             last_status: None,
@@ -860,7 +862,7 @@ impl InteractiveUi {
                 }
                 self.show_status("Navigated to selected point");
             }
-            UiMsg::PromptDone => {}
+            UiMsg::PromptDone => self.pending_prompts = self.pending_prompts.saturating_sub(1),
             UiMsg::Sessions(generation, items) => {
                 if generation == self.session_list_generation
                     && matches!(self.picker, Some((PickerKind::Session, _)))
@@ -1263,6 +1265,8 @@ impl InteractiveUi {
     }
 
     fn send_prompt(&mut self, text: String, images: Vec<pi_ai::ImageContent>) {
+        self.apply_pending_preferences();
+        self.pending_prompts += 1;
         let s = self.session();
         let tx = self.tx.clone();
         self.handle.spawn(async move {
@@ -1911,6 +1915,8 @@ impl InteractiveUi {
     fn apply_pending_preferences(&mut self) {
         if self.menu_baseline.is_none()
             || self.picker.is_some()
+            || self.pending_prompts != 0
+            || self.session().run_busy()
             || !self.is_idle()
             || self.loader.is_some()
         {
@@ -2157,12 +2163,7 @@ impl InteractiveUi {
             }
             PickerKind::TreeSummary(target) => self.navigate(target, value == "yes"),
             PickerKind::Tools => {
-                let before = s.settings.read().errors.len();
-                let result = s.settings.write().toggle_tool(&value);
-                match result {
-                    Ok(()) => self.report_setting_save("defaultTools", None, before),
-                    Err(e) => self.show_error(&e),
-                }
+                self.save_preference("defaultTools", |settings| settings.toggle_tool(&value));
                 self.open_tools_picker(Some(&value));
             }
             PickerKind::Settings => {
@@ -2259,14 +2260,16 @@ impl InteractiveUi {
                 return self.open_picker(PickerKind::Theme, p);
             }
             "efficiency" => {
-                s.settings.write().toggle_efficiency();
-                ("experimental", None)
+                return self.save_preference("experimental", |settings| {
+                    settings.toggle_efficiency();
+                    Ok(())
+                })
             }
             "transport" => {
-                s.settings
-                    .write()
-                    .cycle_transport(pi_ai::supports_codex_ws());
-                ("transport", None)
+                return self.save_preference("transport", |settings| {
+                    settings.cycle_transport(pi_ai::supports_codex_ws());
+                    Ok(())
+                })
             }
             "checkForUpdates" => {
                 let enabled = !s.settings.read().check_for_updates();
@@ -2278,15 +2281,44 @@ impl InteractiveUi {
         self.report_setting_save(field, nested, errors_before);
     }
 
+    // 只发布保存成功的偏好，避免失败的修改被下一次无关保存带入磁盘。
+    fn save_preference(
+        &mut self,
+        field: &str,
+        update: impl FnOnce(&mut crate::settings::SettingsManager) -> Result<(), String>,
+    ) {
+        let s = self.session();
+        let mut settings = s.settings.write();
+        if settings.global_load_failed() {
+            drop(settings);
+            return self
+                .show_warning("全局设置读取失败，未修改。请修复 settings.json 后执行 /reload");
+        }
+        let mut next = settings.clone();
+        if let Err(e) = update(&mut next) {
+            drop(settings);
+            return self.show_error(&e);
+        }
+        if next.errors.len() != settings.errors.len() {
+            drop(settings);
+            return self
+                .show_warning("未保存，已保留原偏好。请检查 settings.json 和写入权限后重试");
+        }
+        let overridden = next.is_overridden_by_project(field, None);
+        *settings = next;
+        drop(settings);
+        self.show_status(if overridden {
+            "已保存全局偏好，项目配置仍优先"
+        } else {
+            "已保存全局偏好，退出设置后空闲时应用"
+        });
+    }
+
     fn report_setting_save(&mut self, field: &str, nested: Option<&str>, errors_before: usize) {
         let s = self.session();
         let settings = s.settings.read();
         if settings.global_load_failed() || settings.errors.len() > errors_before {
             self.show_warning("设置仅在当前进程生效：无法保存全局设置，请检查 settings.json");
-        } else if matches!(field, "experimental" | "defaultTools" | "transport") {
-            if settings.is_overridden_by_project(field, nested) {
-                self.show_warning("已保存全局偏好，项目配置仍优先");
-            }
         } else if settings.is_overridden_by_project(field, nested) {
             self.show_warning("当前会话已更新；新会话将优先使用项目设置");
         }
@@ -3154,7 +3186,11 @@ mod tests {
             assert_eq!(saved.transport(), "sse");
             assert!(Arc::ptr_eq(&old, &ui.session()));
             old.steer("待处理", vec![]);
+            ui.pending_prompts = 1;
             send(&mut ui, "\x1b");
+            assert!(Arc::ptr_eq(&old, &ui.session()));
+            ui.handle_msg(UiMsg::PromptDone);
+            ui.step(Duration::ZERO);
             let now = ui.session();
             assert!(!Arc::ptr_eq(&old, &now));
             assert!(Arc::ptr_eq(&old.verification, &now.verification));
@@ -3176,6 +3212,34 @@ mod tests {
                 send(&mut ui, key);
             }
             assert!(Arc::ptr_eq(&now, &ui.session()));
+            ui.shutdown();
+        });
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settings_failed_write_preserves_session_and_does_not_leak_into_retry() {
+        let term = VirtualTerminal::new(100, 25);
+        let (mut ui, dir) = make_ui(&term);
+        tokio::task::block_in_place(|| {
+            let agent = dir.path().join("agent");
+            std::fs::create_dir_all(&agent).unwrap();
+            let path = agent.join("settings.json");
+            let old = ui.session();
+            *old.settings.write() = SettingsManager::create(dir.path(), Some(&agent));
+            ui.start(InteractiveOptions::default()).unwrap();
+            ui.open_settings_picker();
+            std::fs::write(&path, b"{").unwrap();
+            ui.change_setting("efficiency");
+            assert_eq!(std::fs::read(&path).unwrap(), b"{");
+            assert_eq!(old.settings.read().efficiency_flags(false), [false; 6]);
+            std::fs::write(&path, b"{}").unwrap();
+            ui.change_setting("transport");
+            ui.close_picker();
+            ui.apply_pending_preferences();
+            assert!(!Arc::ptr_eq(&old, &ui.session()));
+            let saved = SettingsManager::create(dir.path(), Some(&agent));
+            assert_eq!(saved.transport(), "sse");
+            assert!(saved.global_settings().get("experimental").is_none());
             ui.shutdown();
         });
     }
