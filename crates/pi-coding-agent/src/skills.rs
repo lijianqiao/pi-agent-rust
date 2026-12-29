@@ -155,12 +155,13 @@ fn ignore_matcher(root: &Path, dir: &Path, builder: &mut ignore::gitignore::Giti
 fn load_dir_internal(
     dir: &Path,
     source: &str,
-    include_root_files: bool,
+    agents: bool,
+    visited: &mut HashSet<PathBuf>,
     root: &Path,
     rules: &mut Vec<PathBuf>,
 ) -> LoadSkillsResult {
     let mut res = LoadSkillsResult::default();
-    if !dir.exists() {
+    if !dir.canonicalize().is_ok_and(|path| visited.insert(path)) {
         return res;
     }
     rules.push(dir.to_path_buf());
@@ -172,6 +173,7 @@ fn load_dir_internal(
         .build()
         .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty());
     let Ok(rd) = std::fs::read_dir(dir) else {
+        rules.pop();
         return res;
     };
     let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
@@ -200,12 +202,12 @@ fn load_dir_internal(
             continue;
         }
         if meta.is_dir() {
-            let sub = load_dir_internal(&p, source, false, root, rules);
+            let sub = load_dir_internal(&p, source, agents, visited, root, rules);
             res.skills.extend(sub.skills);
             res.diagnostics.extend(sub.diagnostics);
             continue;
         }
-        if !meta.is_file() || !include_root_files || !name.ends_with(".md") {
+        if !meta.is_file() || (agents == (dir == root)) || !name.ends_with(".md") {
             continue;
         }
         let (s, d) = load_skill_from_file(&p, source);
@@ -218,7 +220,7 @@ fn load_dir_internal(
 
 /// Load skills from a directory: `SKILL.md` in subdirectories, plus root `.md` files with a description.
 pub fn load_skills_from_dir(dir: &Path, source: &str) -> LoadSkillsResult {
-    load_dir_internal(dir, source, true, dir, &mut vec![])
+    load_dir_internal(dir, source, false, &mut HashSet::new(), dir, &mut vec![])
 }
 
 pub struct LoadSkillsOptions {
@@ -229,8 +231,33 @@ pub struct LoadSkillsOptions {
     pub project_trusted: bool,
 }
 
-/// Defaults (`~/.pi/agent/skills`, `.pi/skills`) plus explicit paths; first name wins.
+/// 信任检查与加载共用同一范围。此处只定位目录，不读取尚未受信任的技能。
+pub(crate) fn project_skill_dirs(cwd: &Path, home: &Path) -> Vec<PathBuf> {
+    let user = home.join(".agents/skills");
+    let mut dirs = vec![cwd.join(".pi-rs/skills")];
+    for ancestor in cwd.ancestors() {
+        let path = ancestor.join(".agents/skills");
+        if path != user && path.is_dir() && !same_file::is_same_file(&user, &path).unwrap_or(false)
+        {
+            dirs.push(path);
+        }
+        if ancestor.join(".git").exists() {
+            break;
+        }
+    }
+    dirs
+}
+
 pub fn load_skills(opts: &LoadSkillsOptions) -> LoadSkillsResult {
+    load_configured_skills(opts, &crate::tools::path_utils::home_dir(), &[], &[])
+}
+
+pub(crate) fn load_configured_skills(
+    opts: &LoadSkillsOptions,
+    home: &Path,
+    user_rules: &[serde_json::Value],
+    project_rules: &[serde_json::Value],
+) -> LoadSkillsResult {
     let cwd = resolve_path(&opts.cwd.to_string_lossy(), Path::new("/"));
     let agent_dir = opts.agent_dir.clone().unwrap_or_else(get_agent_dir);
     let mut out = LoadSkillsResult::default();
@@ -301,6 +328,28 @@ pub fn load_skills(opts: &LoadSkillsOptions) -> LoadSkillsResult {
                 &p,
             ));
         }
+    }
+    // 已有来源先确定同名胜者，新增目录只能补充。
+    if opts.include_defaults {
+        let mut discover =
+            |dir: &Path, source: &str, agents: bool, filters: &[serde_json::Value]| {
+                let Some(base) = dir.parent() else { return };
+                let mut loaded =
+                    load_dir_internal(dir, source, agents, &mut HashSet::new(), dir, &mut vec![]);
+                if !filters.is_empty() {
+                    let paths = loaded.skills.iter().map(|s| s.file_path.clone()).collect();
+                    let allowed = crate::resource_loader::filter_auto_skills(base, filters, paths);
+                    loaded.skills.retain(|s| allowed.contains(&s.file_path));
+                }
+                add(loaded, &mut out);
+            };
+        if opts.project_trusted {
+            for dir in project_skill_dirs(&cwd, home) {
+                let agents = dir.ends_with(".agents/skills");
+                discover(&dir, "project", agents, project_rules);
+            }
+        }
+        discover(&home.join(".agents/skills"), "user", true, user_rules);
     }
     out.diagnostics.extend(collisions);
     out
@@ -376,5 +425,85 @@ mod tests {
             .any(|x| x.message == "description is required"));
         let p = format_skills_for_prompt(&r.skills, "read");
         assert!(p.contains("<name>pdf-tools</name>") && p.contains("Use the read tool"));
+    }
+
+    #[test]
+    fn shared_skills_respect_scope_precedence_and_visibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let repo = home.join("outside/repo");
+        let cwd = repo.join("pkg");
+        let agent = home.join("agent");
+        let make = |root: &Path, name: &str, description: &str| {
+            let d = root.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("SKILL.md"),format!("---\nname: {name}\ndescription: {description}\ndisable-model-invocation: {}\n---\nSENTINEL-BODY",name=="hidden")).unwrap();
+        };
+        make(&home.join(".agents/skills"), "shared", "global");
+        make(&home.join(".agents/skills"), "hidden", "manual");
+        make(&agent.join("skills"), "legacy", "user");
+        make(&cwd.join(".pi/skills"), "original", "project");
+        make(&cwd.join(".pi-rs/skills"), "original", "shadowed");
+        make(&cwd.join(".pi-rs/skills"), "private", "private");
+        make(&repo.join(".pi-rs/skills"), "parent", "ignored");
+        make(&home.join("outside/.agents/skills"), "outside", "ignored");
+        make(&repo.join(".agents/skills"), "near", "far");
+        make(&repo.join(".agents/skills"), "ancestor", "repo");
+        make(&cwd.join(".agents/skills"), "near", "nearby");
+        std::fs::write(repo.join(".git"), "gitdir: worktree").unwrap();
+        std::fs::write(
+            home.join(".agents/skills/README.md"),
+            "---\nname: notes\ndescription: ignore\n---\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(cwd.join(".agents/skills"), cwd.join(".agents/skills/loop"))
+            .unwrap();
+        let mut opts = LoadSkillsOptions {
+            cwd: cwd.clone(),
+            agent_dir: Some(agent),
+            project_trusted: false,
+            include_defaults: true,
+            skill_paths: vec![],
+        };
+        let load = |opts: &LoadSkillsOptions| load_configured_skills(opts, home, &[], &[]);
+        let names =
+            |r: &LoadSkillsResult| r.skills.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&load(&opts)), ["legacy", "hidden", "shared"]);
+        opts.project_trusted = true;
+        let loaded = load(&opts);
+        assert_eq!(
+            names(&loaded),
+            ["legacy", "original", "private", "near", "ancestor", "hidden", "shared"]
+        );
+        assert_eq!(loaded.skills[1].description, "project");
+        assert_eq!(loaded.skills[3].description, "nearby");
+        assert_eq!(
+            loaded
+                .diagnostics
+                .iter()
+                .filter(|d| d.kind == "collision")
+                .count(),
+            2
+        );
+        let visible = format_skills_for_prompt(&loaded.skills, "read");
+        assert!(!visible.contains("SENTINEL-BODY") && !visible.contains("hidden"));
+        let filtered = load_configured_skills(
+            &opts,
+            home,
+            &[serde_json::json!("!skills/shared")],
+            &[serde_json::json!("-skills/private")],
+        );
+        assert!(!names(&filtered)
+            .iter()
+            .any(|n| n == "shared" || n == "private"));
+        opts.skill_paths
+            .push(home.join(".agents/skills/shared").display().to_string());
+        assert_eq!(load(&opts).skills.len(), loaded.skills.len());
+        opts.include_defaults = false;
+        assert_eq!(names(&load(&opts)), ["shared"]);
+        assert!(!project_skill_dirs(home, home).contains(&home.join(".agents/skills")));
+        std::fs::remove_file(repo.join(".git")).unwrap();
+        assert!(project_skill_dirs(&cwd, home).contains(&home.join("outside/.agents/skills")));
     }
 }

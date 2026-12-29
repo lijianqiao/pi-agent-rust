@@ -21,7 +21,7 @@ use crate::resource_loader::{
 use crate::settings::{
     apply_tool_modifiers, get_tool_list_error, is_tool_modifier, SharedSettings,
 };
-use crate::skills::{load_skills, LoadSkillsOptions, ResourceDiagnostic};
+use crate::skills::{load_configured_skills, LoadSkillsOptions, ResourceDiagnostic};
 use crate::system_prompt::{
     build_system_prompt, model_update, BuildSystemPromptOptions, PromptExperimentFlags,
     SystemPromptModel,
@@ -299,13 +299,24 @@ impl AgentSession {
             settings.skill_paths()
         };
         skill_paths.extend(o.skill_paths.iter().cloned());
-        let skills = load_skills(&LoadSkillsOptions {
-            cwd: o.cwd.clone(),
-            agent_dir: Some(o.agent_dir.clone()),
-            skill_paths,
-            include_defaults: !o.no_skills,
-            project_trusted: o.project_trusted,
-        });
+        let skills = load_configured_skills(
+            &LoadSkillsOptions {
+                cwd: o.cwd.clone(),
+                agent_dir: Some(o.agent_dir.clone()),
+                skill_paths,
+                include_defaults: !o.no_skills,
+                project_trusted: o.project_trusted,
+            },
+            &crate::tools::path_utils::home_dir(),
+            settings.global_settings()["skills"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+            settings.project_settings()["skills"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        );
         let system_source = o
             .system_prompt
             .clone()

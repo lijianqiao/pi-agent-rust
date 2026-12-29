@@ -899,3 +899,35 @@ fn uninstall_never_runs_without_terminal() {
     let out = sb.run(None, &["uninstall", "--help"], None);
     assert!(out.status.success() && s(&out.stdout).contains("pi-rs uninstall"));
 }
+
+#[test]
+fn project_pi_rs_only_discovers_trusted_skills() {
+    let sb = Sandbox::new();
+    let base = sb.work().join(".pi-rs");
+    let d = base.join("skills/demo");
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(
+        d.join("SKILL.md"),
+        "---\nname: demo\ndescription: test demo\n---\nONLY_DEMO",
+    )
+    .unwrap();
+    std::fs::write(base.join("settings.json"), "invalid").unwrap();
+    for (flags, visible) in [
+        (vec!["--approve"], true),
+        (vec!["--no-project"], false),
+        (vec!["--approve", "--no-skills"], false),
+        (vec![], false),
+    ] {
+        let mut args = vec!["--model", "faux/faux-1", "--mode", "json", "--no-session"];
+        args.extend(flags);
+        args.push("/skill:demo go");
+        let o = sb.run(
+            Some(json!([{"blocks":[{"type":"text","text":"done"}]}])),
+            &args,
+            None,
+        );
+        assert!(o.status.success(), "{}", s(&o.stderr));
+        assert_eq!(s(&o.stdout).contains("ONLY_DEMO"), visible);
+        assert!(!s(&o.stderr).contains(".pi-rs/settings.json"));
+    }
+}

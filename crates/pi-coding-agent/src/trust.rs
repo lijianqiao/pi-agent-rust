@@ -93,6 +93,9 @@ pub fn resolve(agent: &Path, cwd: &Path, interactive: bool, settings: &Value) ->
         "APPEND_SYSTEM.md",
     ];
     if !resources.iter().any(|n| pi.join(n).exists())
+        && !crate::skills::project_skill_dirs(cwd, &crate::tools::path_utils::home_dir())
+            .iter()
+            .any(|d| d.is_dir())
         && !cwd.ancestors().any(|d| {
             ["AGENTS.md", "CLAUDE.md", "AGENTS.override.md"]
                 .iter()

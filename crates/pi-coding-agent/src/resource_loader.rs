@@ -13,6 +13,27 @@ pub(crate) fn local_resources(
     entries: &[serde_json::Value],
     discover_extensions: bool,
 ) -> Vec<PathBuf> {
+    filter_resources(base, kind, entries, discover_extensions, None)
+}
+
+/// 自动发现的技能使用所在层的排除规则，不将配置路径再次作为发现根。
+pub(crate) fn filter_auto_skills(
+    base: &Path,
+    entries: &[serde_json::Value],
+    paths: Vec<PathBuf>,
+) -> HashSet<PathBuf> {
+    filter_resources(base, "skills", entries, false, Some(paths))
+        .into_iter()
+        .collect()
+}
+
+fn filter_resources(
+    base: &Path,
+    kind: &str,
+    entries: &[serde_json::Value],
+    discover_extensions: bool,
+    auto_paths: Option<Vec<PathBuf>>,
+) -> Vec<PathBuf> {
     use crate::extensions::loader;
     let mut plain = vec![];
     let (mut include, mut exclude) = (vec![], vec![]);
@@ -49,7 +70,11 @@ pub(crate) fn local_resources(
     }
     let filtered =
         !include.is_empty() || !exclude.is_empty() || !force.is_empty() || !deny.is_empty();
-    let mut files = vec![];
+    let auto = auto_paths.is_some();
+    if auto {
+        plain.clear();
+    }
+    let mut files = auto_paths.unwrap_or_default();
     for path in plain {
         if !filtered || !path.is_dir() {
             files.push(path);
@@ -96,7 +121,7 @@ pub(crate) fn local_resources(
             && (exact(&force)
                 || ((auto || include.is_empty() || matches(&include)) && !matches(&exclude)))
     };
-    files.retain(|p| enabled(p, false));
+    files.retain(|p| enabled(p, auto));
     if discover_extensions {
         files.extend(
             loader::discover_extensions_in_dir(&base.join("extensions"))
