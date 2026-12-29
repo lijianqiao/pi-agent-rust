@@ -196,6 +196,9 @@ async fn run(
             ..Default::default()
         };
         let handle = tokio::runtime::Handle::current();
+        let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = completed.clone();
+        let observation = telemetry.clone();
         let raw = cx.with(|ctx| -> rquickjs::Result<String> {
             let bridge = Function::new(ctx.clone(), move |name: String, raw: String| -> String {
                 let Ok(arguments) = serde_json::from_str(&raw) else { return json!({"error":"Invalid arguments"}).to_string() };
@@ -213,6 +216,7 @@ async fn run(
                         _ = tokio::time::sleep_until(deadline) => json!({"error":"Timed out"}),
                         res = run_tool_call(&call, opts) => {
                             if let Some((outer_id, tel)) = &telemetry {
+                                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 tel.record_codemode_inner_call(outer_id, &call.name, res.is_error);
                             }
                             let msg = res.result.content.iter().filter_map(Content::as_text).collect::<Vec<_>>().join("\n");
@@ -236,6 +240,12 @@ async fn run(
             serde_json::from_str(&raw.map_err(|e| anyhow!("JavaScript error: {e}"))?)?;
         if let Some(err) = result["error"].as_str() {
             bail!("{err}");
+        }
+        if let Some((outer_id, tel)) = observation {
+            tel.finish_codemode(
+                &outer_id,
+                completed.load(std::sync::atomic::Ordering::Relaxed),
+            );
         }
         let output = result["value"].as_str().unwrap_or("");
         Ok(output.chars().take(50_000).collect())

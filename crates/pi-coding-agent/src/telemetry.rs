@@ -304,6 +304,15 @@ impl CacheTelemetry {
         self.append_line(&row);
     }
 
+    // 仅在外层成功结束时写汇总。没有结束记录时，离线统计不能把缺失当作零。
+    pub(crate) fn finish_codemode(&self, outer_id: &str, count: usize) {
+        if self.is_enabled() {
+            self.append_line(
+                &serde_json::json!({"type":"codemode_end","outerCallId":outer_id,"count":count}),
+            );
+        }
+    }
+
     fn append_line<T: Serialize>(&self, row: &T) {
         let Ok(line) = serde_json::to_string(row) else {
             return;

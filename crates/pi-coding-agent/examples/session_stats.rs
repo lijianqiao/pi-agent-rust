@@ -26,6 +26,9 @@ struct Args {
     /// 估算头尾截断、可见重读与压缩回本轮数
     #[arg(long)]
     what_if: bool,
+    /// 可选的观测目录，按会话 ID 查找同名 JSONL
+    #[arg(long)]
+    telemetry_dir: Option<PathBuf>,
     /// 输出格式
     #[arg(long, value_enum, default_value = "markdown")]
     format: Format,
@@ -40,6 +43,7 @@ fn main() -> anyhow::Result<()> {
             from: a.from,
             to: a.to,
             what_if: a.what_if,
+            telemetry_dir: a.telemetry_dir,
         },
     )
     .map_err(anyhow::Error::msg)?;

@@ -16,6 +16,7 @@ pub struct Options {
     pub from: Option<String>,
     pub to: Option<String>,
     pub what_if: bool,
+    pub telemetry_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Default, Serialize)]
@@ -29,6 +30,12 @@ pub struct ToolStats {
 #[derive(Default, Serialize)]
 pub struct Report {
     pub users: usize,
+    pub diagnostics: usize,
+    pub unknown_inputs: usize,
+    pub codemode_calls: usize,
+    pub codemode_covered: usize,
+    pub codemode_coverage_percent: Option<f64>,
+    pub inner_calls: Option<usize>,
     pub turns: usize,
     pub single_turns: usize,
     pub single_percent: Option<f64>,
@@ -241,15 +248,63 @@ pub fn summarize(path: &Path, options: &Options) -> Result<Report, String> {
     if from >= to && !branch.is_empty() {
         return Err("区间起点晚于终点".into());
     }
-    analyze(&branch[from..to], options.what_if)
+    let evidence = options
+        .telemetry_dir
+        .as_deref()
+        .and_then(|dir| codemode_counts(dir, sm.session_id()))
+        .unwrap_or_default();
+    analyze(&branch[from..to], options.what_if, &evidence)
 }
 
-fn analyze(entries: &[&SessionEntry], what_if: bool) -> Result<Report, String> {
+// 文件名和外层调用必须同时匹配。截断、重复结束或计数不一致的证据不参与推算。
+fn codemode_counts(dir: &Path, session: &str) -> Option<HashMap<String, usize>> {
+    use std::io::BufRead;
+    if session.is_empty()
+        || !session
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return None;
+    }
+    let file = std::fs::File::open(dir.join(format!("{session}.jsonl"))).ok()?;
+    let mut rows = HashMap::new();
+    for line in std::io::BufReader::new(file).lines() {
+        let row: serde_json::Value = serde_json::from_str(&line.ok()?).ok()?;
+        let kind = row["type"].as_str()?;
+        if !matches!(kind, "codemode_inner" | "codemode_end") {
+            continue;
+        }
+        let id = row["outerCallId"].as_str()?;
+        let (count, end, invalid) = rows.entry(id.to_owned()).or_insert((0usize, None, false));
+        *invalid |= end.is_some() || id.is_empty();
+        if kind == "codemode_inner" {
+            *count += 1;
+            *invalid |= row["isError"].as_bool() != Some(false);
+        } else {
+            *end = Some(usize::try_from(row["count"].as_u64()?).ok()?);
+        }
+    }
+    Some(
+        rows.into_iter()
+            .filter_map(|(id, (count, end, invalid))| {
+                (!invalid && end == Some(count)).then_some((id, count))
+            })
+            .collect(),
+    )
+}
+
+fn analyze(
+    entries: &[&SessionEntry],
+    what_if: bool,
+    evidence: &HashMap<String, usize>,
+) -> Result<Report, String> {
     let mut r = Report {
         what_if: what_if.then(WhatIf::default),
         ..Report::default()
     };
     let mut pending = HashMap::new();
+    let mut codemode_ids = HashSet::new();
+    let mut covered = HashMap::new();
     let mut reads = Reads::default();
     let mut read_requests = HashSet::new();
     let (mut was_read, mut was_search) = (false, false);
@@ -316,7 +371,13 @@ fn analyze(entries: &[&SessionEntry], what_if: bool) -> Result<Report, String> {
                     r.tools.entry(category(&call.name)).or_default().calls += 1;
                     let truncated = m.stop_reason == StopReason::Length;
                     r.truncated_calls += usize::from(truncated);
-                    incomplete |= !truncated && call.name == "codemode";
+                    if !truncated && call.name == "codemode" {
+                        r.codemode_calls += 1;
+                        if !codemode_ids.insert(&call.id) {
+                            incomplete = true;
+                            covered.insert(&call.id, None);
+                        }
+                    }
                     incomplete |= pending
                         .insert(call.id.as_str(), (call, truncated))
                         .is_some();
@@ -343,6 +404,11 @@ fn analyze(entries: &[&SessionEntry], what_if: bool) -> Result<Report, String> {
                     continue;
                 }
                 incomplete |= t.is_error;
+                if call.name == "codemode" && !t.is_error {
+                    covered
+                        .entry(&call.id)
+                        .or_insert_with(|| evidence.get(&call.id).copied());
+                }
                 let text = t
                     .content
                     .first()
@@ -376,9 +442,21 @@ fn analyze(entries: &[&SessionEntry], what_if: bool) -> Result<Report, String> {
                 }
             }
             EntryKind::Message {
-                message: AgentMessage::User(_),
+                message: AgentMessage::Custom(m),
+            } if m.custom_type == "pi-rs:batch-diagnostics" => r.diagnostics += 1,
+            EntryKind::CustomMessage { custom_type, .. }
+                if custom_type == "pi-rs:batch-diagnostics" =>
+            {
+                r.diagnostics += 1
+            }
+            EntryKind::Message {
+                message: AgentMessage::User(m),
             } => {
-                r.users += 1;
+                if m.content.text().starts_with("[Batch diagnostics ") {
+                    r.unknown_inputs += 1;
+                } else {
+                    r.users += 1;
+                }
                 was_read = false;
                 was_search = false;
             }
@@ -414,7 +492,14 @@ fn analyze(entries: &[&SessionEntry], what_if: bool) -> Result<Report, String> {
         }
         r.estimated_peak = r.estimated_peak.max(estimate);
     }
-    r.executions = (!incomplete && pending.is_empty()).then_some(r.outer_calls - r.truncated_calls);
+    r.codemode_covered = covered.values().flatten().count();
+    let inner = covered.values().flatten().sum::<usize>();
+    r.codemode_coverage_percent = percent(r.codemode_covered as u64, r.codemode_calls as u64);
+    if r.codemode_covered == r.codemode_calls {
+        r.inner_calls = Some(inner);
+        r.executions = (!incomplete && pending.is_empty())
+            .then_some(r.outer_calls - r.truncated_calls - r.codemode_calls + inner);
+    }
     r.single_percent = percent(r.single_turns as u64, r.turns as u64);
     let total = r.tools.values().map(|t| t.chars).sum::<usize>();
     for t in r.tools.values_mut() {
@@ -454,6 +539,48 @@ mod tests {
 
     fn result(id: &str, parent: &str, tool: &str, text: &str) -> serde_json::Value {
         json!({"type":"message","id":id,"parentId":parent,"message":{"role":"toolResult","toolCallId":parent,"toolName":tool,"content":[{"type":"text","text":text}]}})
+    }
+
+    #[test]
+    fn codemode_requires_matching_complete_evidence_and_separates_diagnostics() {
+        let file = sample(&[
+            assistant("a", None, "codemode", "toolUse"),
+            result("b", "a", "codemode", "ok"),
+            json!({"type":"custom_message","id":"c","parentId":"b","customType":"pi-rs:batch-diagnostics","content":"ok"}),
+            json!({"type":"message","id":"d","parentId":"c","message":{"role":"user","content":"[Batch diagnostics passed: test]"}}),
+            json!({"type":"message","id":"e","parentId":"d","message":{"role":"user","content":"hi"}}),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let o = Options {
+            telemetry_dir: Some(dir.path().to_owned()),
+            ..Default::default()
+        };
+        let report = || summarize(file.path(), &o).unwrap();
+        let row = json!({"type":"codemode_inner","outerCallId":"a","isError":false});
+        let end = json!({"type":"codemode_end","outerCallId":"a","count":2});
+        let path = dir.path().join("test.jsonl");
+        fs::write(
+            dir.path().join("other.jsonl"),
+            format!("{row}\n{row}\n{end}"),
+        )
+        .unwrap();
+        assert_eq!(report().inner_calls, None);
+        fs::write(&path, format!("{row}\n{end}")).unwrap();
+        assert_eq!(report().executions, None);
+        fs::write(&path, format!("{row}\n{row}\n{end}")).unwrap();
+        let r = report();
+        assert_eq!(
+            (
+                r.outer_calls,
+                r.executions,
+                r.inner_calls,
+                r.codemode_covered
+            ),
+            (1, Some(2), Some(2), 1)
+        );
+        assert_eq!((r.users, r.diagnostics, r.unknown_inputs), (1, 1, 1));
+        fs::write(&path, format!("{row}\n{row}\n{end}\n{end}")).unwrap();
+        assert_eq!(report().executions, None);
     }
 
     #[test]
