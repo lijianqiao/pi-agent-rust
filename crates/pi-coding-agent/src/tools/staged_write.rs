@@ -61,6 +61,13 @@ impl Snapshot {
         })
     }
 
+    /// 新增操作不能在预检后悄悄转换成替换已有文件。
+    pub(super) fn new_exclusive(path: &Path) -> Result<Self> {
+        let snapshot = Self::open(path, true)?;
+        ensure!(snapshot.file.is_none(), "文件已存在，拒绝覆盖");
+        Ok(snapshot)
+    }
+
     pub fn commit(self, data: &[u8], cancel: &CancellationToken) -> Result<()> {
         ensure!(!cancel.is_cancelled(), "Operation aborted");
         let dir = self

@@ -5,8 +5,8 @@
 //! 4. 逐文件提交并复核版本；若中途因并发修改、取消或 I/O 失败，诚实列出已写入、失败与未写入路径，不虚构跨文件原子性。
 
 use super::edit_diff::{
-    apply_edits_to_normalized_content, apply_replacements_to_original, generate_edit_diff,
-    normalize_to_lf, split_bom, Edit,
+    apply_replacements_to_original, generate_edit_diff, normalize_for_fuzzy_match, normalize_to_lf,
+    split_bom, Edit, TextReplacement,
 };
 use super::mutation_queue::with_files_mutation_queue;
 use super::path_utils::{lexical_normalize, resolve_path};
@@ -110,8 +110,8 @@ fn parse_patch(raw: &str) -> anyhow::Result<Vec<PatchOp>> {
             let flush = |hunks: &mut Vec<Edit>, old: &mut Vec<&str>, new: &mut Vec<&str>| {
                 if !old.is_empty() || !new.is_empty() {
                     hunks.push(Edit {
-                        old_text: old.join("\n"),
-                        new_text: new.join("\n"),
+                        old_text: old.join("\n") + if old.is_empty() { "" } else { "\n" },
+                        new_text: new.join("\n") + if new.is_empty() { "" } else { "\n" },
                     });
                     old.clear();
                     new.clear();
@@ -160,6 +160,66 @@ fn parse_patch(raw: &str) -> anyhow::Result<Vec<PatchOp>> {
     Ok(ops)
 }
 
+// 每个 hunk 以整行定位，保留原始偏移以便映射混合换行。无末尾换行的文件也能匹配最后一行。
+fn apply_hunks(content: &str, hunks: &[Edit], path: &str) -> anyhow::Result<String> {
+    let mut base = normalize_to_lf(content);
+    let unterminated = !base.is_empty() && !base.ends_with('\n');
+    if unterminated {
+        base.push('\n');
+    }
+    let mut offsets = vec![0];
+    offsets.extend(base.match_indices('\n').map(|(i, _)| i + 1));
+    let fuzzy = std::cell::LazyCell::new(|| normalize_for_fuzzy_match(&base));
+    let mut replacements = Vec::new();
+    for hunk in hunks {
+        let count = hunk.old_text.lines().count();
+        anyhow::ensure!(count > 0, "{path}: missing context for insertion");
+        let locate = |text: &str, needle: &str| -> anyhow::Result<Option<usize>> {
+            let mut start = 0;
+            let mut hit = None;
+            for (line, part) in text.split_inclusive('\n').enumerate() {
+                if text[start..].starts_with(needle) {
+                    anyhow::ensure!(hit.is_none(), "{path}: ambiguous patch context");
+                    hit = Some(line);
+                }
+                start += part.len();
+            }
+            Ok(hit)
+        };
+        let line = match locate(&base, &hunk.old_text)? {
+            Some(i) => i,
+            None => {
+                locate(&fuzzy, &normalize_for_fuzzy_match(&hunk.old_text))?.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{path}: no complete line match for {:?}",
+                        hunk.old_text.lines().next()
+                    )
+                })?
+            }
+        };
+        let start = offsets[line];
+        let end = offsets[line + count];
+        let mut new_text = hunk.new_text.clone();
+        let trim = unterminated && end == base.len();
+        if trim {
+            new_text.pop();
+        }
+        replacements.push(TextReplacement {
+            match_index: start,
+            match_length: end - start - usize::from(trim),
+            new_text,
+        });
+    }
+    replacements.sort_by_key(|r| r.match_index);
+    anyhow::ensure!(
+        replacements
+            .windows(2)
+            .all(|pair| pair[0].match_index + pair[0].match_length <= pair[1].match_index),
+        "{path}: overlapping patch hunks"
+    );
+    Ok(apply_replacements_to_original(content, &replacements))
+}
+
 fn ensure_inside_cwd(cwd: &Path, raw_path: &str) -> anyhow::Result<PathBuf> {
     let cwd_canon = cwd
         .canonicalize()
@@ -182,6 +242,72 @@ fn ensure_inside_cwd(cwd: &Path, raw_path: &str) -> anyhow::Result<PathBuf> {
         }
     }
     Ok(normalized)
+}
+
+// 只在可能重名时检查卷/目录的大小写语义，不通过写入探测文件改变工作树。
+#[cfg(windows)]
+fn case_sensitive(dir: &Path) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandleEx(
+            handle: *mut c_void,
+            class: i32,
+            data: *mut c_void,
+            len: u32,
+        ) -> i32;
+    }
+    let Ok(file) = std::fs::OpenOptions::new()
+        .access_mode(0x80)
+        .custom_flags(0x02000000)
+        .open(dir)
+    else {
+        return false;
+    };
+    let mut flags = 0u32;
+    // SAFETY: 句柄在调用期间有效，FileCaseSensitiveInfo (23) 输出一个 DWORD。
+    let ok = unsafe {
+        GetFileInformationByHandleEx(file.as_raw_handle(), 23, (&mut flags as *mut u32).cast(), 4)
+    };
+    ok != 0 && flags & 1 != 0
+}
+
+#[cfg(not(windows))]
+fn case_sensitive(dir: &Path) -> bool {
+    // macOS 常见卷忽略大小写。优先用同目录已有条目确认实际行为。
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let Some(s) = name.to_str() else { continue };
+            let upper = s.to_uppercase();
+            let alt = if upper == s { s.to_lowercase() } else { upper };
+            if alt != s {
+                return !same_file::is_same_file(e.path(), dir.join(alt)).unwrap_or(false);
+            }
+        }
+    }
+    !cfg!(target_os = "macos")
+}
+
+// 沿现有祖先解析目录别名，并在预检时拒绝普通文件作为父目录。
+fn target_key(path: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
+    for ancestor in path.ancestors() {
+        match ancestor.symlink_metadata() {
+            Ok(_) => {
+                let real = ancestor.canonicalize()?;
+                if ancestor == path {
+                    return Ok((real, ancestor.to_owned()));
+                }
+                anyhow::ensure!(real.is_dir(), "Not a directory: {}", ancestor.display());
+                let suffix = path.strip_prefix(ancestor)?;
+                return Ok((real.join(suffix), real));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    anyhow::bail!("No existing ancestor for {}", path.display())
 }
 
 enum StagedOp {
@@ -267,10 +393,13 @@ impl AgentTool for ApplyPatchTool {
         let ops = parse_patch(patch)?;
         let mut resolved_paths = Vec::with_capacity(ops.len());
         let mut seen = HashSet::new();
+        let mut folded = HashSet::new();
         for op in &ops {
             let abs = ensure_inside_cwd(&self.cwd, op.path())?;
+            let (key, parent) = target_key(&abs)?;
+            let lower = key.to_string_lossy().to_lowercase();
             anyhow::ensure!(
-                seen.insert(abs.clone()),
+                (folded.insert(lower) || case_sensitive(&parent)) && seen.insert(key),
                 "Duplicate target path in patch: {}",
                 op.path()
             );
@@ -302,22 +431,9 @@ impl AgentTool for ApplyPatchTool {
                                 anyhow::anyhow!("Preflight failed for {path}: file is not UTF-8")
                             })?;
                             let (bom, content) = split_bom(raw);
-                            let normalized = normalize_to_lf(content);
-                            let applied =
-                                apply_edits_to_normalized_content(&normalized, &hunks, &path)?;
-                            let diff = generate_edit_diff(
-                                &path,
-                                &applied.base_content,
-                                &applied.new_content,
-                            );
-                            let final_str = format!(
-                                "{bom}{}",
-                                if content == normalized {
-                                    applied.new_content
-                                } else {
-                                    apply_replacements_to_original(content, &applied.replacements)
-                                }
-                            );
+                            let updated=apply_hunks(content,&hunks,&path)?;
+                            let diff=generate_edit_diff(&path,&normalize_to_lf(content),&normalize_to_lf(&updated));
+                            let final_str=format!("{bom}{updated}");
                             staged.push(StagedOp::Update {
                                 shown: path,
                                 snapshot,
@@ -327,7 +443,7 @@ impl AgentTool for ApplyPatchTool {
                         }
                         PatchOp::Add { path, content } => {
                             anyhow::ensure!(
-                                abs.symlink_metadata().is_err(),
+                                matches!(abs.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
                                 "Preflight failed for {path}: file already exists"
                             );
                             staged.push(StagedOp::Add {
@@ -349,70 +465,72 @@ impl AgentTool for ApplyPatchTool {
                 }
 
                 // 第 2 阶段：逐文件提交；中途失败时诚实报告三组路径
-                let mut applied: Vec<String> = Vec::new();
-                let mut diffs: Vec<Value> = Vec::new();
-                let total = staged.len();
-                let mut iter = staged.into_iter();
-                while let Some(item) = iter.next() {
-                    let shown = item.shown().to_string();
-                    let step_res: anyhow::Result<Option<String>> = match item {
-                        StagedOp::Update {
-                            snapshot,
-                            final_bytes,
-                            diff,
-                            ..
-                        } => snapshot.commit(&final_bytes, &cancel).map(|()| Some(diff)),
-                        StagedOp::Add {
-                            target,
-                            final_bytes,
-                            ..
-                        } => (|| {
-                            check_cancel()?;
-                            if let Some(parent) = target.parent() {
-                                std::fs::create_dir_all(parent)?;
-                            }
-                            let snapshot = Snapshot::open(&target, true)?;
-                            snapshot.commit(&final_bytes, &cancel)?;
-                            Ok(None)
-                        })(),
-                        StagedOp::Delete { snapshot, .. } => {
-                            snapshot.remove(&cancel).map(|()| None)
-                        }
-                    };
-                    match step_res {
-                        Ok(diff) => {
-                            applied.push(shown.clone());
-                            if let Some(d) = diff {
-                                diffs.push(json!({"path": shown, "diff": d}));
-                            }
-                        }
-                        Err(e) => {
-                            let remaining: Vec<String> =
-                                iter.map(|r| r.shown().to_string()).collect();
-                            anyhow::bail!(
-                                "Patch partially failed (cross-file atomicity is not guaranteed).\nApplied: {:?}\nFailed: {} ({})\nNot applied: {:?}",
-                                applied,
-                                shown,
-                                e,
-                                remaining
-                            );
-                        }
-                    }
-                }
-
-                Ok(AgentToolResult::text(format!(
-                    "Successfully applied patch to {total} file(s): {}",
-                    applied.join(", ")
-                ))
-                .with_details(json!({
-                    "applied": applied,
-                    "diffs": diffs,
-                })))
+                commit_staged(staged,&cancel)
             })
             .await?
         })
         .await
     }
+}
+
+fn commit_staged(
+    staged: Vec<StagedOp>,
+    cancel: &CancellationToken,
+) -> anyhow::Result<AgentToolResult> {
+    let mut applied: Vec<String> = Vec::new();
+    let mut diffs: Vec<Value> = Vec::new();
+    let total = staged.len();
+    let mut iter = staged.into_iter();
+    while let Some(item) = iter.next() {
+        let shown = item.shown().to_string();
+        let step_res: anyhow::Result<Option<String>> = match item {
+            StagedOp::Update {
+                snapshot,
+                final_bytes,
+                diff,
+                ..
+            } => snapshot.commit(&final_bytes, cancel).map(|()| Some(diff)),
+            StagedOp::Add {
+                target,
+                final_bytes,
+                ..
+            } => (|| {
+                anyhow::ensure!(!cancel.is_cancelled(), "Operation aborted");
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let snapshot = Snapshot::new_exclusive(&target)?;
+                snapshot.commit(&final_bytes, cancel)?;
+                Ok(None)
+            })(),
+            StagedOp::Delete { snapshot, .. } => snapshot.remove(cancel).map(|()| None),
+        };
+        match step_res {
+            Ok(diff) => {
+                applied.push(shown.clone());
+                if let Some(d) = diff {
+                    diffs.push(json!({"path": shown, "diff": d}));
+                }
+            }
+            Err(e) => {
+                let remaining: Vec<String> = iter.map(|r| r.shown().to_string()).collect();
+                let mut result=AgentToolResult::text(format!(
+                                "Patch partially failed (cross-file atomicity is not guaranteed).\nApplied: {applied:?}\nFailed: {shown} ({e})\nNot applied: {remaining:?}"
+                            )).with_details(json!({"applied":applied,"failed":{"path":shown,"reason":e.to_string()},"not_applied":remaining}));
+                result.is_error = true;
+                return Ok(result);
+            }
+        }
+    }
+
+    Ok(AgentToolResult::text(format!(
+        "Successfully applied patch to {total} file(s): {}",
+        applied.join(", ")
+    ))
+    .with_details(json!({
+        "applied": applied,
+        "diffs": diffs,
+    })))
 }
 
 #[cfg(test)]
@@ -535,5 +653,87 @@ mod tests {
         assert!(pi_ai::constrained::resolve_grammar(&tool_def, false)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn patch_concurrent_creation_cannot_replace_external_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let batch = ["one", "two", "three"].map(|name| StagedOp::Add {
+            shown: name.into(),
+            target: dir.path().join(name),
+            final_bytes: b"ours".to_vec(),
+        });
+        std::fs::write(dir.path().join("two"), "external").unwrap();
+        let result = commit_staged(batch.into(), &CancellationToken::new()).unwrap();
+        assert!(result.is_error);
+        assert_eq!(result.details["applied"], json!(["one"]));
+        assert_eq!(result.details["failed"]["path"], "two");
+        assert_eq!(result.details["not_applied"], json!(["three"]));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("two")).unwrap(),
+            "external"
+        );
+        assert!(!dir.path().join("three").exists());
+    }
+
+    async fn patch(dir: &Path, body: &str) -> anyhow::Result<AgentToolResult> {
+        ApplyPatchTool::new(dir)
+            .execute(
+                "test",
+                json!({"patch":format!("*** Begin Patch\n{body}\n*** End Patch")}),
+                CancellationToken::new(),
+                noop(),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn patch_matches_whole_lines_and_preserves_endings() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a");
+        std::fs::write(&f, "foobar\n").unwrap();
+        assert!(patch(dir.path(), "*** Update File: a\n@@\n-foo\n+new")
+            .await
+            .is_err());
+        for (input, expected) in [
+            ("before\nfoo\nafter\n", "before\nafter\n"),
+            ("foo\nbar", "bar"),
+            ("bar\nfoo", "bar\n"),
+            ("foo", ""),
+            ("\u{feff}bar\r\nfoo\r\nbaz", "\u{feff}bar\r\nbaz"),
+        ] {
+            std::fs::write(&f, input).unwrap();
+            patch(dir.path(), "*** Update File: a\n@@\n-foo")
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(&f).unwrap(), expected);
+        }
+        std::fs::write(&f, "foobar\nfoo").unwrap();
+        patch(dir.path(), "*** Update File: a\n@@\n-foo\n+new")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(f).unwrap(), "foobar\nnew");
+    }
+
+    #[tokio::test]
+    async fn patch_detects_alias_and_parent_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("file"), "before").unwrap();
+        let res = patch(d, "*** Add File: new\n+first\n*** Add File: NEW\n+second").await;
+        if d.join("FILE").exists() {
+            assert!(res.is_err());
+            assert!(!d.join("new").exists());
+        } else {
+            res.unwrap();
+            assert_eq!(std::fs::read_to_string(d.join("new")).unwrap(), "first\n");
+        }
+        assert!(patch(
+            d,
+            "*** Add File: ok\n+first\n*** Add File: file/no\n+second"
+        )
+        .await
+        .is_err());
+        assert!(!d.join("ok").exists());
     }
 }

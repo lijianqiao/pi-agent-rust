@@ -255,12 +255,12 @@ impl AgentHooks for CodingHooks {
         let mut extra_notes: Vec<String> = Vec::new();
 
         if let Some(verification) = &self.verification {
-            if !effective_is_error
-                && matches!(
-                    ctx.tool_call.name.as_str(),
-                    "edit" | "write" | "apply_patch"
-                )
-            {
+            let name = ctx.tool_call.name.as_str();
+            let applied = name == "apply_patch"
+                && ctx.result.details["applied"]
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty());
+            if applied || (!ctx.is_error && matches!(name, "edit" | "write" | "apply_patch")) {
                 verification.note_mutation();
             } else if ctx.tool_call.name == "bash" {
                 let emit_warnings = self
