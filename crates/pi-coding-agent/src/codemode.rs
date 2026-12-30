@@ -16,6 +16,10 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_CODEMODE_DESCRIPTION: &str = "Run an async JavaScript function body in QuickJS. Use text(ALL_TOOLS) to discover tools, await tools.name(args) to call one, and return or text(value) to show results. No Node APIs. Default deadline 60 seconds.";
+const CODEMODE_PROBE_HINT_BASE: &str =
+    "When probing paths that may not exist in parallel, prefer Promise.allSettled.";
+const CODEMODE_PROBE_HINT_WITH_LS: &str =
+    "When probing paths that may not exist in parallel, prefer Promise.allSettled or check directories with ls first.";
 
 pub const CODEMODE_SNIPPET: &str =
     "Run JavaScript in QuickJS to filter, combine, and summarize tool results locally";
@@ -23,8 +27,14 @@ pub const CODEMODE_GUIDELINE: &str = "When you can write filtering rules upfront
 
 /// 为已启用的核心内置工具生成紧凑参数签名与返回值说明（仅描述当前会话真正启用的工具）。
 pub fn build_codemode_description(inline_signatures: bool, enabled_tools: &[String]) -> String {
+    let has_ls = enabled_tools.iter().any(|name| name == "ls");
+    let probe_hint = if has_ls {
+        CODEMODE_PROBE_HINT_WITH_LS
+    } else {
+        CODEMODE_PROBE_HINT_BASE
+    };
     if !inline_signatures {
-        return DEFAULT_CODEMODE_DESCRIPTION.to_string();
+        return format!("{DEFAULT_CODEMODE_DESCRIPTION} {probe_hint}");
     }
     let mut lines: Vec<&'static str> = Vec::new();
     for name in enabled_tools {
@@ -47,8 +57,8 @@ pub fn build_codemode_description(inline_signatures: bool, enabled_tools: &[Stri
             lines.push(sig);
         }
     }
-    let mut desc = String::from(
-        "Run an async JavaScript function body in QuickJS. Call await tools.name(args) and return or text(value) to show results. No Node APIs. Default deadline 60 seconds.",
+    let mut desc = format!(
+        "Run an async JavaScript function body in QuickJS. Call await tools.name(args) and return or text(value) to show results. No Node APIs. Default deadline 60 seconds. {probe_hint}"
     );
     if !lines.is_empty() {
         desc.push_str(" Enabled core tools: ");
@@ -457,7 +467,13 @@ mod tests {
     #[test]
     fn inline_signatures_only_describe_enabled_core_tools() {
         let off = build_codemode_description(false, &["read".into(), "bash".into()]);
-        assert_eq!(off, DEFAULT_CODEMODE_DESCRIPTION);
+        assert!(off.starts_with(DEFAULT_CODEMODE_DESCRIPTION));
+        assert_eq!(off.matches("Promise.allSettled").count(), 1);
+        assert!(!off.contains("with ls first"));
+
+        let off_with_ls = build_codemode_description(false, &["read".into(), "ls".into()]);
+        assert_eq!(off_with_ls.matches("Promise.allSettled").count(), 1);
+        assert!(off_with_ls.contains("with ls first"));
 
         let on = build_codemode_description(true, &["read".into(), "grep".into(), "bash".into()]);
         assert!(on.contains("tools.read({path, offset?, limit?}) -> string"));
@@ -465,5 +481,11 @@ mod tests {
         assert!(on.contains("wall_time_seconds"));
         assert!(!on.contains("tools.edit("));
         assert!(on.contains("ALL_TOOLS"));
+        assert_eq!(on.matches("Promise.allSettled").count(), 1);
+        assert!(!on.contains("with ls first"));
+
+        let on_with_ls = build_codemode_description(true, &["read".into(), "ls".into()]);
+        assert_eq!(on_with_ls.matches("Promise.allSettled").count(), 1);
+        assert!(on_with_ls.contains("with ls first"));
     }
 }

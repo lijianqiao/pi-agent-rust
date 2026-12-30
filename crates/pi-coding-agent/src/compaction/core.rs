@@ -52,12 +52,15 @@ pub struct CompactionSettings {
     pub reserve_tokens: u64,
     /// Recent tokens kept verbatim after the summary.
     pub keep_recent_tokens: u64,
+    /// Optional context ratio in `(0.0, 1.0)` (e.g. `0.9` = 90%); takes the earlier trigger with `reserve_tokens`.
+    pub trigger_percent: Option<f64>,
 }
 
 pub const DEFAULT_COMPACTION_SETTINGS: CompactionSettings = CompactionSettings {
     enabled: true,
     reserve_tokens: 16384,
     keep_recent_tokens: 20000,
+    trigger_percent: None,
 };
 
 // ---------------------------------------------------------------------------
@@ -191,9 +194,24 @@ pub fn estimate_projected_context_tokens(
     }
 }
 
-/// Compact when the context leaves less than `reserve_tokens` of the window.
+/// Effective context token threshold: the earlier of `context_window - reserve_tokens`
+/// and `floor(context_window * trigger_percent)` when a valid ratio in `(0.0, 1.0)` is set.
+pub fn compaction_threshold_tokens(context_window: u64, s: &CompactionSettings) -> u64 {
+    let reserve_limit = context_window.saturating_sub(s.reserve_tokens);
+    match s.trigger_percent {
+        Some(pct) if pct.is_finite() && pct > 0.0 && pct < 1.0 => {
+            let pct_limit = ((context_window as f64) * pct).floor() as u64;
+            pct_limit.min(reserve_limit)
+        }
+        _ => reserve_limit,
+    }
+}
+
+/// Compact when context tokens exceed the effective compaction threshold.
 pub fn should_compact(context_tokens: u64, context_window: u64, s: &CompactionSettings) -> bool {
-    s.enabled && context_tokens > context_window.saturating_sub(s.reserve_tokens)
+    s.enabled
+        && context_window > 0
+        && context_tokens > compaction_threshold_tokens(context_window, s)
 }
 
 const ESTIMATED_IMAGE_CHARS: usize = 4800;
@@ -986,6 +1004,48 @@ mod tests {
         let s = DEFAULT_COMPACTION_SETTINGS;
         assert!(should_compact(200_000 - 16_000, 200_000, &s));
         assert!(!should_compact(100_000, 200_000, &s));
+        assert!(!should_compact(100_000, 0, &s));
+    }
+
+    #[test]
+    fn e01_trigger_percent_combines_safely_with_reserve_tokens() {
+        assert_eq!(
+            compaction_threshold_tokens(1_000_000, &DEFAULT_COMPACTION_SETTINGS),
+            1_000_000 - 16_384
+        );
+        let p90 = CompactionSettings {
+            trigger_percent: Some(0.9),
+            ..DEFAULT_COMPACTION_SETTINGS
+        };
+        assert_eq!(compaction_threshold_tokens(1_000_000, &p90), 900_000);
+        assert!(!should_compact(900_000, 1_000_000, &p90));
+        assert!(should_compact(900_001, 1_000_000, &p90));
+
+        let p80 = CompactionSettings {
+            trigger_percent: Some(0.8),
+            ..DEFAULT_COMPACTION_SETTINGS
+        };
+        assert_eq!(compaction_threshold_tokens(272_000, &p80), 217_600);
+        assert!(!should_compact(217_600, 272_000, &p80));
+        assert!(should_compact(217_601, 272_000, &p80));
+
+        assert_eq!(compaction_threshold_tokens(32_000, &p90), 15_616);
+        assert!(!should_compact(15_616, 32_000, &p90));
+        assert!(should_compact(15_617, 32_000, &p90));
+
+        for bad in [0.0, -0.5, 1.0, 1.5, f64::NAN, f64::INFINITY] {
+            let s = CompactionSettings {
+                trigger_percent: Some(bad),
+                ..DEFAULT_COMPACTION_SETTINGS
+            };
+            assert_eq!(compaction_threshold_tokens(200_000, &s), 200_000 - 16_384);
+        }
+        let off = CompactionSettings {
+            enabled: false,
+            ..p90
+        };
+        assert!(!should_compact(999_999, 1_000_000, &off));
+        assert!(!should_compact(100, 0, &p90));
     }
 
     #[test]

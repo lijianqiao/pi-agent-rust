@@ -1296,6 +1296,9 @@ impl InteractiveUi {
                             String::new()
                         };
                         self.show_status(&format!("Switched to {}/{}{thinking}", m.provider, m.id));
+                        if let Some(err) = s.compaction_config_error(&m) {
+                            self.show_warning(&err);
+                        }
                     }
                     Ok(None) => self.show_status("Only one model available"),
                     Err(e) => self.show_error(&e),
@@ -1620,8 +1623,12 @@ impl InteractiveUi {
         match s.set_model(m.clone()) {
             Ok(()) => {
                 s.persist_default_model(&m);
+                let cfg_err = s.compaction_config_error(&m);
                 self.footer.borrow_mut().set_session(s);
                 self.show_status(&format!("Model: {}/{}", m.provider, m.id));
+                if let Some(err) = cfg_err {
+                    self.show_warning(&err);
+                }
             }
             Err(e) => self.show_error(&e),
         }
@@ -2141,9 +2148,35 @@ impl InteractiveUi {
         if settings.experimental_codex_zstd() && !pi_ai::supports_codex_zstd() {
             efficiency.push_str(" (Zstd unavailable)");
         }
+        let compact_threshold = {
+            let model = s.model();
+            let key = model.as_ref().map(|m| (m.provider.as_str(), m.id.as_str()));
+            match settings.global_compaction_trigger_percent() {
+                Err(_) => "invalid triggerPercent".to_owned(),
+                Ok(global_pct) => {
+                    let mut label = format_trigger_percent(global_pct);
+                    match settings.compaction_trigger_percent(key) {
+                        Err(_) => label.push_str(" (invalid override)"),
+                        Ok(effective) if effective != global_pct => {
+                            let source = settings
+                                .compaction_trigger_percent_override_source(key)
+                                .unwrap_or("override");
+                            label.push_str(&format!(
+                                " ({source}: {})",
+                                format_trigger_percent(effective)
+                            ));
+                        }
+                        Ok(_) => {}
+                    }
+                    label
+                }
+            }
+        };
         let items = vec![
             SelectItem::new("autoCompact", "Auto-compact")
                 .with_description(on(s.auto_compaction_enabled()).to_string()),
+            SelectItem::new("compactThreshold", "Compact threshold")
+                .with_description(compact_threshold),
             SelectItem::new("autoRetry", "Auto-retry")
                 .with_description(on(s.auto_retry_enabled()).to_string()),
             SelectItem::new("hideThinking", "Hide thinking blocks")
@@ -2386,6 +2419,9 @@ impl InteractiveUi {
                 s.settings.write().set_compaction_enabled(enabled);
                 ("compaction", Some("enabled"))
             }
+            "compactThreshold" => {
+                return self.save_compaction_threshold();
+            }
             "autoRetry" => {
                 let enabled = !s.auto_retry_enabled();
                 s.set_auto_retry_enabled(enabled);
@@ -2477,6 +2513,42 @@ impl InteractiveUi {
             "已保存全局偏好，项目配置仍优先"
         } else {
             "已保存全局偏好，退出设置后空闲时应用"
+        });
+    }
+
+    fn save_compaction_threshold(&mut self) {
+        let s = self.session();
+        let mut settings = s.settings.write();
+        if settings.global_load_failed() {
+            drop(settings);
+            return self
+                .show_warning("全局设置读取失败，未修改。请修复 settings.json 后执行 /reload");
+        }
+        let mut next = settings.clone();
+        let updated = match next.cycle_compaction_trigger_percent() {
+            Ok(v) => v,
+            Err(e) => {
+                drop(settings);
+                return self.show_error(&e);
+            }
+        };
+        if next.errors.len() != settings.errors.len() {
+            drop(settings);
+            return self
+                .show_warning("未保存，已保留原偏好。请检查 settings.json 和写入权限后重试");
+        }
+        let model = s.model();
+        let key = model.as_ref().map(|m| (m.provider.as_str(), m.id.as_str()));
+        let overridden = next
+            .compaction_trigger_percent(key)
+            .map(|eff| eff != updated)
+            .unwrap_or(true);
+        *settings = next;
+        drop(settings);
+        self.show_status(if overridden {
+            "已保存全局压缩阈值，当前模型或项目覆盖仍优先"
+        } else {
+            "已保存全局压缩阈值"
         });
     }
 
@@ -2743,6 +2815,22 @@ pub async fn run_interactive_mode(
 /// Make sure the global theme exists before building components.
 pub fn ensure_theme(t: Arc<Theme>) {
     set_theme_instance((*t).clone());
+}
+
+fn format_trigger_percent(v: Option<f64>) -> String {
+    match v {
+        None => "Default (reserve only)".to_owned(),
+        Some(p) => {
+            let pct = p * 100.0;
+            if (pct - pct.round()).abs() < 1e-6 {
+                format!("{}%", pct.round() as u64)
+            } else {
+                let s = format!("{pct:.2}");
+                let s = s.trim_end_matches('0').trim_end_matches('.');
+                format!("{s}%")
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3313,7 +3401,7 @@ mod tests {
             send(&mut ui, "\x0e");
             assert!(matches!(ui.picker, Some((PickerKind::Model, _))));
             send(&mut ui, "\x1b");
-            send(&mut ui, "/settings\r\x0b");
+            send(&mut ui, "/settings\r\x0b\x0b");
             assert_eq!(
                 ui.picker
                     .as_ref()
@@ -3468,11 +3556,11 @@ mod tests {
             let selected =
                 |ui: &InteractiveUi| ui.picker.as_ref().unwrap().1.borrow().selected_value();
             send(&mut ui, "/settings\r\x1b[B");
-            assert_eq!(selected(&ui).as_deref(), Some("autoRetry"));
+            assert_eq!(selected(&ui).as_deref(), Some("compactThreshold"));
             let before = ui.session().auto_compaction_enabled();
             send(&mut ui, "\x1b[A\r\x1b[B");
             assert_ne!(ui.session().auto_compaction_enabled(), before);
-            assert_eq!(selected(&ui).as_deref(), Some("autoRetry"));
+            assert_eq!(selected(&ui).as_deref(), Some("compactThreshold"));
             send(&mut ui, "\x1b");
             send(&mut ui, "\x0cclaude");
             assert!(
@@ -3584,7 +3672,7 @@ mod tests {
             old.verification.note_mutation();
             ui.editor.borrow_mut().set_text("草稿");
             ui.open_settings_picker();
-            for _ in 0..7 {
+            for _ in 0..8 {
                 send(&mut ui, "\x1b[B");
             }
             for key in [
@@ -3616,7 +3704,7 @@ mod tests {
                 assert!(now.agent.tools().iter().any(|t| t.name() == name));
             }
             ui.open_settings_picker();
-            for _ in 0..7 {
+            for _ in 0..8 {
                 send(&mut ui, "\x1b[B");
             }
             for key in ["\r", "\r", "\x1b"] {
@@ -3664,6 +3752,7 @@ mod tests {
             type_line(&term, "/settings");
             step_until(&mut ui, &term, |s| s.contains("Auto-compact"));
             for (seq, key) in [
+                ("\x1b[B", "compactThreshold"),
                 ("\x1b[B", "autoRetry"),
                 ("\x1b[B", "hideThinking"),
                 ("\x1b[A", "autoRetry"),
@@ -3867,6 +3956,70 @@ mod tests {
         assert!(!ui.session().settings.read().check_for_updates());
         ui.change_setting("checkForUpdates");
         assert!(ui.session().settings.read().check_for_updates());
+        ui.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn e01_settings_menu_cycles_compact_threshold_and_preserves_custom_until_changed() {
+        let term = VirtualTerminal::new(100, 40);
+        let (mut ui, _d) = make_ui(&term);
+        ui.start(InteractiveOptions::default()).unwrap();
+
+        // 手填非预设比例（0.75）打开菜单只展示，不自动取整写回。
+        ui.session()
+            .settings
+            .write()
+            .set_compaction_trigger_percent(Some(0.75))
+            .unwrap();
+        ui.open_settings_picker_selected(Some("compactThreshold"));
+        ui.step(Duration::ZERO);
+        assert!(screen(&term).contains("75%"), "{}", screen(&term));
+        assert_eq!(
+            ui.session()
+                .settings
+                .read()
+                .global_compaction_trigger_percent()
+                .unwrap(),
+            Some(0.75)
+        );
+
+        // 显式在菜单切换后按预设依次下降到 Default。
+        ui.change_setting("compactThreshold");
+        assert_eq!(
+            ui.session()
+                .settings
+                .read()
+                .global_compaction_trigger_percent()
+                .unwrap(),
+            Some(0.6)
+        );
+        ui.change_setting("compactThreshold");
+        assert_eq!(
+            ui.session()
+                .settings
+                .read()
+                .global_compaction_trigger_percent()
+                .unwrap(),
+            Some(0.5)
+        );
+        ui.change_setting("compactThreshold");
+        assert_eq!(
+            ui.session()
+                .settings
+                .read()
+                .global_compaction_trigger_percent()
+                .unwrap(),
+            None
+        );
+        ui.change_setting("compactThreshold");
+        assert_eq!(
+            ui.session()
+                .settings
+                .read()
+                .global_compaction_trigger_percent()
+                .unwrap(),
+            Some(0.9)
+        );
         ui.shutdown();
     }
 }

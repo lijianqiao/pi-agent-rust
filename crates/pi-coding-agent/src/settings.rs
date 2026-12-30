@@ -41,6 +41,20 @@ fn is_obj(v: &Value) -> bool {
     v.is_object()
 }
 
+fn parse_trigger_percent_value(v: &Value, what: &str) -> anyhow::Result<Option<f64>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    if let Some(pct) = v.as_f64() {
+        if pct.is_finite() && pct > 0.0 && pct < 1.0 {
+            return Ok(Some(pct));
+        }
+    }
+    anyhow::bail!(
+        "Invalid {what} setting: {v}. Expected null or a number strictly between 0 and 1 (e.g. 0.8 for 80%)."
+    )
+}
+
 /// Recursive merge: objects merge, everything else is replaced by the override.
 pub fn deep_merge(base: &Value, over: &Value) -> Value {
     match (base, over) {
@@ -275,6 +289,7 @@ impl SettingsManager {
             project_load_error: pe.is_some(),
         };
         m.remerge();
+        m.validate_compaction_trigger_percents();
         m
     }
 
@@ -295,6 +310,7 @@ impl SettingsManager {
             project_load_error: false,
         };
         m.remerge();
+        m.validate_compaction_trigger_percents();
         m
     }
 
@@ -333,6 +349,45 @@ impl SettingsManager {
         }
         self.modified.clear();
         self.remerge();
+        self.validate_compaction_trigger_percents();
+    }
+
+    fn validate_compaction_trigger_percents(&mut self) {
+        if let Some(v) = self
+            .merged
+            .get("compaction")
+            .and_then(|c| c.get("triggerPercent"))
+        {
+            if let Err(e) = parse_trigger_percent_value(v, "compaction.triggerPercent") {
+                self.errors.push(e.to_string());
+            }
+        }
+        if let Some(overrides) = self
+            .merged
+            .get("compaction")
+            .and_then(|c| c.get("modelOverrides"))
+        {
+            if let Some(map) = overrides.as_object() {
+                for (key, entry) in map {
+                    if !entry.is_object() {
+                        self.errors.push(format!(
+                            "Invalid compaction.modelOverrides[\"{key}\"] setting: {entry}. Expected an object."
+                        ));
+                        continue;
+                    }
+                    if let Some(v) = entry.get("triggerPercent") {
+                        let path = format!("compaction.modelOverrides[\"{key}\"].triggerPercent");
+                        if let Err(e) = parse_trigger_percent_value(v, &path) {
+                            self.errors.push(e.to_string());
+                        }
+                    }
+                }
+            } else if !overrides.is_null() {
+                self.errors.push(format!(
+                    "Invalid compaction.modelOverrides setting: {overrides}. Expected an object."
+                ));
+            }
+        }
     }
 
     pub fn settings(&self) -> &Value {
@@ -585,6 +640,155 @@ impl SettingsManager {
             model,
             defaults::COMPACTION_KEEP_RECENT_TOKENS,
         )
+    }
+
+    /// 读取生效的压缩百分比阈值（支持全局、项目及 `modelOverrides`；缺失继承，显式 `null` 表示仅按保留量）。
+    pub fn compaction_trigger_percent(
+        &self,
+        model: Option<(&str, &str)>,
+    ) -> anyhow::Result<Option<f64>> {
+        let ordinary = match self
+            .merged
+            .get("compaction")
+            .and_then(|c| c.get("triggerPercent"))
+        {
+            Some(v) => parse_trigger_percent_value(v, "compaction.triggerPercent")?,
+            None => None,
+        };
+        if let Some((p, id)) = model {
+            let key = format!("{p}/{id}");
+            if let Some(entry) = self
+                .merged
+                .get("compaction")
+                .and_then(|c| c.get("modelOverrides"))
+                .and_then(|m| m.get(&key))
+            {
+                if !entry.is_object() {
+                    anyhow::bail!(
+                        "Invalid compaction.modelOverrides[\"{key}\"] setting: {entry}. Expected an object."
+                    );
+                }
+                if let Some(v) = entry.get("triggerPercent") {
+                    let path = format!("compaction.modelOverrides[\"{key}\"].triggerPercent");
+                    return parse_trigger_percent_value(v, &path);
+                }
+            }
+        }
+        Ok(ordinary)
+    }
+
+    /// 仅读取全局 `compaction.triggerPercent`（供 `/settings` 展示与切换）。
+    pub fn global_compaction_trigger_percent(&self) -> anyhow::Result<Option<f64>> {
+        match self
+            .global
+            .get("compaction")
+            .and_then(|c| c.get("triggerPercent"))
+        {
+            Some(v) => parse_trigger_percent_value(v, "compaction.triggerPercent"),
+            None => Ok(None),
+        }
+    }
+
+    /// 说明当前生效的 `triggerPercent` 覆盖来源（`"model"` / `"project"` / `"override"`）。
+    pub fn compaction_trigger_percent_override_source(
+        &self,
+        model: Option<(&str, &str)>,
+    ) -> Option<&'static str> {
+        if let Some((p, id)) = model {
+            let key = format!("{p}/{id}");
+            let has_model_override = self
+                .merged
+                .get("compaction")
+                .and_then(|c| c.get("modelOverrides"))
+                .and_then(|m| m.get(&key))
+                .and_then(|e| e.as_object())
+                .is_some_and(|e| e.contains_key("triggerPercent"));
+            if has_model_override {
+                return Some("model");
+            }
+        }
+        if self
+            .overrides
+            .get("compaction")
+            .and_then(|c| c.as_object())
+            .is_some_and(|c| c.contains_key("triggerPercent"))
+        {
+            return Some("override");
+        }
+        if self
+            .project
+            .get("compaction")
+            .and_then(|c| c.as_object())
+            .is_some_and(|c| c.contains_key("triggerPercent"))
+        {
+            return Some("project");
+        }
+        None
+    }
+
+    /// 锁内重读全局 `settings.json` 并写入或清除 `compaction.triggerPercent`，保留其余字段与覆盖项。
+    pub fn set_compaction_trigger_percent(&mut self, value: Option<f64>) -> Result<(), String> {
+        if let Some(pct) = value {
+            if !(pct.is_finite() && pct > 0.0 && pct < 1.0) {
+                return Err(format!(
+                    "Invalid compaction.triggerPercent setting: {pct}. Expected null or a number strictly between 0 and 1 (e.g. 0.8 for 80%)."
+                ));
+            }
+        }
+        if self.global_load_error {
+            return Err("全局设置读取失败，未修改压缩阈值".into());
+        }
+        let apply = |current: &mut Map<String, Value>| -> anyhow::Result<()> {
+            match value {
+                Some(pct) => {
+                    let mut comp = current
+                        .get("compaction")
+                        .and_then(|v| v.as_object())
+                        .cloned()
+                        .unwrap_or_default();
+                    comp.insert("triggerPercent".into(), json!(pct));
+                    current.insert("compaction".into(), Value::Object(comp));
+                }
+                None => {
+                    if let Some(comp) = current
+                        .get_mut("compaction")
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        comp.remove("triggerPercent");
+                        if comp.is_empty() {
+                            current.remove("compaction");
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        if let Some(path) = &self.global_path {
+            let latest = update_settings_file(path, apply).map_err(|e| e.to_string())?;
+            if let Some(comp) = latest.get("compaction").cloned() {
+                self.global["compaction"] = comp;
+            } else if let Some(obj) = self.global.as_object_mut() {
+                obj.remove("compaction");
+            }
+        } else {
+            apply(self.global.as_object_mut().ok_or("无效设置")?).map_err(|e| e.to_string())?;
+        }
+        self.remerge();
+        Ok(())
+    }
+
+    /// 供 `/settings` 菜单按预设循环切换全局 `compaction.triggerPercent`。
+    pub fn cycle_compaction_trigger_percent(&mut self) -> Result<Option<f64>, String> {
+        const PRESETS: [f64; 4] = [0.9, 0.8, 0.6, 0.5];
+        let current = self
+            .global_compaction_trigger_percent()
+            .map_err(|e| e.to_string())?;
+        let next = match current {
+            None => Some(0.9),
+            Some(p) => PRESETS.into_iter().find(|&preset| p - preset > 1e-9),
+        };
+        self.set_compaction_trigger_percent(next)?;
+        Ok(next)
     }
     pub fn branch_summary_reserve_tokens(&self) -> u64 {
         self.get_u64(
@@ -1351,5 +1555,109 @@ mod tests {
         assert_eq!(saved["experimental"]["unknownFlag"], json!(42));
         assert!(saved["experimental"].get("cacheTelemetry").is_none());
         assert!(saved["experimental"].get("codexZstd").is_none());
+    }
+
+    #[test]
+    fn e01_compaction_trigger_percent_layers_validation_and_persistence() {
+        let d = tempfile::tempdir().unwrap();
+        let agent = d.path().join("agent");
+        let project = d.path().join(".pi");
+        std::fs::create_dir_all(&agent).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let global_file = agent.join("settings.json");
+
+        // 1) 全局、项目、modelOverrides 继承与显式 null 清除覆盖
+        std::fs::write(
+            &global_file,
+            r#"{"compaction":{"reserveTokens":16384,"triggerPercent":0.8,"modelOverrides":{"p/m1":{"triggerPercent":0.5},"p/m2":{"triggerPercent":null},"p/m3":{"reserveTokens":54000}}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project.join("settings.json"),
+            r#"{"compaction":{"triggerPercent":0.6}}"#,
+        )
+        .unwrap();
+
+        let s = SettingsManager::for_project(d.path(), Some(&agent), true);
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+        assert_eq!(s.global_compaction_trigger_percent().unwrap(), Some(0.8));
+        assert_eq!(s.compaction_trigger_percent(None).unwrap(), Some(0.6));
+        assert_eq!(
+            s.compaction_trigger_percent(Some(("p", "m1"))).unwrap(),
+            Some(0.5)
+        );
+        assert_eq!(
+            s.compaction_trigger_percent(Some(("p", "m2"))).unwrap(),
+            None
+        );
+        // m3 缺失 triggerPercent 时继承上层生效值（项目 0.6）
+        assert_eq!(
+            s.compaction_trigger_percent(Some(("p", "m3"))).unwrap(),
+            Some(0.6)
+        );
+        assert_eq!(
+            s.compaction_trigger_percent_override_source(Some(("p", "m1"))),
+            Some("model")
+        );
+        assert_eq!(
+            s.compaction_trigger_percent_override_source(Some(("p", "m3"))),
+            Some("project")
+        );
+
+        // 2) 非法配置在加载与重载时报告具体配置路径，不静默吞掉
+        std::fs::write(
+            project.join("settings.json"),
+            r#"{"compaction":{"triggerPercent":90,"modelOverrides":{"p/bad":{"triggerPercent":1.0}}}}"#,
+        )
+        .unwrap();
+        let bad = SettingsManager::for_project(d.path(), Some(&agent), true);
+        assert!(
+            bad.errors
+                .iter()
+                .any(|e| e.contains("compaction.triggerPercent")),
+            "{:?}",
+            bad.errors
+        );
+        assert!(
+            bad.errors
+                .iter()
+                .any(|e| e.contains("compaction.modelOverrides[\"p/bad\"].triggerPercent")),
+            "{:?}",
+            bad.errors
+        );
+        assert!(bad.compaction_trigger_percent(None).is_err());
+
+        // 3) 锁内重读保存与循环切换：保留同文件其他字段，None 移除全局键，手填非法值拒绝写盘
+        std::fs::write(
+            &global_file,
+            r#"{"compaction":{"reserveTokens":16384,"modelOverrides":{"p/m1":{"triggerPercent":0.5}}}}"#,
+        )
+        .unwrap();
+        let mut a = SettingsManager::for_project(d.path(), Some(&agent), false);
+        let mut b = SettingsManager::for_project(d.path(), Some(&agent), false);
+        assert_eq!(a.cycle_compaction_trigger_percent().unwrap(), Some(0.9));
+        // 并发另一实例修改无关字段后，a 再切换仍保留对方改动
+        b.set_retry_enabled(false);
+        assert_eq!(a.cycle_compaction_trigger_percent().unwrap(), Some(0.8));
+        assert_eq!(a.cycle_compaction_trigger_percent().unwrap(), Some(0.6));
+        assert_eq!(a.cycle_compaction_trigger_percent().unwrap(), Some(0.5));
+        assert_eq!(a.cycle_compaction_trigger_percent().unwrap(), None);
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&global_file).unwrap()).unwrap();
+        assert!(saved["compaction"].get("triggerPercent").is_none());
+        assert_eq!(saved["compaction"]["reserveTokens"], json!(16384));
+        assert_eq!(
+            saved["compaction"]["modelOverrides"]["p/m1"]["triggerPercent"],
+            json!(0.5)
+        );
+        assert_eq!(saved["retry"]["enabled"], json!(false));
+
+        // 4) 非法设置拒绝落盘
+        assert!(a.set_compaction_trigger_percent(Some(90.0)).is_err());
+        assert!(a.set_compaction_trigger_percent(Some(0.0)).is_err());
+        assert!(a.set_compaction_trigger_percent(Some(1.0)).is_err());
+        let saved_after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&global_file).unwrap()).unwrap();
+        assert_eq!(saved_after, saved);
     }
 }

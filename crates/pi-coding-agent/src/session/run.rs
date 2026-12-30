@@ -23,6 +23,8 @@ pub(super) struct RunState {
     pub(super) busy: tokio::sync::Mutex<()>,
     pub(super) extension_events:
         std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<serde_json::Value>>,
+    last_valid_trigger_percent: Mutex<Option<f64>>,
+    reported_compaction_error: Mutex<Option<String>>,
 }
 // 注册时分配唯一的所有权标识；旧守卫不能误清除后续运行的令牌。
 pub(super) struct RunSlot<'a> {
@@ -152,6 +154,22 @@ impl AutoCompactor {
         let model = self.model.lock().unwrap().clone();
         let key = model.as_ref().map(|m| (m.provider.as_str(), m.id.as_str()));
         let defaults = compaction::DEFAULT_COMPACTION_SETTINGS;
+        let trigger_percent = match s.compaction_trigger_percent(key) {
+            Ok(pct) => {
+                *self.run.last_valid_trigger_percent.lock().unwrap() = pct;
+                *self.run.reported_compaction_error.lock().unwrap() = None;
+                pct
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let mut reported = self.run.reported_compaction_error.lock().unwrap();
+                if reported.as_deref() != Some(msg.as_str()) {
+                    eprintln!("警告：{msg}（已保留上次有效压缩阈值）");
+                    *reported = Some(msg);
+                }
+                *self.run.last_valid_trigger_percent.lock().unwrap()
+            }
+        };
         CompactionSettings {
             enabled: self
                 .run
@@ -165,6 +183,7 @@ impl AutoCompactor {
             keep_recent_tokens: s
                 .compaction_keep_recent_tokens(key)
                 .unwrap_or(defaults.keep_recent_tokens),
+            trigger_percent,
         }
     }
 
@@ -433,6 +452,16 @@ impl AgentSession {
 
     pub fn persist_default_thinking_level(&self, l: ThinkingLevel) {
         self.settings.write().set_default_thinking_level(l);
+    }
+
+    /// 检查给定模型的压缩百分比配置是否有效；无效时返回带具体配置路径的诊断文本。
+    pub fn compaction_config_error(&self, model: &Model) -> Option<String> {
+        let key = Some((model.provider.as_str(), model.id.as_str()));
+        self.settings
+            .read()
+            .compaction_trigger_percent(key)
+            .err()
+            .map(|e| e.to_string())
     }
 
     pub async fn prompt(&self, text: &str, images: Vec<ImageContent>) -> Result<(), String> {
@@ -1458,6 +1487,45 @@ mod tests {
         let last = msgs.last().unwrap();
         assert!(
             matches!(last, AgentMessage::Assistant(a) if a.text().contains("fresh answer after pre-prompt compaction"))
+        );
+    }
+
+    #[tokio::test]
+    async fn e01_trigger_percent_drives_pre_prompt_compaction_and_keeps_last_valid_on_invalid_setting(
+    ) {
+        // 窗口 100,000，reserveTokens=16,384（默认阈值 83,616），triggerPercent=0.5（阈值 50,000）
+        let (s, faux, events, _dir) = test_session(100_000, 4_096, 1_000);
+        s.settings
+            .write()
+            .set_compaction_trigger_percent(Some(0.5))
+            .unwrap();
+        seed_history(&s, 3, 2_400, 55_000);
+        s.refresh_context();
+
+        faux.push_all(vec![
+            FauxResponse::text("Goal: percent-based summary"),
+            FauxResponse::text("answer after 50% compaction"),
+        ]);
+        s.prompt("next", vec![]).await.unwrap();
+        assert!(events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            SessionEvent::CompactionEnd {
+                reason: CompactionReason::Threshold,
+                result: Some(_),
+                ..
+            }
+        )));
+
+        // 若后续通过覆盖注入非法值（例如 90），不得静默覆盖上次有效的 0.5，且能返回具体路径错误
+        s.settings
+            .write()
+            .apply_overrides(json!({"compaction": {"triggerPercent": 90}}));
+        let model = s.model().unwrap();
+        let err = s.compaction_config_error(&model).unwrap();
+        assert!(err.contains("compaction.triggerPercent"), "{err}");
+        assert_eq!(
+            s.compactor().compaction_settings().trigger_percent,
+            Some(0.5)
         );
     }
 }
