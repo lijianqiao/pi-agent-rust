@@ -272,9 +272,9 @@ async fn settings_refresh_preserves_extension_events_and_active_tools() {
     old.start_extensions("startup").await;
     old.set_active_tools(&["read".into(), "hello".into()]);
     settings.write().toggle_tool("grep").unwrap();
-    rt.apply_menu_settings().unwrap();
+    rt.apply_menu_settings().await.unwrap();
     settings.write().toggle_efficiency();
-    rt.apply_menu_settings().unwrap();
+    rt.apply_menu_settings().await.unwrap();
     let now = rt.session();
     let fake = FauxProvider::new();
     fake.push_all(vec![FauxResponse::text("done")]);

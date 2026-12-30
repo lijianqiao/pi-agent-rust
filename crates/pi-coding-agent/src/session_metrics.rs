@@ -82,7 +82,7 @@ fn percent(n: u64, total: u64) -> Option<f64> {
 }
 
 impl Report {
-    fn add_usage(&mut self, u: &Usage) -> Result<(), String> {
+    pub(crate) fn add_usage(&mut self, u: &Usage) -> Result<(), String> {
         let add = |a: u64, b: u64| a.checked_add(b).ok_or("用量超出统计范围");
         self.input = add(self.input, u.input)?;
         self.cache_read = add(self.cache_read, u.cache_read)?;
@@ -90,6 +90,9 @@ impl Report {
         self.output = add(self.output, u.output)?;
         self.reasoning = add(self.reasoning, u.reasoning.unwrap_or(0))?;
         self.cost_usd += u.cost.total;
+        if !self.cost_usd.is_finite() {
+            return Err("费用超出统计范围".into());
+        }
         let total = add(add(self.input, self.cache_read)?, self.cache_write)?;
         add(total, self.output)?;
         self.cache_hit_percent = percent(self.cache_read, total);

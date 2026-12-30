@@ -102,9 +102,15 @@ fn message_from_entry(
     }
 }
 
-/// Newest messages of the branch within `token_budget` (0 = no limit), tool results left out.
-pub fn prepare_branch_entries(entries: &[SessionEntry], token_budget: u64) -> BranchPreparation {
+/// 仅 None 表示不限制；Some(0) 不应发送任何历史。
+pub fn prepare_branch_entries(
+    entries: &[SessionEntry],
+    token_budget: Option<u64>,
+) -> BranchPreparation {
     let mut prep = BranchPreparation::default();
+    if token_budget == Some(0) {
+        return prep;
+    }
     for e in entries {
         if let EntryKind::BranchSummary {
             from_hook,
@@ -137,13 +143,18 @@ pub fn prepare_branch_entries(entries: &[SessionEntry], token_budget: u64) -> Br
         };
         extract_file_ops_from_message(&m, &mut prep.file_ops);
         let t = estimate_tokens(&m);
-        if token_budget > 0 && prep.total_tokens + t > token_budget {
+        if let Some(token_budget) =
+            token_budget.filter(|&limit| t > limit.saturating_sub(prep.total_tokens))
+        {
             // A summary may still fit when the budget is mostly unused.
             let is_summary = matches!(
                 e.kind,
                 EntryKind::Compaction { .. } | EntryKind::BranchSummary { .. }
             );
-            if is_summary && (prep.total_tokens as f64) < token_budget as f64 * 0.9 {
+            if is_summary
+                && token_budget > 0
+                && (prep.total_tokens as f64) < token_budget as f64 * 0.9
+            {
                 rev.push(m);
                 prep.total_tokens += t;
             }
@@ -219,7 +230,13 @@ pub async fn generate_branch_summary(
         128_000
     };
     let budget = window.saturating_sub(opts.reserve_tokens);
-    let prep = prepare_branch_entries(entries, budget);
+    if budget == 0 {
+        return BranchSummaryResult {
+            error: Some("上下文窗口不足以预留分支摘要预算".into()),
+            ..Default::default()
+        };
+    }
+    let prep = prepare_branch_entries(entries, Some(budget));
     if prep.messages.is_empty() {
         return BranchSummaryResult {
             summary: Some("No content to summarize".into()),
@@ -276,6 +293,22 @@ pub async fn generate_branch_summary(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn batch_23_no_branch_budget_is_a_failure() {
+        let mut sm = SessionManager::in_memory(".", Default::default());
+        sm.append_message(AgentMessage::user("")).unwrap();
+        assert!(prepare_branch_entries(sm.entries(), Some(0))
+            .messages
+            .is_empty());
+        let mut model = pi_ai::providers::faux::FauxProvider::model();
+        model.context_window = 1024;
+        let req = SummarizationRequest::new(model);
+        let result =
+            generate_branch_summary(&[], &req, &Default::default(), &Default::default()).await;
+        assert!(result.error.is_some());
+        assert!(result.summary.is_none());
+    }
+
     #[test]
     fn collects_abandoned_branch() {
         let mut sm = SessionManager::in_memory("/tmp", Default::default());
@@ -286,7 +319,10 @@ mod tests {
         let (entries, common) = collect_entries_for_branch_summary(&sm, Some(&a), Some(&b));
         assert_eq!(common.as_deref(), Some(root.as_str()));
         assert_eq!(entries.len(), 1);
-        let prep = prepare_branch_entries(&entries, 0);
+        assert!(prepare_branch_entries(&entries, Some(0))
+            .messages
+            .is_empty());
+        let prep = prepare_branch_entries(&entries, None);
         assert_eq!(prep.messages.len(), 1);
     }
 }

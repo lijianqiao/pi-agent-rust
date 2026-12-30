@@ -774,24 +774,24 @@ impl ExtensionRunner {
             "pi/getSessionName" => json!(s()?.session_name()),
             "pi/setSessionName" => {
                 s()?.set_session_name(&str_of("name"))
+                    .await
                     .map_err(anyhow::Error::msg)?;
                 Value::Null
             }
             "pi/setLabel" => {
                 let label = p["label"].as_str().map(str::to_string);
-                s()?.session_manager
-                    .lock()
-                    .unwrap()
-                    .append_label_change(&str_of("entryId"), label.as_deref())
+                let id = str_of("entryId");
+                s()?.edit_session(move |sm| sm.append_label_change(&id, label.as_deref()))
+                    .await
                     .map_err(anyhow::Error::msg)?;
                 Value::Null
             }
             "pi/appendEntry" => {
+                let ty = str_of("customType");
+                let data = p.get("data").cloned();
                 let id = s()?
-                    .session_manager
-                    .lock()
-                    .unwrap()
-                    .append_custom_entry(&str_of("customType"), p.get("data").cloned())
+                    .edit_session(move |sm| sm.append_custom_entry(&ty, data))
+                    .await
                     .map_err(anyhow::Error::msg)?;
                 json!(id)
             }
@@ -830,9 +830,11 @@ impl ExtensionRunner {
                 let (text, images) = split_content(&p["content"]);
                 if session.is_streaming() {
                     if p["deliverAs"].as_str() == Some("followUp") {
-                        session.follow_up(&text, images);
+                        session
+                            .follow_up(&text, images)
+                            .map_err(anyhow::Error::msg)?;
                     } else {
-                        session.steer(&text, images);
+                        session.steer(&text, images).map_err(anyhow::Error::msg)?;
                     }
                 } else {
                     // Idle: start a run in the background (the caller is usually inside an
@@ -852,7 +854,8 @@ impl ExtensionRunner {
                 let session = s()?;
                 let mut msg = custom_message_from(&p["message"]);
                 msg.timestamp = chrono::Utc::now().timestamp_millis();
-                let msg = AgentMessage::Custom(msg);
+                let msg = crate::session_manager::validate_input(AgentMessage::Custom(msg), None)
+                    .map_err(anyhow::Error::msg)?;
                 let opts = &p["options"];
                 let deliver = opts["deliverAs"].as_str();
                 if deliver == Some("nextTurn") {
@@ -870,7 +873,10 @@ impl ExtensionRunner {
                         }
                     });
                 } else {
-                    session.append_custom_message(msg);
+                    session
+                        .append_custom_message(msg)
+                        .await
+                        .map_err(anyhow::Error::msg)?;
                 }
                 Value::Null
             }

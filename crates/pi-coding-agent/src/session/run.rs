@@ -259,6 +259,8 @@ impl AutoCompactor {
         if !settings.enabled {
             return None;
         }
+        let barrier = self.session_manager.lock().unwrap().save_barrier(false);
+        barrier.await.ok()?;
         let tokens = self.projected_tokens()?;
         if !compaction::should_compact(tokens, model.context_window, &settings) {
             return None;
@@ -281,7 +283,8 @@ impl AutoCompactor {
         will_retry_on_success: bool,
         parent_cancel: Option<CancellationToken>,
     ) -> Result<CompactionResult, String> {
-        self.session_manager.lock().unwrap().check_saved()?;
+        let barrier = self.session_manager.lock().unwrap().save_barrier(false);
+        barrier.await?;
         let cancel = parent_cancel
             .as_ref()
             .unwrap_or(&self.run.shutdown)
@@ -304,22 +307,28 @@ impl AutoCompactor {
             .ok_or("Nothing to compact")?;
         let guard = self.run.register_compaction(&cancel)?;
         self.events.emit(SessionEvent::CompactionStart { reason });
-        let result =
-            compaction::compact(&prep, &req, instructions, &self.summarization_callbacks())
-                .await
-                .and_then(|r| {
-                    self.session_manager.lock().unwrap().append_compaction(
-                        &r.summary,
-                        Some(&r.first_kept_entry_id),
-                        r.tokens_before,
-                        r.details.clone(),
-                        None,
-                        r.usage.clone(),
-                    )?;
-                    self.refresh_context();
-                    self.telemetry.note_compaction();
-                    Ok(r)
-                });
+        let result = async {
+            let r = compaction::compact(&prep, &req, instructions, &self.summarization_callbacks())
+                .await?;
+            let sm = self.session_manager.clone();
+            let r = tokio::task::spawn_blocking(move || {
+                sm.lock().unwrap().append_compaction(
+                    &r.summary,
+                    Some(&r.first_kept_entry_id),
+                    r.tokens_before,
+                    r.details.clone(),
+                    None,
+                    r.usage.clone(),
+                )?;
+                Ok::<_, String>(r)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            self.refresh_context();
+            self.telemetry.note_compaction();
+            Ok::<_, String>(r)
+        }
+        .await;
         let aborted = cancel.is_cancelled();
         drop(guard);
         self.events.emit(SessionEvent::CompactionEnd {
@@ -482,7 +491,7 @@ impl AgentSession {
         };
         let cancel = self.run.shutdown.child_token();
         let _dispatch = self.run.register_dispatch(&cancel);
-        self.retry_save()?;
+        self.retry_save().await?;
         let model = self.validate_model_and_auth().await?;
         let request = self.request_snapshot(&model, &cancel).await?;
         if cancel.is_cancelled() {
@@ -490,7 +499,6 @@ impl AgentSession {
         }
         accepted(PromptDisposition::Started);
         let result = async {
-            self.compact_before_prompt(&model, &cancel).await;
             let system = self.agent.system_prompt();
             let mut messages = tokio::select! {
                 biased;
@@ -498,15 +506,15 @@ impl AgentSession {
                 messages = self.extensions.emit_before_agent_start(&text, &images, &system) => messages,
             };
             messages.push(ops::user_message(&text, images));
-            self.run_turn(messages, &request, &cancel).await
+            self.start_turn(messages, &request, &cancel).await
         }.await;
-        self.finish_dispatch(result)
+        self.finish_dispatch(result).await
     }
 
-    fn finish_dispatch(&self, result: Result<(), String>) -> Result<(), String> {
+    async fn finish_dispatch(&self, result: Result<(), String>) -> Result<(), String> {
         self.extensions.end_run();
         self.flush_pending_bash();
-        self.check_saved()?;
+        self.check_saved().await?;
         result
     }
 
@@ -518,15 +526,54 @@ impl AgentSession {
             .map_err(|_| "Agent is already processing")?;
         let cancel = self.run.shutdown.child_token();
         let _dispatch = self.run.register_dispatch(&cancel);
-        self.retry_save()?;
+        self.retry_save().await?;
         let model = self.validate_model_and_auth().await?;
         let request = self.request_snapshot(&model, &cancel).await?;
-        self.compact_before_prompt(&model, &cancel).await;
-        let result = self.run_turn(messages, &request, &cancel).await;
-        self.finish_dispatch(result)
+        let result = self.start_turn(messages, &request, &cancel).await;
+        self.finish_dispatch(result).await
     }
 
-    async fn compact_before_prompt(&self, model: &Model, cancel: &CancellationToken) {
+    async fn start_turn(
+        &self,
+        messages: Vec<AgentMessage>,
+        request: &pi_agent::RunRequest,
+        cancel: &CancellationToken,
+    ) -> Result<(), String> {
+        let parent = self
+            .session_manager
+            .lock()
+            .unwrap()
+            .leaf_id()
+            .map(str::to_owned);
+        let (messages, incoming) = tokio::task::spawn_blocking(move || {
+            let mut validated = Vec::with_capacity(messages.len());
+            let mut incoming = 0u64;
+            for message in messages {
+                let message = crate::session_manager::validate_input(message, parent.as_deref())?;
+                incoming = incoming.saturating_add(compaction::estimate_tokens(&message));
+                validated.push(message);
+            }
+            Ok::<_, String>((validated, incoming))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        let model = request.model();
+        if model.context_window > 0 && incoming > model.context_window {
+            return Err(format!(
+                "本次输入预计 {incoming} 个 token，超过模型上下文窗口 {}，请缩小输入或附件",
+                model.context_window
+            ));
+        }
+        self.compact_before_prompt(model, incoming, cancel).await;
+        self.run_turn(messages, request, cancel).await
+    }
+
+    async fn compact_before_prompt(
+        &self,
+        model: &Model,
+        incoming: u64,
+        cancel: &CancellationToken,
+    ) {
         if cancel.is_cancelled() {
             return;
         }
@@ -537,7 +584,11 @@ impl AgentSession {
         let Some(tokens) = self.compactor().projected_tokens() else {
             return;
         };
-        if compaction::should_compact(tokens, model.context_window, &settings) {
+        if compaction::should_compact(
+            tokens.saturating_add(incoming),
+            model.context_window,
+            &settings,
+        ) {
             let _ = self
                 .compactor()
                 .compact_for(
@@ -595,7 +646,7 @@ impl AgentSession {
         self.agent
             .prompt_with_request(messages, Some(request))
             .await?;
-        self.check_saved()?;
+        self.check_saved().await?;
         while let Some(AgentMessage::Assistant(last)) = self.messages().last() {
             let same_model = last.provider == model.provider && last.model == model.id;
             let context_overflow = same_model
@@ -648,7 +699,7 @@ impl AgentSession {
                     }
                     self.refresh_context();
                     self.agent.continue_with_request(Some(request)).await?;
-                    self.check_saved()
+                    self.check_saved().await
                 }
                 .await;
                 guard.error = match &result {
@@ -717,7 +768,7 @@ impl AgentSession {
                     .compact_for(CompactionReason::Overflow, None, true, Some(cancel.clone()))
                     .await?;
                 self.agent.continue_with_request(Some(request)).await?;
-                self.check_saved()?;
+                self.check_saved().await?;
                 continue;
             }
 
@@ -877,6 +928,128 @@ mod tests {
         }
         drop(sm);
         s.refresh_context();
+    }
+
+    #[tokio::test]
+    async fn batch_23_permanent_error_does_not_block_next_message() {
+        let (s, _, _, dir) = test_session(100_000, 4096, 1000);
+        let sm = SessionManager::create(".", Some(dir.path()), Default::default()).unwrap();
+        *s.session_manager.lock().unwrap() = sm;
+        s.session_manager
+            .lock()
+            .unwrap()
+            .record_message(AgentMessage::user(
+                "\u{1}".repeat(crate::input_limits::INPUT_BYTES / 6 + 1),
+            ));
+        assert!(s.check_saved().await.is_err());
+        s.retry_save().await.unwrap();
+        let mut sm = s.session_manager.lock().unwrap();
+        sm.append_message(AgentMessage::user("next")).unwrap();
+        assert_eq!(sm.entry_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn batch_23_broken_disk_retries_ordered_suffix() {
+        let (s, _, _, dir) = test_session(100_000, 4096, 1000);
+        let mut sm = SessionManager::create(".", Some(dir.path()), Default::default()).unwrap();
+        sm.append_message(AgentMessage::user("first")).unwrap();
+        let path = sm.session_file().unwrap().to_owned();
+        let saved = dir.path().join("saved");
+        std::fs::rename(&path, &saved).unwrap();
+        sm.record_message(AgentMessage::user("second"));
+        sm.record_message(AgentMessage::user("third"));
+        *s.session_manager.lock().unwrap() = sm;
+        assert!(s.check_saved().await.is_err());
+        assert_eq!(s.session_manager.lock().unwrap().entry_count(), 3);
+        std::fs::rename(saved, &path).unwrap();
+        s.retry_save().await.unwrap();
+        let sm = SessionManager::open_readonly(&path).unwrap();
+        assert_eq!(sm.branch(None).len(), 3);
+        assert_eq!(sm.leaf_id(), s.session_manager.lock().unwrap().leaf_id());
+    }
+
+    #[tokio::test]
+    async fn batch_23_oversize_encoded_prompt_never_reaches_model() {
+        let (s, faux, _, _dir) = test_session(10_000_000, 4096, 1000);
+        faux.push(FauxResponse::text("not reached"));
+        let text = "\u{1}".repeat(crate::input_limits::INPUT_BYTES / 6 + 1);
+        let result = s.run_messages(vec![AgentMessage::user(text)]).await;
+        assert!(result.is_err());
+        assert!(faux.requests.lock().unwrap().is_empty());
+        assert!(s.check_saved().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn batch_23_preflight_compacts_with_incoming_tokens() {
+        let (s, faux, events, _dir) = test_session(25_000, 4096, 1000);
+        seed_history(&s, 3, 2400, 8100);
+        faux.push_all(vec![
+            FauxResponse::text("summary"),
+            FauxResponse::text("answer"),
+        ]);
+        s.prompt(&"p".repeat(4000), vec![]).await.unwrap();
+        assert_eq!(faux.requests.lock().unwrap().len(), 2);
+        assert!(events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            SessionEvent::CompactionEnd {
+                result: Some(_),
+                ..
+            }
+        )));
+        assert!(s.prompt(&"x".repeat(120_000), vec![]).await.is_err());
+        assert_eq!(faux.requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn batch_23_failed_custom_message_not_published() {
+        let (s, _, _, dir) = test_session(100_000, 4096, 1000);
+        let mut sm = SessionManager::create(".", Some(dir.path()), Default::default()).unwrap();
+        sm.append_message(AgentMessage::user("first")).unwrap();
+        std::fs::remove_file(sm.session_file().unwrap()).unwrap();
+        *s.session_manager.lock().unwrap() = sm;
+        s.extensions.bind_session(&s);
+        let count = s.messages().len();
+        let r = s
+            .extensions
+            .handle_request(
+                "pi/sendMessage",
+                json!({"message":{"customType":"note","content":"unsaved"}}),
+            )
+            .await;
+        assert!(r.is_err());
+        assert_eq!(s.messages().len(), count);
+    }
+
+    #[test]
+    fn batch_23_stats_detect_overflow_without_poison() {
+        let (s, _, _, _dir) = test_session(100_000, 4096, 1000);
+        for input in [u64::MAX, 1] {
+            s.session_manager
+                .lock()
+                .unwrap()
+                .append_message(AgentMessage::Assistant(AssistantMessage {
+                    usage: Usage {
+                        input,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+        assert!(s.session_stats().is_err());
+        assert!(s.session_manager.lock().is_ok());
+        let (s, _, _, _dir) = test_session(100_000, 4096, 1000);
+        for _ in 0..2 {
+            let mut response = AssistantMessage::default();
+            response.usage.cost.total = f64::MAX;
+            s.session_manager
+                .lock()
+                .unwrap()
+                .append_message(AgentMessage::Assistant(response))
+                .unwrap();
+        }
+        assert!(s.session_stats().unwrap_err().contains("费用"));
+        assert!(s.session_manager.lock().is_ok());
     }
 
     #[tokio::test]

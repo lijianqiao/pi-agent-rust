@@ -1100,7 +1100,11 @@ impl InteractiveUi {
                 }
                 for text in queued {
                     if continuing {
-                        self.session().steer(&text, vec![]);
+                        if let Err(e) = self.session().steer(&text, vec![]) {
+                            self.restore_draft(vec![text]);
+                            self.show_error(&e);
+                            continue;
+                        }
                         self.enqueue(text, "Steering");
                     } else {
                         self.send_prompt(text, vec![]);
@@ -1255,7 +1259,11 @@ impl InteractiveUi {
                 self.editor.borrow_mut().set_text("");
                 if s.is_streaming() && text.split_whitespace().next() != Some("/login") {
                     self.editor.borrow_mut().add_to_history(&text);
-                    s.follow_up(&text, vec![]);
+                    if let Err(e) = s.follow_up(&text, vec![]) {
+                        self.restore_draft(vec![text]);
+                        self.show_error(&e);
+                        return;
+                    }
                     self.enqueue(text, "Follow-up");
                     self.refresh_pending();
                 } else {
@@ -1314,7 +1322,11 @@ impl InteractiveUi {
             return;
         }
         if s.is_streaming() {
-            s.steer(&text, vec![]);
+            if let Err(e) = s.steer(&text, vec![]) {
+                self.restore_draft(vec![text]);
+                self.show_error(&e);
+                return;
+            }
             self.enqueue(text, "Steering");
             self.refresh_pending();
             return;
@@ -1400,7 +1412,7 @@ impl InteractiveUi {
                 let leaf = s.session_manager.lock().unwrap().leaf_id().map(String::from);
                 match leaf {
                     None => self.show_error("Nothing to clone yet"),
-                    Some(leaf) => match self.rt.fork(&leaf, true) {
+                    Some(leaf) => match self.handle.block_on(self.rt.fork(&leaf, true)) {
                         Ok(_) => {
                             self.after_session_switch();
                             self.show_status("Cloned session");
@@ -1411,7 +1423,7 @@ impl InteractiveUi {
             }
             "new" => {
                 let parent = s.session_file();
-                match self.rt.new_session(parent) {
+                match self.handle.block_on(self.rt.new_session(parent)) {
                     Ok(()) => {
                         self.after_session_switch();
                         self.show_status("New session started");
@@ -1435,7 +1447,7 @@ impl InteractiveUi {
                         None => self.show_status("Usage: /name <name>"),
                     }
                 } else {
-                    match s.set_session_name(arg) {
+                    match self.handle.block_on(s.set_session_name(arg)) {
                         Ok(()) => self.show_status(&format!("Session name set: {arg}")),
                         Err(e) => self.show_error(&e),
                     }
@@ -1595,7 +1607,10 @@ impl InteractiveUi {
 
     fn show_session_info(&mut self) {
         let s = self.session();
-        let st = s.session_stats();
+        let st = match s.session_stats() {
+            Ok(stats) => stats,
+            Err(error) => return self.show_error(&error),
+        };
         let t = &self.theme;
         let mut lines = vec![t.bold("Session info")];
         let row = |k: &str, v: String| format!("{} {v}", t.fg("dim", &format!("{k:<14}")));
@@ -1996,7 +2011,7 @@ impl InteractiveUi {
             return;
         }
         drop(settings);
-        if let Err(error) = self.rt.apply_menu_settings() {
+        if let Err(error) = self.handle.block_on(self.rt.apply_menu_settings()) {
             self.show_warning(&format!(
                 "偏好已保存，当前会话未能应用：{error}。请用 /reload 重试"
             ));
@@ -2197,7 +2212,7 @@ impl InteractiveUi {
                 }
                 Err(e) => self.show_error(&e),
             },
-            PickerKind::Fork => match self.rt.fork(&value, false) {
+            PickerKind::Fork => match self.handle.block_on(self.rt.fork(&value, false)) {
                 Ok(text) => {
                     self.after_session_switch();
                     if let Some(t) = text {
@@ -3276,7 +3291,7 @@ mod tests {
             assert_eq!(saved.efficiency_flags(true), [true; 6]);
             assert_eq!(saved.transport(), "sse");
             assert!(Arc::ptr_eq(&old, &ui.session()));
-            old.steer("待处理", vec![]);
+            old.steer("待处理", vec![]).unwrap();
             ui.pending_prompts = 1;
             send(&mut ui, "\x1b");
             assert!(Arc::ptr_eq(&old, &ui.session()));

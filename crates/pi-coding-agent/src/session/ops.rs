@@ -123,12 +123,12 @@ impl AgentSession {
         match behavior {
             None => Err("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.".into()),
             Some(StreamingBehavior::Steer) => {
-                self.agent.steer(user_message(text, images));
+                self.agent.steer(crate::session_manager::validate_input(user_message(text,images),None)?);
                 on_disposition(PromptDisposition::Queued);
                 Ok(())
             }
             Some(StreamingBehavior::FollowUp) => {
-                self.agent.follow_up(user_message(text, images));
+                self.agent.follow_up(crate::session_manager::validate_input(user_message(text,images),None)?);
                 on_disposition(PromptDisposition::Queued);
                 Ok(())
             }
@@ -136,17 +136,27 @@ impl AgentSession {
     }
 
     /// Queue a message that interrupts the current run after the running tools finish.
-    pub fn steer(&self, text: &str, images: Vec<ImageContent>) -> PromptDisposition {
+    pub fn steer(
+        &self,
+        text: &str,
+        images: Vec<ImageContent>,
+    ) -> Result<PromptDisposition, String> {
+        let msg = user_message(&self.expand_skill_command(text), images);
         self.agent
-            .steer(user_message(&self.expand_skill_command(text), images));
-        PromptDisposition::Queued
+            .steer(crate::session_manager::validate_input(msg, None)?);
+        Ok(PromptDisposition::Queued)
     }
 
     /// Queue a message for when the agent would otherwise stop.
-    pub fn follow_up(&self, text: &str, images: Vec<ImageContent>) -> PromptDisposition {
+    pub fn follow_up(
+        &self,
+        text: &str,
+        images: Vec<ImageContent>,
+    ) -> Result<PromptDisposition, String> {
+        let msg = user_message(&self.expand_skill_command(text), images);
         self.agent
-            .follow_up(user_message(&self.expand_skill_command(text), images));
-        PromptDisposition::Queued
+            .follow_up(crate::session_manager::validate_input(msg, None)?);
+        Ok(PromptDisposition::Queued)
     }
 
     /// Drop queued messages and return their texts (steering, follow-up).
@@ -315,7 +325,7 @@ impl AgentSession {
             .retain(|c| !c.is_cancelled());
         let result = r.map_err(|e| e.to_string())?;
         self.record_bash_result(command, &result, exclude_from_context);
-        self.check_saved()?;
+        self.check_saved().await?;
         Ok(result)
     }
 
@@ -348,7 +358,7 @@ impl AgentSession {
             .lock()
             .unwrap()
             .record_message(AgentMessage::BashExecution(msg));
-        if self.check_saved().is_ok() {
+        if self.save_status().is_ok() {
             self.refresh_context();
         }
     }
@@ -388,12 +398,10 @@ impl AgentSession {
         self.session_manager.lock().unwrap().session_name()
     }
 
-    pub fn set_session_name(&self, name: &str) -> Result<(), String> {
-        self.session_manager
-            .lock()
-            .unwrap()
-            .append_session_info(name)
-            .map(|_| ())
+    pub async fn set_session_name(&self, name: &str) -> Result<(), String> {
+        let name = name.to_owned();
+        self.edit_session(move |sm| sm.append_session_info(&name).map(|_| ()))
+            .await
     }
 
     /// Text of the last assistant reply that ended normally or has text.
@@ -472,7 +480,7 @@ impl AgentSession {
     }
 
     /// Message counts and billed usage over all entries (compacted history included).
-    pub fn session_stats(&self) -> SessionStats {
+    pub fn session_stats(&self) -> Result<SessionStats, String> {
         let mut st = SessionStats {
             session_file: self.session_file(),
             session_id: self.session_id(),
@@ -485,20 +493,14 @@ impl AgentSession {
             cost: 0.0,
             context_usage: None,
         };
-        let add = |u: &pi_ai::Usage, st: &mut SessionStats| {
-            st.tokens.input += u.input;
-            st.tokens.output += u.output;
-            st.tokens.cache_read += u.cache_read;
-            st.tokens.cache_write += u.cache_write;
-            st.cost += u.cost.total;
-        };
+        let mut totals = crate::session_metrics::Report::default();
         {
             let sm = self.session_manager.lock().unwrap();
             for e in sm.entries() {
                 match &e.kind {
-                    EntryKind::Usage { usage, .. } => add(usage, &mut st),
+                    EntryKind::Usage { usage, .. } => totals.add_usage(usage)?,
                     EntryKind::BranchSummary { usage: Some(u), .. }
-                    | EntryKind::Compaction { usage: Some(u), .. } => add(u, &mut st),
+                    | EntryKind::Compaction { usage: Some(u), .. } => totals.add_usage(u)?,
                     EntryKind::Message { message } => {
                         st.total_messages += 1;
                         match message {
@@ -511,7 +513,7 @@ impl AgentSession {
                                         .iter()
                                         .filter(|c| matches!(c, Content::ToolCall(_)))
                                         .count() as u64;
-                                add(&a.usage, &mut st);
+                                totals.add_usage(&a.usage)?;
                             }
                             _ => {}
                         }
@@ -520,9 +522,16 @@ impl AgentSession {
                 }
             }
         }
-        st.tokens.total =
-            st.tokens.input + st.tokens.output + st.tokens.cache_read + st.tokens.cache_write;
+        st.tokens = TokenTotals {
+            input: totals.input,
+            output: totals.output,
+            cache_read: totals.cache_read,
+            cache_write: totals.cache_write,
+            // 与离线报告共用 add_usage，每次累加时已检查四项之和。
+            total: totals.input + totals.cache_read + totals.cache_write + totals.output,
+        };
+        st.cost = totals.cost_usd;
         st.context_usage = self.context_usage();
-        st
+        Ok(st)
     }
 }

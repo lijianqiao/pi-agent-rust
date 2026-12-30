@@ -84,7 +84,7 @@ impl SessionRuntime {
         o.session_manager = Some(sm);
         let template = o.template();
         let new = AgentSession::new(o)?;
-        old.check_saved()?;
+        old.session_manager.lock().unwrap().check_saved()?;
         publish()?;
         self.install(template, new);
         Ok(())
@@ -103,9 +103,9 @@ impl SessionRuntime {
         self.bind();
     }
 
-    pub(crate) fn apply_menu_settings(&self) -> Result<(), String> {
+    pub(crate) async fn apply_menu_settings(&self) -> Result<(), String> {
         let old = self.session();
-        old.check_saved()?;
+        old.check_saved().await?;
         let mut options = self.template.lock().unwrap().template();
         options.model = old.model();
         options.thinking_level = old.thinking_level();
@@ -136,8 +136,9 @@ impl SessionRuntime {
         Ok(())
     }
 
-    pub fn new_session(&self, parent_session: Option<String>) -> Result<(), String> {
+    pub async fn new_session(&self, parent_session: Option<String>) -> Result<(), String> {
         let s = self.session();
+        s.check_saved().await?;
         let (persisted, dir, cwd) = {
             let sm = s.session_manager.lock().unwrap();
             (
@@ -162,7 +163,7 @@ impl SessionRuntime {
 
     pub async fn reload(&self) -> Result<(), String> {
         let session = self.session();
-        session.retry_save()?;
+        session.retry_save().await?;
         let sm = {
             let current = session.session_manager.lock().unwrap();
             match current.session_file() {
@@ -244,6 +245,7 @@ impl SessionRuntime {
     ) -> Result<(), String> {
         let (sm, tmp) = {
             let session = self.session();
+            session.check_saved().await?;
             let current = session.session_manager.lock().unwrap();
             SessionManager::stage_import(src, dest, current.custom_session_dir())?
         };
@@ -254,6 +256,7 @@ impl SessionRuntime {
     }
 
     pub async fn switch_session(&self, path: &str) -> Result<(), String> {
+        self.session().check_saved().await?;
         let dir = self
             .session()
             .session_manager
@@ -266,9 +269,9 @@ impl SessionRuntime {
     }
 
     /// Fork before a user message (`at == false`, returns its text) or at an entry (clone).
-    pub fn fork(&self, entry_id: &str, at: bool) -> Result<Option<String>, String> {
+    pub async fn fork(&self, entry_id: &str, at: bool) -> Result<Option<String>, String> {
         let s = self.session();
-        s.check_saved()?;
+        s.check_saved().await?;
         let (target, selected, persisted, file, dir, cwd) = {
             let sm = s.session_manager.lock().unwrap();
             let e = sm

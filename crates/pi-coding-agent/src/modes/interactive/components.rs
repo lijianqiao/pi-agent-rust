@@ -726,7 +726,7 @@ impl Component for Footer {
             (sm.cwd().to_string(), sm.session_name())
         };
         let mut pwd = format_cwd(&cwd);
-        if s.check_saved().is_err() {
+        if s.save_status().is_err() {
             pwd = format!("未保存（/reload 重试） • {pwd}");
         }
         if let Some(b) = &self.branch {
@@ -736,7 +736,17 @@ impl Component for Footer {
             pwd = format!("{pwd} • {n}");
         }
 
-        let stats = s.session_stats();
+        let stats = match s.session_stats() {
+            Ok(stats) => stats,
+            Err(error) => {
+                return vec![truncate_to_width(
+                    &t.fg("error", &error),
+                    width,
+                    "...",
+                    false,
+                )]
+            }
+        };
         let mut parts = Vec::new();
         let tk = &stats.tokens;
         if tk.input > 0 {

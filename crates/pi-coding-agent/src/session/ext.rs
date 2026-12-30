@@ -62,23 +62,16 @@ impl AgentSession {
     }
 
     /// Add a custom message without starting a run (`pi.sendMessage` while idle).
-    pub fn append_custom_message(&self, message: AgentMessage) {
+    pub async fn append_custom_message(&self, message: AgentMessage) -> Result<(), String> {
         if let AgentMessage::Custom(c) = &message {
-            if let Err(e) = self
-                .session_manager
-                .lock()
-                .unwrap()
-                .append_custom_message_entry(
-                    &c.custom_type,
-                    c.content.clone(),
-                    c.display,
-                    c.details.clone(),
-                )
-            {
-                eprintln!("Warning: failed to write session: {e}");
-            }
+            let c = c.clone();
+            self.edit_session(move |sm| {
+                sm.append_custom_message_entry(&c.custom_type, c.content, c.display, c.details)
+            })
+            .await?;
         }
         self.agent.append_message(message);
+        Ok(())
     }
 
     // 同一会话更换 Agent 后沿用原有事件队列，保持顺序且不重复触发 session_start。

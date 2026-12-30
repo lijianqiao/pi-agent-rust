@@ -69,7 +69,10 @@ pub fn calculate_context_tokens(u: &Usage) -> u64 {
     if u.total_tokens > 0 {
         u.total_tokens
     } else {
-        u.input + u.output + u.cache_read + u.cache_write
+        u.input
+            .saturating_add(u.output)
+            .saturating_add(u.cache_read)
+            .saturating_add(u.cache_write)
     }
 }
 
@@ -124,7 +127,7 @@ pub fn estimate_context_tokens(messages: &[AgentMessage]) -> ContextUsageEstimat
             let usage_tokens = calculate_context_tokens(u);
             let trailing: u64 = messages[i + 1..].iter().map(estimate_tokens).sum();
             ContextUsageEstimate {
-                tokens: usage_tokens + trailing,
+                tokens: usage_tokens.saturating_add(trailing),
                 usage_tokens,
                 trailing_tokens: trailing,
                 last_usage_index: Some(i),
@@ -190,7 +193,7 @@ pub fn estimate_projected_context_tokens(
 
 /// Compact when the context leaves less than `reserve_tokens` of the window.
 pub fn should_compact(context_tokens: u64, context_window: u64, s: &CompactionSettings) -> bool {
-    s.enabled && context_tokens as i64 > context_window as i64 - s.reserve_tokens as i64
+    s.enabled && context_tokens > context_window.saturating_sub(s.reserve_tokens)
 }
 
 const ESTIMATED_IMAGE_CHARS: usize = 4800;
@@ -723,6 +726,9 @@ pub fn get_summarization_failure(r: &AssistantMessage, label: &str) -> Option<St
         StopReason::Length => Some(format!(
             "{label} failed: generation hit the token cap and the summary is incomplete"
         )),
+        _ if content_text(&r.content, "\n").trim().is_empty() => {
+            Some(format!("{label}：模型未返回摘要正文"))
+        }
         _ => None,
     }
 }
@@ -953,6 +959,20 @@ mod tests {
             stop_reason: StopReason::Stop,
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn batch_23_empty_summary_is_a_failure() {
+        for content in [vec![], vec![Content::text(" \n\t")]] {
+            let r = AssistantMessage {
+                content,
+                stop_reason: StopReason::Stop,
+                ..Default::default()
+            };
+            assert!(check_response(&r, "Summarization").is_err());
+            assert!(check_response(&r, "Turn prefix summarization").is_err());
+            assert!(get_summarization_failure(&r, "Branch summarization").is_some());
+        }
     }
 
     #[test]

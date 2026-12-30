@@ -1,6 +1,6 @@
 //! Shared helpers for compaction and branch summaries (port of `compaction/utils.ts`).
 
-use crate::tools::truncate::slice_head;
+use crate::tools::truncate::{slice_head, slice_tail};
 use pi_agent::types::AgentMessage;
 use pi_ai::{content_text, Content, Message, MessageContent};
 use std::collections::BTreeSet;
@@ -85,9 +85,10 @@ fn truncate_for_summary(text: &str, max: usize) -> String {
         return text.to_string();
     }
     format!(
-        "{}\n\n[... {} more characters truncated]",
-        slice_head(text, max),
-        n - max
+        "{}\n\n[... {} more characters truncated]\n\n{}",
+        slice_head(text, max / 2),
+        n - max,
+        slice_tail(text, max - max / 2)
     )
 }
 
@@ -140,12 +141,15 @@ pub fn serialize_conversation(messages: &[Message]) -> String {
             }
             Message::ToolResult(t) => {
                 let c = content_text(&t.content, "\n");
-                if !c.is_empty() {
-                    parts.push(format!(
-                        "[Tool result]: {}",
-                        truncate_for_summary(&c, TOOL_RESULT_MAX_CHARS)
-                    ));
-                }
+                let body = if c.trim().is_empty() {
+                    "(no output)".to_owned()
+                } else {
+                    truncate_for_summary(&c, TOOL_RESULT_MAX_CHARS)
+                };
+                parts.push(format!(
+                    "[Tool result: {}, is_error={}]: {body}",
+                    t.tool_name, t.is_error
+                ));
             }
             Message::System(_) => {}
         }
@@ -162,6 +166,30 @@ mod tests {
     use super::*;
     use pi_ai::{AssistantMessage, ToolCall, ToolResultMessage, UserMessage};
     use serde_json::json;
+
+    #[test]
+    fn batch_23_summary_retains_tool_failure_and_tail() {
+        let result = |s: String| {
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: "id".into(),
+                tool_name: "bash".into(),
+                content: vec![Content::text(s)],
+                details: None,
+                is_error: true,
+                timestamp: 0,
+                duration_ms: None,
+            })
+        };
+        let tail = "Full output: test.log\nCommand exited with code 42";
+        let text = serialize_conversation(&[
+            result(format!("first{}{tail}", "字".repeat(5000))),
+            result(String::new()),
+        ]);
+        assert!(text.contains("first") && text.contains(tail));
+        assert_eq!(text.matches("bash").count(), 2);
+        assert_eq!(text.matches("is_error=true").count(), 2);
+        assert!(text.contains("(no output)"));
+    }
 
     #[test]
     fn serializes_and_tracks_files() {
@@ -194,7 +222,8 @@ mod tests {
         ];
         let s = serialize_conversation(&msgs);
         assert!(s.starts_with("[User]: hi\n\n[Assistant]: ok\n\n[Assistant tool calls]: edit(path=\"a.rs\", oldText=\"x\")"));
-        assert!(s.ends_with("[... 5 more characters truncated]"));
+        assert!(s.contains("[... 5 more characters truncated]"));
+        assert!(s.ends_with(&"x".repeat(1000)));
 
         let mut ops = FileOperations::default();
         ops.read.insert("a.rs".into());

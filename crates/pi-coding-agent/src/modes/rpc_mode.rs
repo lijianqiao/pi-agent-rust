@@ -178,6 +178,12 @@ async fn handle_command(
     let id = cmd.get("id").cloned();
     let ty = str_field(cmd, "type").unwrap_or("");
     let ok = |data: Option<Value>| Ok(Some(success(&id, ty, data)));
+    if matches!(
+        ty,
+        "set_model" | "cycle_model" | "set_thinking_level" | "cycle_thinking_level"
+    ) {
+        s.check_saved().await?;
+    }
     match ty {
         "prompt" => {
             let message = str_field(cmd, "message").unwrap_or_default().to_string();
@@ -200,11 +206,11 @@ async fn handle_command(
             Ok(None)
         }
         "steer" => {
-            let d = s.steer(str_field(cmd, "message").unwrap_or_default(), imgs);
+            let d = s.steer(str_field(cmd, "message").unwrap_or_default(), imgs)?;
             ok(Some(json!({ "disposition": d })))
         }
         "follow_up" => {
-            let d = s.follow_up(str_field(cmd, "message").unwrap_or_default(), imgs);
+            let d = s.follow_up(str_field(cmd, "message").unwrap_or_default(), imgs)?;
             ok(Some(json!({ "disposition": d })))
         }
         "abort" => {
@@ -217,7 +223,8 @@ async fn handle_command(
             ok(Some(json!({ "steering": steering, "followUp": follow_up })))
         }
         "new_session" => {
-            rt.new_session(str_field(cmd, "parentSession").map(String::from))?;
+            rt.new_session(str_field(cmd, "parentSession").map(String::from))
+                .await?;
             ok(Some(json!({ "cancelled": false })))
         }
         "get_state" => {
@@ -232,7 +239,7 @@ async fn handle_command(
                 "messageCount": s.conversation_messages().len(),
                 "pendingMessageCount": s.pending_message_count(),
             });
-            if let Err(e) = s.check_saved() {
+            if let Err(e) = s.save_status() {
                 state["saveError"] = json!(e);
             }
             if let Some(m) = s.model() {
@@ -338,7 +345,7 @@ async fn handle_command(
             ok(None)
         }
         "get_session_stats" => ok(Some(
-            serde_json::to_value(s.session_stats()).unwrap_or_default(),
+            serde_json::to_value(s.session_stats()?).unwrap_or_default(),
         )),
         "export_html" => {
             let path = crate::share::export(&s, str_field(cmd, "outputPath"))?;
@@ -350,7 +357,9 @@ async fn handle_command(
             ok(Some(json!({ "cancelled": false })))
         }
         "fork" => {
-            let text = rt.fork(str_field(cmd, "entryId").unwrap_or_default(), false)?;
+            let text = rt
+                .fork(str_field(cmd, "entryId").unwrap_or_default(), false)
+                .await?;
             ok(Some(json!({ "text": text, "cancelled": false })))
         }
         "clone" => {
@@ -367,7 +376,7 @@ async fn handle_command(
                     "Cannot clone session: no current entry selected",
                 )));
             };
-            rt.fork(&leaf, true)?;
+            rt.fork(&leaf, true).await?;
             ok(Some(json!({ "cancelled": false })))
         }
         "get_fork_messages" => {
@@ -403,7 +412,7 @@ async fn handle_command(
             if name.is_empty() {
                 return Ok(Some(error(&id, ty, "Session name cannot be empty")));
             }
-            s.set_session_name(name)?;
+            s.set_session_name(name).await?;
             ok(None)
         }
         "get_messages" => ok(Some(json!({ "messages": s.conversation_messages() }))),

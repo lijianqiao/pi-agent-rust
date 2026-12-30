@@ -507,12 +507,30 @@ impl AgentSession {
         Ok(session)
     }
 
-    pub fn check_saved(&self) -> Result<(), String> {
-        self.session_manager.lock().unwrap().check_saved()
+    pub(crate) fn save_status(&self) -> Result<(), String> {
+        self.session_manager.lock().unwrap().save_status()
     }
 
-    pub fn retry_save(&self) -> Result<(), String> {
-        let recovered = self.session_manager.lock().unwrap().retry_save()?;
+    pub async fn check_saved(&self) -> Result<(), String> {
+        let barrier = self.session_manager.lock().unwrap().save_barrier(false);
+        barrier.await.map(|_| ())
+    }
+
+    // 元数据可能紧跟在同步 agent_end 之后，必须排在已入队消息之后提交。
+    pub(crate) async fn edit_session<T: Send + 'static>(
+        &self,
+        edit: impl FnOnce(&mut SessionManager) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        self.check_saved().await?;
+        let sm = self.session_manager.clone();
+        tokio::task::spawn_blocking(move || edit(&mut sm.lock().unwrap()))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+
+    pub async fn retry_save(&self) -> Result<(), String> {
+        let barrier = self.session_manager.lock().unwrap().save_barrier(true);
+        let recovered = barrier.await?;
         if recovered {
             self.refresh_context();
         }

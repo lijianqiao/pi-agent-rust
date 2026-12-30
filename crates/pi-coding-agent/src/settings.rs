@@ -746,29 +746,46 @@ impl SettingsManager {
     }
 
     pub(crate) fn toggle_tool(&mut self, name: &str) -> Result<(), String> {
-        let enabled = self.global_tools()?.iter().any(|s| s == name);
-        let mut entries: Vec<String> = self
-            .global
-            .get("defaultTools")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-        let modifiers =
-            entries.iter().any(|s| is_tool_modifier(s)) || self.global["defaultTools"].is_null();
-        entries.retain(|s| s.trim_start_matches(['+', '-']) != name);
-        if !enabled {
-            entries.push(if modifiers {
-                format!("+{name}")
-            } else {
-                name.to_owned()
-            });
+        let enable = !self.global_tools()?.iter().any(|s| s == name);
+        if self.global_load_error {
+            return Err("全局设置读取失败，未修改工具".into());
         }
-        // 删除最后一个修饰符恢复默认四项；显式空白名单则必须保留。
-        let value = if modifiers && entries.is_empty() {
-            Value::Null
-        } else {
-            json!(entries)
+        let apply = |current: &mut Map<String, Value>| -> anyhow::Result<()> {
+            let mut entries: Vec<String> = match current.get("defaultTools") {
+                None | Some(Value::Null) => vec![],
+                Some(v) => serde_json::from_value(v.clone())?,
+            };
+            if let Some(problem) = get_tool_list_error(&entries) {
+                return Err(anyhow::Error::msg(problem));
+            }
+            let modifiers = entries.iter().any(|s| is_tool_modifier(s))
+                || current.get("defaultTools").is_none_or(Value::is_null);
+            entries.retain(|s| s.trim_start_matches(['+', '-']) != name);
+            if modifiers {
+                if enable != DEFAULT_TOOL_NAMES.contains(&name) {
+                    entries.push(format!("{}{name}", if enable { '+' } else { '-' }));
+                }
+            } else if enable {
+                entries.push(name.to_owned());
+            }
+            if modifiers && entries.is_empty() {
+                current.remove("defaultTools");
+            } else {
+                current.insert("defaultTools".into(), json!(entries));
+            }
+            Ok(())
         };
-        self.set(Scope::Global, "defaultTools", None, value);
+        if let Some(path) = &self.global_path {
+            let latest = update_settings_file(path, apply).map_err(|e| e.to_string())?;
+            self.global["defaultTools"] =
+                latest.get("defaultTools").cloned().unwrap_or(Value::Null);
+            if self.global["defaultTools"].is_null() {
+                self.global.as_object_mut().unwrap().remove("defaultTools");
+            }
+        } else {
+            apply(self.global.as_object_mut().ok_or("无效设置")?).map_err(|e| e.to_string())?;
+        }
+        self.remerge();
         Ok(())
     }
 
@@ -887,6 +904,34 @@ pub(crate) fn persist(
     snapshot: &Value,
     modified: &BTreeMap<String, BTreeSet<String>>,
 ) -> anyhow::Result<()> {
+    update_settings_file(path, |current| {
+        for (field, nested) in modified {
+            let value = snapshot.get(field).cloned().unwrap_or(Value::Null);
+            if !nested.is_empty() && value.is_object() {
+                let mut base = current
+                    .get(field)
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                for k in nested {
+                    base.insert(k.clone(), value.get(k).cloned().unwrap_or(Value::Null));
+                }
+                current.insert(field.clone(), Value::Object(base));
+            } else if value.is_null() {
+                current.remove(field);
+            } else {
+                current.insert(field.clone(), value);
+            }
+        }
+        Ok(())
+    })
+    .map(|_| ())
+}
+
+fn update_settings_file(
+    path: &Path,
+    update: impl FnOnce(&mut Map<String, Value>) -> anyhow::Result<()>,
+) -> anyhow::Result<Map<String, Value>> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -909,7 +954,7 @@ pub(crate) fn persist(
         std::process::id(),
         uuid::Uuid::new_v4()
     ));
-    let result = (|| -> anyhow::Result<()> {
+    let result = (|| -> anyhow::Result<Map<String, Value>> {
         std::fs::File::create_new(&owner)?;
         let mut current = match std::fs::read_to_string(path) {
             Ok(c) if !c.trim().is_empty() => migrate_settings(
@@ -921,28 +966,11 @@ pub(crate) fn persist(
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => Map::new(),
         };
-        for (field, nested) in modified {
-            let value = snapshot.get(field).cloned().unwrap_or(Value::Null);
-            if !nested.is_empty() && value.is_object() {
-                let mut base = current
-                    .get(field)
-                    .and_then(|v| v.as_object())
-                    .cloned()
-                    .unwrap_or_default();
-                for k in nested {
-                    base.insert(k.clone(), value.get(k).cloned().unwrap_or(Value::Null));
-                }
-                current.insert(field.clone(), Value::Object(base));
-            } else if value.is_null() {
-                current.remove(field);
-            } else {
-                current.insert(field.clone(), value);
-            }
-        }
+        update(&mut current)?;
         let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
-        serde_json::to_writer_pretty(temp.as_file_mut(), &Value::Object(current))?;
+        serde_json::to_writer_pretty(temp.as_file_mut(), &current)?;
         temp.persist(path)?;
-        Ok(())
+        Ok(current)
     })();
     let _ = std::fs::remove_file(owner);
     let _ = std::fs::remove_dir(&lock);
@@ -1098,6 +1126,21 @@ mod tests {
         assert_eq!(saved.default_provider().as_deref(), Some("faux"));
         assert_eq!(saved.default_model().as_deref(), Some("faux-1"));
         assert!(settings.modified.is_empty());
+    }
+
+    #[test]
+    fn batch_23_toggle_merges_intent_under_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let open = || SettingsManager::create(d.path(), Some(d.path()));
+        let (mut a, mut b, mut c) = (open(), open(), open());
+        a.toggle_tool("grep").unwrap();
+        b.toggle_tool("find").unwrap();
+        c.toggle_tool("grep").unwrap();
+        for m in [b, c, open()] {
+            let selected = m.global_tools().unwrap();
+            assert!(selected.iter().any(|x| x == "grep"));
+            assert!(selected.iter().any(|x| x == "find"));
+        }
     }
 
     #[test]

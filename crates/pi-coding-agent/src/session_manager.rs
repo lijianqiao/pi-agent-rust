@@ -20,6 +20,57 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+mod writer;
+use writer::{DiskWrite, Writer};
+
+// 一行还需要尾部换行符。边编码边限制长度，转义膨胀也不能突破读取预算。
+struct RecordBuffer<W> {
+    inner: W,
+    remaining: usize,
+}
+impl<W: Write> Write for RecordBuffer<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() >= self.remaining {
+            return Err(std::io::Error::other(
+                "会话记录超过 32 MiB，请缩小输入或附件",
+            ));
+        }
+        let written = self.inner.write(bytes)?;
+        self.remaining -= written;
+        Ok(written)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn encode_entry<W: Write>(entry: &SessionEntry, inner: W) -> Result<W, String> {
+    let mut buf = RecordBuffer {
+        inner,
+        remaining: crate::input_limits::INPUT_BYTES,
+    };
+    serde_json::to_writer(&mut buf, entry).map_err(|e| e.to_string())?;
+    Ok(buf.inner)
+}
+
+// 用真实记录结构而非输入字符数预检；为新系统消息或压缩切点预留短父 ID。
+pub(crate) fn validate_input(
+    message: AgentMessage,
+    parent: Option<&str>,
+) -> Result<AgentMessage, String> {
+    let entry = SessionEntry {
+        id: "00000000".into(),
+        parent_id: Some(parent.filter(|s| s.len() > 8).unwrap_or("00000000").into()),
+        timestamp: now_iso(),
+        kind: EntryKind::Message { message },
+    };
+    encode_entry(&entry, std::io::sink())?;
+    match entry.kind {
+        EntryKind::Message { message } => Ok(message),
+        _ => unreachable!(),
+    }
+}
+
 pub const CURRENT_SESSION_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -271,19 +322,24 @@ fn file_timestamp(ts: &str) -> String {
 
 /// v1 → v2 (tree ids) and v2 → v3 (`hookMessage` → `custom`), on raw JSON lines.
 /// Returns true when anything changed.
-pub fn migrate_session_entries(entries: &mut [Value]) -> bool {
+pub fn migrate_session_entries(entries: &mut [Value]) -> Result<bool, String> {
+    // 在首次修改之前验证整个输入，避免遗留一半已迁移的数组。
+    for (index, row) in entries.iter_mut().enumerate() {
+        if row.as_object_mut().is_none() {
+            return Err(format!("会话第 {} 行必须是 JSON 对象", index + 1));
+        }
+    }
     let version = entries
         .iter()
         .find(|e| e["type"] == "session")
         .and_then(|h| h.get("version").and_then(Value::as_u64))
         .unwrap_or(1);
     if version >= CURRENT_SESSION_VERSION as u64 {
-        return false;
+        return Ok(false);
     }
     if version < 2 {
         let mut ids: HashSet<String> = HashSet::new();
         let mut prev: Option<String> = None;
-        let snapshot: Vec<Value> = entries.to_vec();
         let mut new_ids: Vec<Option<String>> = vec![None; entries.len()];
         for (i, e) in entries.iter_mut().enumerate() {
             if e["type"] == "session" {
@@ -300,13 +356,12 @@ pub fn migrate_session_entries(entries: &mut [Value]) -> bool {
         for e in entries.iter_mut() {
             if e["type"] == "compaction" {
                 if let Some(idx) = e.get("firstKeptEntryIndex").and_then(Value::as_u64) {
-                    let idx = idx as usize;
-                    if snapshot.get(idx).is_some_and(|t| t["type"] != "session") {
-                        if let Some(Some(id)) = new_ids.get(idx) {
-                            e["firstKeptEntryId"] = id.clone().into();
-                        }
+                    if let Some(Some(id)) = usize::try_from(idx).ok().and_then(|i| new_ids.get(i)) {
+                        e["firstKeptEntryId"] = id.clone().into();
                     }
-                    e.as_object_mut().unwrap().remove("firstKeptEntryIndex");
+                    if let Some(fields) = e.as_object_mut() {
+                        fields.remove("firstKeptEntryIndex");
+                    }
                 }
             }
         }
@@ -320,7 +375,7 @@ pub fn migrate_session_entries(entries: &mut [Value]) -> bool {
             }
         }
     }
-    true
+    Ok(true)
 }
 
 /// Raw JSON lines of a session file; malformed lines are skipped. Returns `[]` when the
@@ -390,6 +445,7 @@ fn read_rows(path: &Path) -> Result<(Vec<Value>, usize, bool), String> {
     })?;
     let mut skipped = 0;
     let mut entries = vec![header];
+    let mut row_number = 1;
     let mut line = vec![];
     loop {
         line.clear();
@@ -405,12 +461,16 @@ fn read_rows(path: &Path) -> Result<(Vec<Value>, usize, bool), String> {
         if line.len() > crate::input_limits::INPUT_BYTES {
             return Err("会话记录超过 32 MiB，未修改原文件".into());
         }
+        row_number += 1;
         missing = !line.ends_with(b"\n");
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
         match serde_json::from_slice::<Value>(&line) {
             Ok(mut v) => {
+                if !v.is_object() {
+                    return Err(format!("会话第 {row_number} 行必须是 JSON 对象"));
+                }
                 strip_bash_window(&mut v);
                 entries.push(v);
             }
@@ -955,8 +1015,7 @@ pub struct SessionManager {
     cwd: String,
     persist: bool,
     flushed: bool,
-    // 失败项及后继消息不进入持久化索引；只能从队首重试。
-    pending: std::collections::VecDeque<AgentMessage>,
+    writer: Writer,
     save_error: Option<String>,
     // 只在重写和导出中恢复上游附加字段，不送入模型上下文。
     wire_fields: HashMap<String, Value>,
@@ -997,7 +1056,7 @@ fn lock_session_path(path: &Path) -> std::io::Result<std::fs::File> {
 fn verify_append(
     file: &mut std::fs::File,
     session_id: &str,
-    last: Option<&SessionEntry>,
+    last: Option<&(String, Option<String>)>,
 ) -> std::io::Result<u64> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -1029,7 +1088,7 @@ fn verify_append(
                 break;
             }
             let tail = serde_json::from_slice::<Tail>(&end[pos + 1..]).map_err(|_| changed())?;
-            if !last.is_some_and(|e| e.id == tail.id && e.parent_id == tail.parent_id) {
+            if !last.is_some_and(|(id, p)| *id == tail.id && *p == tail.parent_id) {
                 return Err(changed());
             }
             break;
@@ -1071,7 +1130,7 @@ impl SessionManager {
             cwd: self.cwd.clone(),
             persist: self.persist,
             flushed: self.flushed,
-            pending: self.pending.clone(),
+            writer: Writer::default(),
             save_error: self.save_error.clone(),
             wire_fields: self.wire_fields.clone(),
             header: self.header.clone(),
@@ -1108,7 +1167,7 @@ impl SessionManager {
             cwd: cwd.clone(),
             persist,
             flushed: false,
-            pending: Default::default(),
+            writer: Writer::default(),
             save_error: None,
             wire_fields: HashMap::new(),
             header: SessionHeader {
@@ -1273,7 +1332,7 @@ impl SessionManager {
                 src.display()
             ));
         }
-        migrate_session_entries(&mut entries);
+        migrate_session_entries(&mut entries)?;
         validate_writable(&entries, skipped)?;
         let dir = match session_dir {
             Some(d) => PathBuf::from(resolve_abs(&d.to_string_lossy())),
@@ -1353,7 +1412,7 @@ impl SessionManager {
         if rows.is_empty() || rows.iter().any(|row| !row.is_object()) {
             return Err("无效的会话记录".into());
         }
-        migrate_session_entries(&mut rows);
+        migrate_session_entries(&mut rows)?;
         validate_writable(&rows, skipped)?;
         let mut session = Self::try_in_memory(".", Default::default())?;
         session.load_raw(rows);
@@ -1365,7 +1424,7 @@ impl SessionManager {
         if rows.is_empty() {
             return Err("Empty session".into());
         }
-        migrate_session_entries(&mut rows);
+        migrate_session_entries(&mut rows)?;
         let n = rows.len() - 1;
         let h: SessionHeader =
             serde_json::from_value(rows[0].clone()).map_err(|e| e.to_string())?;
@@ -1398,7 +1457,7 @@ impl SessionManager {
                 }
                 next.rewrite_file(false)?;
             } else {
-                let migrated = migrate_session_entries(&mut raw);
+                let migrated = migrate_session_entries(&mut raw)?;
                 let count = raw.len() - 1;
                 serde_json::from_value::<SessionHeader>(raw[0].clone())
                     .map_err(|e| e.to_string())?;
@@ -1585,44 +1644,6 @@ impl SessionManager {
         self.entries.iter().any(|e| e.is_conversation())
     }
 
-    /// Write an appended entry. The file is created only once the session holds a user or
-    /// assistant message, so opening and closing pi without chatting leaves no file.
-    fn persist_entry(&mut self, entry: &SessionEntry) -> std::io::Result<()> {
-        let (true, Some(f)) = (self.persist, self.session_file.clone()) else {
-            return Ok(());
-        };
-        let encoded = serde_json::to_vec(entry)?;
-        if encoded.len() >= crate::input_limits::INPUT_BYTES {
-            return Err(std::io::Error::other("会话记录超过 32 MiB"));
-        }
-        if !self.flushed {
-            if !self.has_conversation() {
-                return Ok(());
-            }
-            if let Some(d) = f.parent() {
-                std::fs::create_dir_all(d)?;
-            }
-            let _lock = lock_session_path(&f)?;
-            save_session(&f, &self.file_text(), true)?;
-            self.flushed = true;
-        } else {
-            let _lock = lock_session_path(&f)?;
-            let mut file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&f)?;
-            file.try_lock().map_err(std::io::Error::from)?;
-            // commit_entry 已在内存中暂存了待写条目。
-            let previous = self.entries.iter().rev().nth(1);
-            let len = verify_append(&mut file, &self.session_id, previous)?;
-            if let Err(err) = file.write_all(&encoded).and_then(|_| file.write_all(b"\n")) {
-                file.set_len(len)?;
-                return Err(err);
-            }
-        }
-        Ok(())
-    }
-
     fn append_entry(&mut self, kind: EntryKind) -> Result<String, String> {
         self.append_at(self.leaf_id.clone(), kind)
     }
@@ -1640,54 +1661,93 @@ impl SessionManager {
     }
     fn commit_entry(&mut self, entry: SessionEntry) -> Result<String, String> {
         self.check_saved()?;
+        self.stage_entry(entry, false)
+    }
+
+    fn stage_entry(&mut self, entry: SessionEntry, background: bool) -> Result<String, String> {
+        if let (true, Some(path)) = (self.persist, self.session_file.clone()) {
+            let encoded = encode_entry(&entry, Vec::new())?;
+            let write = if self.flushed {
+                Some(DiskWrite::Append {
+                    path,
+                    session_id: self.session_id.clone(),
+                    previous: self
+                        .entries
+                        .last()
+                        .map(|e| (e.id.clone(), e.parent_id.clone())),
+                    encoded,
+                })
+            } else if entry.is_conversation() || self.has_conversation() {
+                // 首次对话才创建文件；之前的模型、系统和设置记录也要一并提交。
+                let mut data = self.file_text();
+                data.push_str(std::str::from_utf8(&encoded).map_err(|e| e.to_string())?);
+                data.push('\n');
+                Some(DiskWrite::Create { path, data })
+            } else {
+                None
+            };
+            if let Some(write) = write {
+                if background {
+                    self.writer.submit(write)?;
+                } else {
+                    write.commit().map_err(|e| e.to_string())?;
+                }
+                self.flushed = true;
+            }
+        }
         let id = entry.id.clone();
-        let prev = self.leaf_id.clone();
-        self.entries.push(entry.clone());
+        self.entries.push(entry);
         self.ids.insert(id.clone());
         self.leaf_id = Some(id.clone());
-        if let Err(e) = self.persist_entry(&entry) {
-            // Keep memory in line with the file: an unwritten entry must not become a parent.
-            self.entries.pop();
-            self.ids.remove(&id);
-            self.leaf_id = prev;
-            return Err(e.to_string());
-        }
         Ok(id)
     }
 
     pub fn check_saved(&self) -> Result<(), String> {
-        match &self.save_error {
-            Some(e) => Err(format!("会话未保存（{} 条待写）：{e}", self.pending.len())),
-            None => Ok(()),
+        self.save_status()?;
+        self.writer.check(true)
+    }
+
+    pub(crate) fn save_status(&self) -> Result<(), String> {
+        if let Some(error) = &self.save_error {
+            return Err(error.clone());
+        }
+        self.writer.check(false)
+    }
+
+    pub(crate) fn save_barrier(
+        &mut self,
+        retry: bool,
+    ) -> impl std::future::Future<Output = Result<bool, String>> + use<> {
+        let barrier = self.writer.barrier(retry);
+        let rejected = if retry {
+            self.save_error.take()
+        } else {
+            self.save_error.clone()
+        };
+        async move {
+            let recovered = barrier.await?;
+            match rejected {
+                Some(e) if !retry => Err(e),
+                Some(_) => Ok(true),
+                None => Ok(recovered),
+            }
         }
     }
 
     pub(crate) fn record_message(&mut self, message: AgentMessage) {
-        if self.save_error.is_none() {
-            match self.append_message(message.clone()) {
-                Ok(_) => return,
-                Err(e) => self.save_error = Some(e),
-            }
-        }
-        self.pending.push_back(message);
-    }
-
-    pub(crate) fn retry_save(&mut self) -> Result<bool, String> {
-        let Some(first) = self.save_error.take() else {
-            return Ok(false);
+        let entry = SessionEntry {
+            id: generate_id(&|id| self.ids.contains(id)),
+            parent_id: self.leaf_id.clone(),
+            timestamp: now_iso(),
+            kind: Self::message_kind(message),
         };
-        while let Some(message) = self.pending.front() {
-            if self.append_message(message.clone()).is_err() {
-                self.save_error = Some(first);
-                return self.check_saved().map(|_| false);
-            }
-            self.pending.pop_front();
+        if let Err(error) = self.stage_entry(entry, true) {
+            // 永久编码错误不加入重试队列，下一次运行从有效记录恢复。
+            self.save_error.get_or_insert(error);
         }
-        Ok(true)
     }
 
-    /// Append a message (LLM, custom or bash execution). Summaries have their own methods.
-    pub fn append_message(&mut self, mut message: AgentMessage) -> Result<String, String> {
+    fn message_kind(mut message: AgentMessage) -> EntryKind {
         if let AgentMessage::ToolResult(t) = &mut message {
             if t.tool_name == "bash" {
                 if let Some(details) = &mut t.details {
@@ -1695,7 +1755,11 @@ impl SessionManager {
                 }
             }
         }
-        self.append_entry(EntryKind::Message { message })
+        EntryKind::Message { message }
+    }
+
+    pub fn append_message(&mut self, message: AgentMessage) -> Result<String, String> {
+        self.append_entry(Self::message_kind(message))
     }
 
     pub fn append_thinking_level_change(&mut self, level: &str) -> Result<String, String> {
@@ -2460,6 +2524,75 @@ mod tests {
     }
 
     #[test]
+    fn batch_23_migration_is_atomic_and_export_safe() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("input.jsonl");
+        let data =
+            "{\"type\":\"session\",\"id\":\"s\",\"cwd\":\".\",\"timestamp\":\"t\"}\n\nfalse\n";
+        std::fs::write(&path, data).unwrap();
+        assert!(
+            crate::export_html::export_from_file(&path.to_string_lossy(), None, d.path())
+                .unwrap_err()
+                .contains('3')
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), data);
+        let mut rows = vec![serde_json::json!({"type":"session"}), Value::Null];
+        let original = rows.clone();
+        assert!(migrate_session_entries(&mut rows).is_err());
+        assert_eq!(rows, original);
+    }
+
+    #[test]
+    fn batch_23_bad_v1_rows_fail_without_modifying_source() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("broken.jsonl");
+        for row in ["3", "[]", "null", "true", "\"text\""] {
+            let data = format!(
+                "{}\n{row}\n",
+                serde_json::json!({"type":"session","id":"x","timestamp":"t","cwd":"."})
+            );
+            std::fs::write(&src, &data).unwrap();
+            let error = SessionManager::open_readonly(&src).err().unwrap();
+            assert!(error.contains('2'));
+            assert!(SessionManager::open(&src, None, None).is_err());
+            assert!(
+                SessionManager::fork_from(&src, ".", Some(d.path()), Default::default()).is_err()
+            );
+            assert_eq!(std::fs::read_to_string(&src).unwrap(), data);
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_23_message_listener_never_waits_for_disk_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = SessionManager::create(".", Some(dir.path()), Default::default()).unwrap();
+        sm.append_message(AgentMessage::user("start")).unwrap();
+        let path = sm.session_file().unwrap().to_owned();
+        let lock = lock_session_path(&path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let released = rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
+            drop(lock);
+            released
+        });
+        sm.record_message(AgentMessage::user("one"));
+        sm.record_message(AgentMessage::user("two"));
+        let barrier = sm.save_barrier(false);
+        // 单线程 runtime 在锁仍由另一线程持有时能推进计时器；放弃等待不影响写入。
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), barrier)
+                .await
+                .is_err()
+        );
+        let _ = tx.send(());
+        assert!(holder.join().unwrap(), "MessageEnd 在等待锁");
+        assert_eq!(sm.entry_count(), 3);
+        sm.save_barrier(false).await.unwrap();
+        let saved = SessionManager::open_readonly(&path).unwrap();
+        assert_eq!(saved.entries, sm.entries);
+    }
+
+    #[test]
     fn migrates_v1() {
         let mut raw = vec![
             serde_json::json!({"type":"session","id":"x","timestamp":"2025-01-01T00:00:00.000Z","cwd":"/"}),
@@ -2482,7 +2615,7 @@ mod tests {
             fork.entries[1].parent_id.as_ref(),
             Some(&fork.entries[0].id)
         );
-        assert!(migrate_session_entries(&mut raw));
+        assert!(migrate_session_entries(&mut raw).unwrap());
         assert_eq!(raw[0]["version"], 3);
         assert_eq!(raw[2]["firstKeptEntryId"], raw[1]["id"]);
         assert_eq!(raw[2]["parentId"], raw[1]["id"]);
