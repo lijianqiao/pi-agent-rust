@@ -915,6 +915,13 @@ pub fn build_session_context(
 // SessionManager
 // ---------------------------------------------------------------------------
 
+fn has_base_system_prompt(messages: &[AgentMessage]) -> bool {
+    messages
+        .iter()
+        .filter_map(AgentMessage::as_system)
+        .any(|s| !s.content.text().is_empty() || s.sections.as_ref().is_some_and(|v| !v.is_empty()))
+}
+
 /// Manages one session: its header, entries, leaf, and the JSONL file.
 pub struct SessionManager {
     session_id: String,
@@ -934,6 +941,8 @@ pub struct SessionManager {
     ids: HashSet<String>,
     labels: HashMap<String, (String, String)>,
     leaf_id: Option<String>,
+    // 仅用于补全只有工具增量的分支；不是一条新的 JSONL 记录。
+    pub(crate) base_system: Option<SystemMessage>,
 }
 
 fn save_session(path: &Path, data: &str, new: bool) -> std::io::Result<()> {
@@ -969,6 +978,7 @@ impl SessionManager {
             ids: self.ids.clone(),
             labels: self.labels.clone(),
             leaf_id: self.leaf_id.clone(),
+            base_system: self.base_system.clone(),
         }
     }
 
@@ -1012,6 +1022,7 @@ impl SessionManager {
             ids: HashSet::new(),
             labels: HashMap::new(),
             leaf_id: None,
+            base_system: None,
         };
         match session_file {
             Some(f) => sm.set_session_file(f)?,
@@ -1804,7 +1815,16 @@ impl SessionManager {
     }
 
     pub fn build_session_context(&self) -> SessionContext {
-        build_session_context(&self.entries, self.leaf_arg())
+        let mut ctx = build_session_context(&self.entries, self.leaf_arg());
+        // 普通无系统消息的分支仍由 Agent 初始化；纯增量必须先补基线再重放、压缩。
+        if ctx.messages.iter().any(|m| m.as_system().is_some())
+            && !has_base_system_prompt(&ctx.messages)
+        {
+            if let Some(base) = &self.base_system {
+                ctx.messages.insert(0, AgentMessage::System(base.clone()));
+            }
+        }
+        ctx
     }
 
     pub fn header(&self) -> &SessionHeader {

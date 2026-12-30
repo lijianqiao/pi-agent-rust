@@ -1408,14 +1408,7 @@ impl StreamState<'_> {
             if w.open_index() == Some(slot.content_index) {
                 continue;
             }
-            if let Some(Content::ToolCall(t)) = w.partial.content.get_mut(slot.content_index) {
-                if !slot.json.trim().is_empty() {
-                    if let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(&slot.json) {
-                        t.arguments = v;
-                        t.arguments_error = None;
-                    }
-                }
-            }
+            w.finalize_tool_slot(slot.content_index, &slot.json, true);
         }
     }
 }
@@ -1867,6 +1860,40 @@ mod tests {
         assert_eq!(req.path, "/chat/completions");
         assert_eq!(req.headers["authorization"], "Bearer sk-test");
         assert_eq!(req.body["messages"][1]["content"], "read a and b");
+    }
+
+    #[tokio::test]
+    async fn batch_11_closed_slot_rejects_trailing_invalid_arguments() {
+        let body = sse_body(&[
+            (
+                "",
+                chunk(
+                    json!({"tool_calls":[
+                        {"index":0,"id":"a","function":{"name":"read","arguments":"{}"}},
+                        {"index":1,"id":"b","function":{"name":"read","arguments":"{}"}}
+                    ]}),
+                    Value::Null,
+                ),
+            ),
+            (
+                "",
+                chunk(
+                    json!({"tool_calls":[{"index":0,"function":{"arguments":"{"}}]}),
+                    json!("tool_calls"),
+                ),
+            ),
+        ]);
+        let server = serve(Canned::sse(body)).await;
+        let mut m = model();
+        m.base_url = server.base_url.clone();
+        let ctx = normalize_context("", &[tool()], vec![Message::User(UserMessage::new("go"))]);
+        let msg = OpenAICompletionsProvider
+            .stream(&m, &ctx, &opts())
+            .result()
+            .await;
+        assert_eq!(msg.stop_reason, StopReason::ToolUse);
+        assert!(msg.tool_calls()[0].arguments_error.is_some());
+        assert!(msg.tool_calls()[1].arguments_error.is_none());
     }
 
     #[tokio::test]

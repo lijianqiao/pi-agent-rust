@@ -114,8 +114,9 @@ pub fn merge_settings(base: &Value, over: &Value) -> Value {
     if let (Some(Value::Array(b)), Some(Value::Array(o))) =
         (base.get("defaultTools"), over.get("defaultTools"))
     {
-        if o.iter()
-            .all(|v| v.as_str().map(is_tool_modifier).unwrap_or(false))
+        if !o.is_empty()
+            && o.iter()
+                .all(|v| v.as_str().map(is_tool_modifier).unwrap_or(false))
         {
             let mut all = b.clone();
             all.extend(o.iter().cloned());
@@ -994,6 +995,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn batch_11_empty_project_tools_override_any_global_list() {
+        for inherited in [json!(["read", "bash"]), json!(["+grep", "-bash"])] {
+            let merged = merge_settings(
+                &json!({"defaultTools": inherited}),
+                &json!({"defaultTools": []}),
+            );
+            assert_eq!(merged["defaultTools"], json!([]));
+        }
+    }
 
     #[test]
     fn merge_and_tools() {

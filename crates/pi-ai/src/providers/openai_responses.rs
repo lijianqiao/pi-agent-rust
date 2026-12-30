@@ -835,20 +835,15 @@ impl StreamState<'_> {
                     .get("namespace")
                     .and_then(|v| v.as_str())
                     .map(String::from);
-                if Self::is_open(w, &slot) {
-                    if let Some(ns) = ns {
-                        w.with_open_toolcall(|tc| tc.namespace = Some(ns));
-                    }
-                    w.end_block();
-                } else if let Some(Content::ToolCall(tc)) =
-                    w.partial.content.get_mut(slot.content_index)
+                if let (Some(ns), Some(Content::ToolCall(tc))) =
+                    (ns, w.partial.content.get_mut(slot.content_index))
                 {
-                    if let Some(ns) = ns {
-                        tc.namespace = Some(ns);
-                    }
-                    if let Ok(v @ Value::Object(_)) = serde_json::from_str::<Value>(&slot.json) {
-                        tc.arguments = v;
-                    }
+                    tc.namespace = Some(ns);
+                }
+                if Self::is_open(w, &slot) {
+                    w.end_block();
+                } else {
+                    w.finalize_tool_slot(slot.content_index, &slot.json, true);
                 }
             }
             ("custom_tool_call", SlotKind::ToolCall) => {
@@ -1476,6 +1471,44 @@ mod tests {
                 json!({"type":"response.completed","response":{"id":"resp_123","status":"completed","output":[{"type":"reasoning","id":"rs_abc","summary":[],"encrypted_content":"gAAAAB-encrypted"}],"usage":{"input_tokens":5000,"input_tokens_details":{"cached_tokens":4000},"output_tokens":250,"output_tokens_details":{"reasoning_tokens":120},"total_tokens":5250}}}),
             ),
         ])
+    }
+
+    #[tokio::test]
+    async fn batch_11_item_done_replaces_closed_slot_and_parse_status() {
+        let item = |i: i64, args: &str| {
+            json!({"type":"function_call", "id":format!("fc_{i}"),
+            "call_id":format!("call_{i}"), "name":"bash", "arguments":args})
+        };
+        let mut events = Vec::new();
+        for (i, args) in [(0, "{"), (1, "{}"), (2, "{}")] {
+            events.push((
+                "",
+                json!({"type":"response.output_item.added","output_index":i,"item":item(i, "")}),
+            ));
+            events.push(("", json!({"type":"response.function_call_arguments.delta","output_index":i,"delta":args})));
+        }
+        for (i, args) in [(0, r#"{"command":"test"}"#), (1, "[1]"), (2, "{}")] {
+            events.push((
+                "",
+                json!({"type":"response.output_item.done","output_index":i,"item":item(i, args)}),
+            ));
+        }
+        events.push((
+            "",
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ));
+        let server = serve(Canned::sse(sse_body(&events))).await;
+        let mut m = model();
+        m.base_url = server.base_url.clone();
+        let ctx = normalize_context("", &[tool()], vec![Message::User(UserMessage::new("go"))]);
+        let msg = OpenAIResponsesProvider
+            .stream(&m, &ctx, &opts())
+            .result()
+            .await;
+        let calls = msg.tool_calls();
+        assert_eq!(calls[0].arguments, json!({"command":"test"}));
+        assert!(calls[0].arguments_error.is_none());
+        assert!(calls[1].arguments_error.is_some());
     }
 
     #[tokio::test]

@@ -573,6 +573,11 @@ async fn run(
         Ok(Flow::Continue)
     };
     drive_sse(resp, &options.cancel, &mut on_event).await?;
+    for (_, slot) in &state.tools {
+        if w.open_index() != Some(slot.content_index) {
+            w.finalize_tool_slot(slot.content_index, &slot.json, true);
+        }
+    }
     match state.stop.take() {
         None => Err("Mistral stream ended without a finish reason".into()),
         Some(r) => r,
@@ -755,6 +760,37 @@ mod tests {
         let req = build_request(&rm, &ctx, &opts()).unwrap();
         assert_eq!(req.body["reasoning_effort"], "none");
         assert!(req.body.get("prompt_mode").is_none());
+    }
+
+    #[tokio::test]
+    async fn batch_11_closed_slots_use_complete_arguments() {
+        let body = sse_body(&[
+            (
+                "",
+                json!({"choices":[{"delta":{"tool_calls":[
+                    {"index":0,"id":"a","function":{"name":"read","arguments":"{"}},
+                    {"index":1,"id":"b","function":{"name":"read","arguments":"{}"}},
+                    {"index":2,"id":"c","function":{"name":"read","arguments":"{}"}}
+                ]}}]}),
+            ),
+            (
+                "",
+                json!({"choices":[{"delta":{"tool_calls":[
+                {"index":0,"function":{"arguments":"\"path\":\"x\"}"}},
+                {"index":1,"function":{"arguments":"{"}}
+            ]},"finish_reason":"tool_calls"}]}),
+            ),
+        ]);
+        let server = serve(Canned::sse(body)).await;
+        let ctx = normalize_context("", &[], vec![Message::User(UserMessage::new("go"))]);
+        let msg = MistralProvider
+            .stream(&model(&server.base_url), &ctx, &opts())
+            .result()
+            .await;
+        let calls = msg.tool_calls();
+        assert_eq!(calls[0].arguments, json!({"path":"x"}));
+        assert!(calls[0].arguments_error.is_none());
+        assert!(calls[1].arguments_error.is_some());
     }
 
     #[tokio::test]

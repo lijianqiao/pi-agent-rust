@@ -337,6 +337,29 @@ impl StreamWriter {
         }
     }
 
+    /// 显示块可能早于参数流结束。最终状态只由该槽的完整原文决定，不能沿用预览。
+    pub(crate) fn finalize_tool_slot(&mut self, index: usize, raw: &str, allow_empty_object: bool) {
+        let Some(Content::ToolCall(tc)) = self.partial.content.get_mut(index) else {
+            return;
+        };
+        let raw = if allow_empty_object && raw.trim().is_empty() {
+            "{}"
+        } else {
+            raw
+        };
+        (tc.arguments, tc.arguments_error) = match serde_json::from_str::<Value>(raw) {
+            Ok(v @ Value::Object(_)) => (v, None),
+            Ok(_) => (
+                empty_object(),
+                Some("Tool arguments are not a JSON object".into()),
+            ),
+            Err(e) => (
+                empty_object(),
+                Some(format!("Invalid JSON in tool arguments: {e}")),
+            ),
+        };
+    }
+
     /// Close whatever block is open.
     pub fn end_block(&mut self) {
         let Some((kind, idx)) = self.open.take() else {
@@ -367,27 +390,13 @@ impl StreamWriter {
             }
             Block::ToolCall => {
                 let json = std::mem::take(&mut self.tool_json);
-                if let Content::ToolCall(tc) = &mut self.partial.content[idx] {
-                    if !json.trim().is_empty() {
-                        match serde_json::from_str::<Value>(&json) {
-                            Ok(v @ Value::Object(_)) => tc.arguments = v,
-                            Ok(_) => {
-                                tc.arguments = empty_object();
-                                tc.arguments_error =
-                                    Some("Tool arguments are not a JSON object".into());
-                            }
-                            Err(e) => {
-                                // Salvage what we can, but record the error.
-                                tc.arguments =
-                                    parse_partial_json(&json).unwrap_or_else(empty_object);
-                                if !tc.arguments.is_object() {
-                                    tc.arguments = empty_object();
-                                }
-                                tc.arguments_error =
-                                    Some(format!("Invalid JSON in tool arguments: {e}"));
-                            }
-                        }
-                    }
+                // 部分协议直接写入已解析的对象或上游错误，不应以空缓冲覆盖。
+                if !json.trim().is_empty()
+                    && matches!(
+                        &self.partial.content[idx], Content::ToolCall(tc) if tc.arguments_error.is_none()
+                    )
+                {
+                    self.finalize_tool_slot(idx, &json, false);
                 }
                 let tool_call = match &self.partial.content[idx] {
                     Content::ToolCall(tc) => tc.clone(),

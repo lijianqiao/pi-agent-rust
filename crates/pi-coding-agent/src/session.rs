@@ -238,12 +238,10 @@ impl AgentSession {
     pub(crate) fn build(o: SessionOptions, previous: Option<&Self>) -> Result<Self, String> {
         let settings = o.settings.read();
         let extensions = o.extensions.unwrap_or_else(ExtensionRunner::empty);
-        let manager = o.session_manager.unwrap_or_else(|| {
+        let mut manager = o.session_manager.unwrap_or_else(|| {
             SessionManager::in_memory(&o.cwd.to_string_lossy(), Default::default())
         });
         let session_id = manager.session_id().to_owned();
-        let mut messages = manager.build_session_context().messages;
-        let session_manager = Arc::new(Mutex::new(manager));
         // Thinking level is clamped to what the model supports; no model → off.
         let thinking = match &o.model {
             Some(m) => m.clamp_thinking_level(o.thinking_level),
@@ -367,6 +365,11 @@ impl AgentSession {
         };
         let prompt = prompt.with_builtin_tool_contributions(false);
         let system_prompt = build_system_prompt(&prompt).map_err(|e| e.to_string())?;
+        let declarations: Vec<_> = tools.iter().map(|t| t.to_tool()).collect();
+        manager.base_system =
+            pi_ai::transcript::create_initial_system_message(&system_prompt, &declarations);
+        let mut messages = manager.build_session_context().messages;
+        let session_manager = Arc::new(Mutex::new(manager));
         if let Some(model) = &o.model {
             refresh_model_section(&mut messages, model);
         }
@@ -548,9 +551,8 @@ impl AgentSession {
         Ok(model)
     }
 
-    /// Resolve the request auth for the current model and put it into the agent's stream
-    /// options (API key, headers, base URL override).
-    async fn apply_request_auth(&self, model: &Model) -> Result<(), String> {
+    /// 解析后只返回本次运行的请求快照，不向共享 Agent 写入凭据。
+    async fn request_snapshot(&self, model: &Model) -> Result<pi_agent::RunRequest, String> {
         self.registry.ensure_fresh(&model.provider).await?;
         match self.registry.request_auth_async(model).await {
             RequestAuth::Err(e) => Err(e),
@@ -563,12 +565,10 @@ impl AgentSession {
                 if let Some(url) = base_url {
                     m.base_url = url;
                 }
-                self.agent.set_model(m);
-                self.agent.update_stream_options(|o| {
+                Ok(self.agent.bind_request(m, |o| {
                     o.api_key = api_key;
                     o.headers = headers.into_iter().map(|(k, v)| (k, Some(v))).collect();
-                });
-                Ok(())
+                }))
             }
         }
     }
@@ -658,6 +658,102 @@ mod tests {
             .get("imageUnsupportedByModel")
             .is_none());
         assert_eq!(previous.details["imageUnsupportedByModel"], "text-only");
+    }
+
+    #[tokio::test]
+    async fn batch_11_cannot_switch_model_after_acceptance() {
+        use pi_ai::providers::faux::FauxResponse;
+        let (s, _, _dir) = crate::extensions::tests::session_with(
+            ExtensionRunner::empty(),
+            vec![FauxResponse::text("ok")],
+        );
+        let initial = s.model().unwrap();
+        let other = Model::new("other", "faux", "other", "");
+        s.prompt_with("test", vec![], None, |_| {
+            assert!(s.set_model(other.clone()).is_err());
+            assert!(s.cycle_model().is_err());
+        })
+        .await
+        .unwrap();
+        assert_eq!(s.model().unwrap().provider, initial.provider);
+        s.set_model(other).unwrap();
+    }
+
+    #[tokio::test]
+    async fn batch_11_run_uses_bound_request_even_if_agent_defaults_change() {
+        use pi_ai::provider::ApiProvider;
+        use pi_ai::providers::faux::FauxResponse;
+        let (s, faux, _dir) = crate::extensions::tests::session_with(
+            ExtensionRunner::empty(),
+            vec![FauxResponse::text("ok")],
+        );
+        let initial = s.model().unwrap();
+        s.agent.set_stream_fn(Arc::new(move |m, c, o| {
+            assert_eq!(m.provider, initial.provider);
+            assert_eq!(m.base_url, initial.base_url);
+            assert!(!o.headers.contains_key("x-later"));
+            faux.stream(m, c, o)
+        }));
+        s.prompt_with("test", vec![], None, |_| {
+            s.agent.set_model(Model::new(
+                "other",
+                "faux",
+                "other",
+                "https://example.invalid",
+            ));
+            s.agent.update_stream_options(|o| {
+                o.headers.insert("x-later".into(), Some("changed".into()));
+            });
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn batch_11_tool_only_history_preserves_base_through_refresh_and_compaction() {
+        use crate::{auth_storage::AuthStorage, settings::SettingsManager};
+        use pi_ai::{SystemMessage, ToolReference};
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = SessionManager::in_memory(".", Default::default());
+        manager
+            .append_message(AgentMessage::System(SystemMessage {
+                tools_removed: Some(vec![ToolReference {
+                    name: "bash".into(),
+                }]),
+                ..Default::default()
+            }))
+            .unwrap();
+        let mut o = SessionOptions::new(
+            dir.path().into(),
+            dir.path().join("agent"),
+            Arc::new(SharedSettings::new(SettingsManager::in_memory(
+                serde_json::json!({}),
+            ))),
+            ModelRegistry::new(Arc::new(AuthStorage::in_memory(Default::default())), None),
+        );
+        o.model = Some(Model::new("current", "faux", "faux", ""));
+        o.system_prompt = Some("base-marker".into());
+        o.session_manager = Some(manager);
+        let s = AgentSession::new(o).unwrap();
+        let check = || {
+            assert_eq!(s.agent.system_prompt().matches("base-marker").count(), 1);
+            let messages = s.messages();
+            let tools = pi_ai::transcript::get_current_tools(
+                messages.iter().filter_map(AgentMessage::as_system),
+            );
+            assert!(tools.iter().any(|t| t.name == "read"));
+            assert!(!tools.iter().any(|t| t.name == "bash"));
+        };
+        check();
+        s.refresh_context();
+        check();
+        s.session_manager
+            .lock()
+            .unwrap()
+            .append_compaction("summary", None, 42, None, None, None)
+            .unwrap();
+        s.refresh_context();
+        check();
     }
 
     #[test]

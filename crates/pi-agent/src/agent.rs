@@ -413,17 +413,40 @@ impl Agent {
         self.prompt(vec![AgentMessage::User(msg)]).await
     }
 
+    /// 把已解析的模型地址和认证绑定到一次运行，后续默认配置修改不影响它。
+    pub fn bind_request(
+        &self,
+        model: Model,
+        configure: impl FnOnce(&mut pi_ai::StreamOptions),
+    ) -> RunRequest {
+        let mut options = self.inner.settings.lock().unwrap().stream_options.clone();
+        configure(&mut options);
+        RunRequest { model, options }
+    }
+
     /// Start a run from one or more messages.
     pub async fn prompt(&self, messages: Vec<AgentMessage>) -> Result<(), String> {
+        self.prompt_with_request(messages, None).await
+    }
+
+    pub async fn prompt_with_request(
+        &self,
+        messages: Vec<AgentMessage>,
+        request: Option<&RunRequest>,
+    ) -> Result<(), String> {
         if self.inner.active.lock().unwrap().is_some() {
             return Err("Agent is already processing a prompt. Use steer() or followUp() to queue messages, or wait for completion.".into());
         }
-        self.run_prompt_messages(messages, false).await
+        self.run_prompt_messages(messages, false, request).await
     }
 
     /// Continue from the current transcript. The last message must be a user or tool result;
     /// after an assistant message, queued steering or follow-up messages are used instead.
     pub async fn continue_run(&self) -> Result<(), String> {
+        self.continue_with_request(None).await
+    }
+
+    pub async fn continue_with_request(&self, request: Option<&RunRequest>) -> Result<(), String> {
         if self.inner.active.lock().unwrap().is_some() {
             return Err(
                 "Agent is already processing. Wait for completion before continuing.".into(),
@@ -443,15 +466,15 @@ impl Agent {
         if last_is_assistant {
             let steering = self.inner.steering.lock().unwrap().drain();
             if !steering.is_empty() {
-                return self.run_prompt_messages(steering, true).await;
+                return self.run_prompt_messages(steering, true, request).await;
             }
             let follow_ups = self.inner.follow_up.lock().unwrap().drain();
             if !follow_ups.is_empty() {
-                return self.run_prompt_messages(follow_ups, false).await;
+                return self.run_prompt_messages(follow_ups, false, request).await;
             }
             return Err("Cannot continue from message role: assistant".into());
         }
-        self.run_continuation().await
+        self.run_continuation(request).await
     }
 
     fn snapshot(&self) -> AgentContext {
@@ -462,9 +485,20 @@ impl Agent {
         })
     }
 
-    fn loop_config(&self, skip_initial_steering_poll: bool) -> (AgentLoopConfig, StreamFn) {
+    fn loop_config(
+        &self,
+        skip_initial_steering_poll: bool,
+        request: Option<&RunRequest>,
+    ) -> (AgentLoopConfig, StreamFn) {
         let settings = self.inner.settings.lock().unwrap();
-        let (model, level) = self.with_state(|s| (s.model.clone(), s.thinking_level));
+        let (model, level, stream_options) = self.with_state(|s| match request {
+            Some(req) => (req.model.clone(), s.thinking_level, req.options.clone()),
+            None => (
+                s.model.clone(),
+                s.thinking_level,
+                settings.stream_options.clone(),
+            ),
+        });
         let hooks: Arc<dyn AgentHooks> = Arc::new(RunHooks {
             inner: settings.hooks.clone(),
             agent: Arc::downgrade(&self.inner),
@@ -474,7 +508,7 @@ impl Agent {
             AgentLoopConfig {
                 model,
                 reasoning: level_to_reasoning(level),
-                stream_options: settings.stream_options.clone(),
+                stream_options,
                 tool_execution: settings.tool_execution,
                 hooks,
             },
@@ -524,18 +558,19 @@ impl Agent {
         &self,
         messages: Vec<AgentMessage>,
         skip_initial_steering_poll: bool,
+        request: Option<&RunRequest>,
     ) -> Result<(), String> {
         let cancel = self.begin_run()?;
-        let (config, stream_fn) = self.loop_config(skip_initial_steering_poll);
+        let (config, stream_fn) = self.loop_config(skip_initial_steering_poll, request);
         let context = self.snapshot();
         run_agent_loop(messages, context, config, self.sink(), cancel, stream_fn).await;
         self.finish_run();
         Ok(())
     }
 
-    async fn run_continuation(&self) -> Result<(), String> {
+    async fn run_continuation(&self, request: Option<&RunRequest>) -> Result<(), String> {
         let cancel = self.begin_run()?;
-        let (config, stream_fn) = self.loop_config(false);
+        let (config, stream_fn) = self.loop_config(false, request);
         let context = self.snapshot();
         let result =
             run_agent_loop_continue(context, config, self.sink(), cancel.clone(), stream_fn).await;

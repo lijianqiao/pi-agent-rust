@@ -285,6 +285,11 @@ impl AgentSession {
     }
 
     pub fn set_model(&self, model: Model) -> Result<(), String> {
+        let _guard = self
+            .run
+            .busy
+            .try_lock()
+            .map_err(|_| "运行期间不能切换模型")?;
         let mut current = self.model.lock().unwrap();
         self.session_manager
             .lock()
@@ -377,7 +382,7 @@ impl AgentSession {
         };
         self.retry_save()?;
         let model = self.validate_model_and_auth().await?;
-        self.apply_request_auth(&model).await?;
+        let request = self.request_snapshot(&model).await?;
         accepted(PromptDisposition::Started);
         self.compact_before_prompt(&model).await;
         let mut messages = self
@@ -385,7 +390,7 @@ impl AgentSession {
             .emit_before_agent_start(&text, &images, &self.agent.system_prompt())
             .await;
         messages.push(ops::user_message(&text, images));
-        let result = self.run_turn(messages, &model).await;
+        let result = self.run_turn(messages, &request).await;
         self.extensions.end_run();
         self.flush_pending_bash();
         self.check_saved()?;
@@ -400,9 +405,9 @@ impl AgentSession {
             .map_err(|_| "Agent is already processing")?;
         self.retry_save()?;
         let model = self.validate_model_and_auth().await?;
-        self.apply_request_auth(&model).await?;
+        let request = self.request_snapshot(&model).await?;
         self.compact_before_prompt(&model).await;
-        self.run_turn(messages, &model).await
+        self.run_turn(messages, &request).await
     }
 
     async fn compact_before_prompt(&self, model: &Model) {
@@ -450,11 +455,18 @@ impl AgentSession {
         }
     }
 
-    async fn run_turn(&self, messages: Vec<AgentMessage>, model: &Model) -> Result<(), String> {
+    async fn run_turn(
+        &self,
+        messages: Vec<AgentMessage>,
+        request: &pi_agent::RunRequest,
+    ) -> Result<(), String> {
+        let model = request.model();
         let policy = self.retry_policy();
         let mut attempt = 0;
         let mut recovered = false;
-        self.agent.prompt(messages).await?;
+        self.agent
+            .prompt_with_request(messages, Some(request))
+            .await?;
         self.check_saved()?;
         while let Some(AgentMessage::Assistant(last)) = self.messages().last() {
             let same_model = last.provider == model.provider && last.model == model.id;
@@ -494,7 +506,7 @@ impl AgentSession {
                     self.telemetry.note_context_edit();
                 }
                 self.refresh_context();
-                self.agent.continue_run().await?;
+                self.agent.continue_with_request(Some(request)).await?;
                 self.check_saved()?;
                 continue;
             }
@@ -549,7 +561,7 @@ impl AgentSession {
                 self.compactor()
                     .compact_for(CompactionReason::Overflow, None, true, None)
                     .await?;
-                self.agent.continue_run().await?;
+                self.agent.continue_with_request(Some(request)).await?;
                 self.check_saved()?;
                 continue;
             }

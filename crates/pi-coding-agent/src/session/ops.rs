@@ -237,6 +237,9 @@ impl AgentSession {
 
     /// Switch to the next available model (wrapping). `None` with fewer than two models.
     pub fn cycle_model(&self) -> Result<Option<(Model, ThinkingLevel)>, String> {
+        if self.run_busy() {
+            return Err("运行期间不能切换模型".into());
+        }
         let models = self.available_models();
         if models.len() < 2 {
             return Ok(None);

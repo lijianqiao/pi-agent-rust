@@ -594,6 +594,18 @@ pub fn default_stream_fn() -> StreamFn {
     Arc::new(pi_ai::stream_simple)
 }
 
+/// 同一次提示、自动重试和压缩续跑共用的请求身份，不写回 Agent 默认值。
+pub struct RunRequest {
+    pub(crate) model: Model,
+    pub(crate) options: pi_ai::StreamOptions,
+}
+
+impl RunRequest {
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+}
+
 /// Configuration of one loop run.
 #[derive(Clone)]
 pub struct AgentLoopConfig {
