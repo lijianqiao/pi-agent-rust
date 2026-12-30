@@ -178,6 +178,76 @@ async fn deferred_tools_load_through_tool_search() {
     s.extensions.shutdown().await;
 }
 
+/// 首次列工具前已建立会话；不论失败、主动关闭还是连接任务被丢弃，均应收到 DELETE。
+async fn check_unregistered_session_cleanup(abort: Option<bool>) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let text = json!({"mcpServers":{"mock":{"url":url}}}).to_string();
+    let ext = McpExtension::from_config(
+        McpConfig::parse_str(&text, "test"),
+        &std::env::temp_dir(),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let server = ext.servers[0].clone();
+    let task = tokio::spawn({
+        let (ext, server) = (ext.clone(), server.clone());
+        async move { ext.connect(server).await }
+    });
+    let mut listed = false;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let mut sock = BufReader::new(listener.accept().await.unwrap().0);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(sock.read_line(&mut headers).await.unwrap(), 0);
+            }
+            let delete = headers.starts_with("DELETE ");
+            let (status, body) = if delete {
+                assert!(listed && headers.to_lowercase().contains("mcp-session-id: test-session"));
+                (204,String::new())
+            } else if headers.starts_with("GET ") {
+                (405,String::new())
+            } else {
+                let len = headers.to_lowercase().lines().find_map(|l|l.strip_prefix("content-length: ").and_then(|n|n.parse().ok())).unwrap();
+                let mut data=vec![0;len];
+                sock.read_exact(&mut data).await.unwrap();
+                let req:Value=serde_json::from_slice(&data).unwrap();
+                let id = &req["id"];
+                match req["method"].as_str().unwrap() {
+                    "initialize" => (200, json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"1"}}}).to_string()),
+                    "notifications/initialized" => (202,String::new()),
+                    "tools/list" => {
+                        listed=true;
+                        if let Some(kill) = abort {
+                            if kill { task.abort(); } else { ext.shutdown.cancel(); }
+                            continue;
+                        }
+                        (200, json!({"jsonrpc":"2.0","id":id,"error":{"code":-32603,"message":"test"}}).to_string())
+                    }
+                    _ => unreachable!(),
+                }
+            };
+            sock.write_all(format!("HTTP/1.1 {status} Test\r\nMcp-Session-Id: test-session\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            if delete { break; }
+        }
+    }).await.expect("未登记的 MCP 会话必须主动关闭");
+    assert_eq!(task.await.is_err(), abort == Some(true));
+    assert!(server.client().is_none());
+}
+
+#[tokio::test]
+async fn batch_33_first_list_error_closes_session() {
+    check_unregistered_session_cleanup(None).await;
+}
+
+#[tokio::test]
+async fn batch_33_cancelled_or_dropped_discovery_closes_session() {
+    check_unregistered_session_cleanup(Some(false)).await;
+    check_unregistered_session_cleanup(Some(true)).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn broken_servers_are_reported() {
     let text = json!({ "mcpServers": {

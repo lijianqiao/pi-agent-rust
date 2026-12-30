@@ -18,7 +18,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_MAX_STDERR_BYTES: usize = 64 * 1024;
@@ -108,6 +107,7 @@ impl LineReader {
 
 struct Running {
     stop: CancellationToken,
+    events_closed: CancellationToken,
     stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
     pid: Option<u32>,
     /// 只在监督任务完成子进程回收后唤醒关闭方。
@@ -116,6 +116,7 @@ struct Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
+        self.events_closed.cancel();
         self.stop.cancel();
     }
 }
@@ -266,7 +267,8 @@ impl McpTransport for StdioTransport {
         let mut stdout = child.stdout.take().ok_or_else(McpError::closed)?;
         let mut stderr = child.stderr.take().ok_or_else(McpError::closed)?;
 
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = super::event_channel();
+        let events_closed = tx.closed.clone();
 
         // stderr: a bounded tail.
         let tail = self.stderr.clone();
@@ -294,24 +296,33 @@ impl McpTransport for StdioTransport {
         tokio::spawn(async move {
             let mut reader = LineReader::new(max);
             let mut buf = vec![0u8; 64 * 1024];
-            loop {
-                match stdout.read(&mut buf).await {
+            // 正常退出时仍需排空 stdout，故不以监督任务的 stop 取消最后的响应。
+            let never = CancellationToken::new();
+            'read: loop {
+                let result = tokio::select! {
+                    _ = tx.closed.cancelled() => break,
+                    r = stdout.read(&mut buf) => r,
+                };
+                match result {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         for item in reader.read(&buf[..n]) {
-                            let _ = tx.send(match item {
+                            let event = match item {
                                 Ok(m) => TransportEvent::Message(m),
                                 Err(e) => TransportEvent::Error(e),
-                            });
+                            };
+                            if tx.send(event, &never).await.is_err() {
+                                break 'read;
+                            }
                         }
                     }
                 }
             }
             if let Some(e) = reader.end() {
-                let _ = tx.send(TransportEvent::Error(e));
+                let _ = tx.send(TransportEvent::Error(e), &never).await;
             }
             reader_stop.cancel();
-            let _ = tx.send(TransportEvent::Closed);
+            tx.close();
         });
         let timeout = o.close_timeout.unwrap_or(DEFAULT_CLOSE_TIMEOUT);
         let supervisor = supervise(
@@ -328,6 +339,7 @@ impl McpTransport for StdioTransport {
         });
         let running = Running {
             stop,
+            events_closed,
             stdin,
             pid,
             exited: exit_rx,
@@ -381,6 +393,7 @@ impl McpTransport for StdioTransport {
             let Some(running) = running.as_ref() else {
                 return;
             };
+            running.events_closed.cancel();
             running.stop.cancel();
             running.exited.clone()
         };
@@ -407,6 +420,35 @@ mod tests {
         });
         let events = t.start().await.unwrap();
         (t, events)
+    }
+
+    #[tokio::test]
+    async fn batch_33_stdio_full_queue_does_not_block_close() {
+        let (t,mut events) = bash_transport(r#"for ((i=0;i<1000;i++)); do echo '{"jsonrpc":"2.0","method":"progress"}'; done; read -r line"#).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while events.len() < 256 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        })
+        .await
+        .unwrap_or_else(|_| panic!("排队 {}，stderr: {:?}", events.len(), t.stderr_tail()));
+        tokio::time::timeout(Duration::from_secs(1), t.close())
+            .await
+            .unwrap();
+        let count = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut n = 0;
+            loop {
+                match events.recv().await {
+                    Some(TransportEvent::Closed) => return n,
+                    Some(TransportEvent::Message(_)) => n += 1,
+                    other => panic!("{other:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!((1..=256).contains(&count), "{count}");
     }
 
     #[tokio::test]

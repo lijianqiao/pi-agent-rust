@@ -894,9 +894,28 @@ impl ExtensionRunner {
         })
     }
 
-    /// `session_shutdown`, then stop every extension.
+    /// 按加载顺序发送关闭事件。事件预算不能占用最后回收子进程的时间。
     pub async fn shutdown(&self) {
-        self.emit(json!({"type": "session_shutdown"})).await;
+        use tokio::time::{timeout_at, Duration, Instant};
+        const EVENT: &str = "session_shutdown";
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for ext in &self.extensions {
+            if !self.subscribed(ext, EVENT) {
+                continue;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                self.record_error(ext.path(), EVENT, "关闭事件总预算超时");
+                continue;
+            }
+            let until = deadline.min(now + Duration::from_secs(2));
+            let event = ext.emit(json!({"type": EVENT}), self.context_snapshot());
+            match timeout_at(until, event).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => self.record_error(ext.path(), EVENT, &e.to_string()),
+                Err(_) => self.record_error(ext.path(), EVENT, "扩展关闭事件超时"),
+            }
+        }
         for e in &self.extensions {
             e.shutdown().await;
         }

@@ -86,6 +86,7 @@ fn user_texts(ctx: &pi_ai::Context) -> Vec<String> {
 /// Records what it saw; reacts like a typical extension.
 #[derive(Default)]
 struct TestExt {
+    hang_on_shutdown: bool,
     seen: Mutex<Vec<String>>,
     host: Mutex<HostHandle>,
 }
@@ -110,6 +111,7 @@ impl Extension for TestExt {
             flags: vec![],
             events: [
                 "session_start",
+                "session_shutdown",
                 "input",
                 "before_agent_start",
                 "tool_call",
@@ -127,6 +129,7 @@ impl Extension for TestExt {
         let t = event["type"].as_str().unwrap_or_default().to_string();
         self.seen.lock().unwrap().push(t.clone());
         Ok(match t.as_str() {
+            "session_shutdown" if self.hang_on_shutdown => std::future::pending().await,
             "input" => {
                 let text = event["text"].as_str().unwrap_or_default();
                 if let Some(q) = text.strip_prefix("?q ") {
@@ -181,6 +184,36 @@ impl Extension for TestExt {
             .await?;
         Ok(())
     }
+    async fn shutdown(&self) {
+        self.seen.lock().unwrap().push("stop".into());
+    }
+}
+
+#[tokio::test]
+async fn batch_33_shutdown_skips_hung_handlers_but_stops_every_extension() {
+    let exts = [true, false, true, true, true].map(|hang_on_shutdown| {
+        Arc::new(TestExt {
+            hang_on_shutdown,
+            ..Default::default()
+        })
+    });
+    let runner = ExtensionRunner::new(
+        exts.iter()
+            .map(|e| e.clone() as Arc<dyn Extension>)
+            .collect(),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(6), runner.shutdown())
+        .await
+        .unwrap();
+    assert_eq!(*exts[1].seen.lock().unwrap(), ["session_shutdown", "stop"]);
+    assert!(exts
+        .iter()
+        .all(|e| e.seen.lock().unwrap().last().unwrap() == "stop"));
+    let errors = runner.take_errors();
+    assert_eq!(errors.len(), 4);
+    assert!(errors
+        .iter()
+        .all(|e| e.event == "session_shutdown" && e.error.contains("超时")));
 }
 
 #[tokio::test]

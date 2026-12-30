@@ -4,11 +4,11 @@
 
 pub mod http;
 pub mod memory;
+mod queue;
 pub mod stdio;
 
 use crate::jsonrpc::{JsonRpcMessage, McpError};
 use async_trait::async_trait;
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 /// Default upper bound of one message.
@@ -24,8 +24,7 @@ pub enum TransportEvent {
     Closed,
 }
 
-pub type TransportEvents = mpsc::UnboundedReceiver<TransportEvent>;
-pub type TransportEventSender = mpsc::UnboundedSender<TransportEvent>;
+pub use queue::{event_channel, TransportEventSender, TransportEvents};
 
 /// Options for one message.
 #[derive(Debug, Clone, Default)]

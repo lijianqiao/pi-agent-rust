@@ -329,13 +329,14 @@ impl Extension for ProcessExtension {
         Ok(())
     }
     async fn shutdown(&self) {
+        // 等待关闭应答前接管子进程；即使此 future 被丢弃，kill_on_drop 仍会生效。
+        let Some(mut child) = self.child.lock().unwrap().take() else {
+            return;
+        };
         let _ = self
             .call("shutdown", Value::Null, Some(Duration::from_secs(2)))
             .await;
-        let child = self.child.lock().unwrap().take();
-        if let Some(mut c) = child {
-            let _ = tokio::time::timeout(Duration::from_secs(2), c.kill()).await;
-        }
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.kill()).await;
     }
 }
 

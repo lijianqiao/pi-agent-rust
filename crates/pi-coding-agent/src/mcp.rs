@@ -77,6 +77,24 @@ impl ServerState {
     }
 }
 
+/// 从握手开始持有未登记的客户端。正常失败时等待清理，连接任务被丢弃时仍发起关闭。
+#[derive(Default)]
+struct ConnectingClient(Option<McpClient>);
+
+impl ConnectingClient {
+    fn start_close(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let client = self.0.take()?;
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        Some(runtime.spawn(async move { client.close().await }))
+    }
+}
+
+impl Drop for ConnectingClient {
+    fn drop(&mut self) {
+        self.start_close();
+    }
+}
+
 /// One configured server and its connection.
 struct McpServer {
     entry: McpServerEntry,
@@ -288,10 +306,15 @@ impl McpExtension {
     async fn connect(self: &Arc<Self>, server: Arc<McpServer>) {
         server.done.send_replace(false);
         *server.state.lock().unwrap() = ServerState::Connecting;
+        let mut connecting = ConnectingClient::default();
         let outcome = tokio::select! {
-            r = self.try_connect(&server) => r,
-            _ = self.shutdown.cancelled() => Err(ServerState::Failed("shut down".into())),
+            biased;
+            _ = self.shutdown.cancelled() => Err(ServerState::Failed("MCP 已关闭".into())),
+            r = self.try_connect(&server, &mut connecting) => r,
         };
+        if let Some(cleanup) = connecting.start_close() {
+            let _ = cleanup.await;
+        }
         let state = match outcome {
             Ok(()) => ServerState::Connected,
             Err(s) => s,
@@ -301,7 +324,11 @@ impl McpExtension {
         server.done.send_replace(true);
     }
 
-    async fn try_connect(self: &Arc<Self>, server: &Arc<McpServer>) -> Result<(), ServerState> {
+    async fn try_connect(
+        self: &Arc<Self>,
+        server: &Arc<McpServer>,
+        connecting: &mut ConnectingClient,
+    ) -> Result<(), ServerState> {
         let transport = tokio::time::timeout(server.timeout(), self.transport(server))
             .await
             .map_err(|_| ServerState::Failed("MCP 配置解析超时".into()))?
@@ -315,7 +342,7 @@ impl McpExtension {
             uri: root_uri(&self.cwd)?,
             name: None,
         }]);
-        let client = McpClient::new(o);
+        let client = connecting.0.insert(McpClient::new(o));
         let init = client.connect(transport).await.map_err(|e| match e {
             McpError::AuthRequired { .. } => ServerState::NeedsAuth,
             _ => ServerState::Failed("MCP 连接失败，已省略服务端诊断".into()),
@@ -329,16 +356,22 @@ impl McpExtension {
             caps.extra.contains_key("resources") || caps_has(&caps, "resources"),
             Ordering::SeqCst,
         );
-        let tools =
-            if caps_has(&caps, "tools") || caps.extra.contains_key("tools") || caps.tools.is_some()
-            {
-                client
-                    .list_tools(&RequestOptions::default())
-                    .await
-                    .map_err(|e| ServerState::Failed(format!("tools/list failed: {e}")))?
-            } else {
-                Vec::new()
-            };
+        let tools = if caps_has(&caps, "tools")
+            || caps.extra.contains_key("tools")
+            || caps.tools.is_some()
+        {
+            client
+                .list_tools(&RequestOptions::default())
+                .await
+                .map_err(|_| ServerState::Failed("MCP 首次列工具失败，已省略服务端诊断".into()))?
+        } else {
+            Vec::new()
+        };
+        // 与 close_all 互斥移交，防止关闭方检查空槽后又登记新连接。
+        let mut slot = server.client.lock().unwrap();
+        if self.shutdown.is_cancelled() {
+            return Err(ServerState::Failed("MCP 已关闭".into()));
+        }
         *server.tools.lock().unwrap() = tools;
         // The server's tool list changed: list again and re-register.
         let weak = Arc::downgrade(self);
@@ -367,7 +400,7 @@ impl McpExtension {
                 }
             }
         });
-        *server.client.lock().unwrap() = Some(client);
+        *slot = connecting.0.take();
         Ok(())
     }
 

@@ -21,12 +21,12 @@ pub struct InMemoryServer {
 
 impl InMemoryServer {
     pub fn send(&self, message: JsonRpcMessage) {
-        let _ = self.to_client.send(TransportEvent::Message(message));
+        self.to_client.send_mock(TransportEvent::Message(message));
     }
 
     /// End the connection from the server's side.
     pub fn close(&self) {
-        let _ = self.to_client.send(TransportEvent::Closed);
+        self.to_client.close();
     }
 
     pub async fn recv(&mut self) -> Option<JsonRpcMessage> {
@@ -37,7 +37,7 @@ impl InMemoryServer {
 /// A connected client transport and server end.
 pub fn in_memory_pair() -> (InMemoryTransport, InMemoryServer) {
     let (to_server, from_client) = mpsc::unbounded_channel();
-    let (to_client, events) = mpsc::unbounded_channel();
+    let (to_client, events) = super::event_channel();
     (
         InMemoryTransport {
             to_server,
@@ -72,7 +72,7 @@ impl McpTransport for InMemoryTransport {
 
     async fn close(&self) {
         if let Some(tx) = self.to_client.lock().unwrap().take() {
-            let _ = tx.send(TransportEvent::Closed);
+            tx.close();
         }
     }
 }
