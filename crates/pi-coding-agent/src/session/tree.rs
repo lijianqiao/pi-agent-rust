@@ -79,7 +79,6 @@ impl AgentSession {
                 collect_entries_for_branch_summary(&sm, old_leaf.as_deref(), new_leaf.as_deref());
             (old_leaf, new_leaf, editor_text, entries)
         };
-        let _ = old_leaf;
 
         // 2. Summarize the abandoned branch when asked.
         let mut summary: Option<(String, serde_json::Value, Option<pi_ai::Usage>)> = None;
@@ -130,7 +129,10 @@ impl AgentSession {
         // 3. Move the leaf (and attach the summary at the new position).
         let summary_entry_id = {
             let mut sm = self.session_manager.lock().unwrap();
-            let id = if let Some((text, details, usage)) = summary {
+            if sm.leaf_id() != old_leaf.as_deref() {
+                return Err("导航期间会话分支已变化，请重试".into());
+            }
+            if let Some((text, details, usage)) = summary {
                 let id = sm.branch_with_summary(
                     new_leaf.as_deref(),
                     &text,
@@ -139,7 +141,11 @@ impl AgentSession {
                     usage,
                 )?;
                 if let Some(l) = &opts.label {
-                    sm.append_label_change(&id, Some(l))?;
+                    if let Err(e) = sm.append_label_change(&id, Some(l)) {
+                        drop(sm);
+                        self.refresh_context();
+                        return Err(format!("分支摘要已保存，但标签保存失败：{e}"));
+                    }
                 }
                 Some(id)
             } else {
@@ -148,11 +154,16 @@ impl AgentSession {
                     Some(id) => sm.branch_from(id)?,
                 }
                 if let Some(l) = &opts.label {
-                    sm.append_label_change(target_id, Some(l))?;
+                    if let Err(e) = sm.append_label_change(target_id, Some(l)) {
+                        match old_leaf {
+                            Some(id) => sm.branch_from(&id)?,
+                            None => sm.reset_leaf(),
+                        }
+                        return Err(e);
+                    }
                 }
                 None
-            };
-            id
+            }
         };
 
         // 4. The agent now sees the selected branch.
@@ -170,6 +181,29 @@ impl AgentSession {
 mod tests {
     use super::*;
     use crate::extensions::{tests::session_with, ExtensionRunner};
+
+    #[tokio::test]
+    async fn batch_12_failed_label_rolls_back_navigation() {
+        use crate::session_manager::SessionManager;
+        let (s, _, dir) = session_with(ExtensionRunner::empty(), vec![]);
+        let mut sm = SessionManager::create(".", Some(dir.path()), Default::default()).unwrap();
+        let first = sm.append_message(AgentMessage::user("first")).unwrap();
+        let last = sm.append_message(AgentMessage::user("last")).unwrap();
+        std::fs::remove_file(sm.session_file().unwrap()).unwrap();
+        *s.session_manager.lock().unwrap() = sm;
+        s.refresh_context();
+        let before = s.messages();
+        let opts = NavigateTreeOptions {
+            label: Some("mark".into()),
+            ..Default::default()
+        };
+        assert!(s.navigate_tree(&first, opts).await.is_err());
+        assert_eq!(s.messages(), before);
+        assert_eq!(
+            s.session_manager.lock().unwrap().leaf_id(),
+            Some(last.as_str())
+        );
+    }
 
     #[tokio::test]
     async fn navigate_moves_leaf_and_restores_editor_text() {

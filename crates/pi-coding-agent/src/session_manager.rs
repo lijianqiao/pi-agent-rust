@@ -17,7 +17,7 @@ use pi_ai::{Content, MessageContent, SystemMessage, Usage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 pub const CURRENT_SESSION_VERSION: u32 = 3;
@@ -945,6 +945,83 @@ pub struct SessionManager {
     pub(crate) base_system: Option<SystemMessage>,
 }
 
+// 迁移通过 rename 发布新文件，不能把旧文件本身当作跨版本的互斥点。
+// 伴随文件不能在解锁时删除：已打开该文件的等待者必须始终使用同一把锁。
+fn session_lock_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+fn lock_session_path(path: &Path) -> std::io::Result<std::fs::File> {
+    let target = match path.canonicalize() {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.to_owned(),
+        Err(e) => return Err(e),
+    };
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(session_lock_path(&target))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+// 比较物理末条而非当前叶：用户主动从历史节点创建分支是合法操作。
+fn verify_append(
+    file: &mut std::fs::File,
+    session_id: &str,
+    last: Option<&SessionEntry>,
+) -> std::io::Result<u64> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Tail {
+        id: String,
+        parent_id: Option<String>,
+    }
+    let changed =
+        || std::io::Error::other("会话文件或末尾记录已变化，请保留未保存内容并重新打开会话");
+    let (header, missing) =
+        decode_header(&mut std::io::BufReader::new(&mut *file)).ok_or_else(changed)?;
+    if missing || header["id"] != session_id || header["version"] != CURRENT_SESSION_VERSION {
+        return Err(changed());
+    }
+    // 正常只读取最后一页；长行逐步扩大窗口，不能把整个会话读入内存。
+    let len = file.seek(SeekFrom::End(0))?;
+    let mut size = len.min(4096);
+    let mut buf = Vec::new();
+    loop {
+        file.seek(SeekFrom::Start(len - size))?;
+        buf.resize(size as usize, 0);
+        file.read_exact(&mut buf)?;
+        if !buf.ends_with(b"\n") {
+            return Err(changed());
+        }
+        let end = buf.trim_ascii_end();
+        if let Some(pos) = end.iter().rposition(|&b| b == b'\n') {
+            if last.is_none() && size == len && end[..pos].trim_ascii().is_empty() {
+                break;
+            }
+            let tail = serde_json::from_slice::<Tail>(&end[pos + 1..]).map_err(|_| changed())?;
+            if !last.is_some_and(|e| e.id == tail.id && e.parent_id == tail.parent_id) {
+                return Err(changed());
+            }
+            break;
+        }
+        if size == len && last.is_none() {
+            break;
+        }
+        let max = len.min(crate::input_limits::INPUT_BYTES as u64 + 1);
+        if size >= max {
+            return Err(changed());
+        }
+        size = (size * 2).min(max);
+    }
+    Ok(len)
+}
+
 fn save_session(path: &Path, data: &str, new: bool) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
@@ -1118,7 +1195,13 @@ impl SessionManager {
             Ok(tmp.into_temp_path())
         };
         let tmp = copy().map_err(|e| e.to_string())?;
+        // 私有导入临时文件不会有其他等待者，发布后使用目标路径的锁。
+        let tmp_lock_path = session_lock_path(&tmp);
+        std::fs::File::create_new(&tmp_lock_path).map_err(|e| e.to_string())?;
+        let tmp_lock =
+            tempfile::TempPath::try_from_path(tmp_lock_path).map_err(|e| e.to_string())?;
         let mut sm = Self::resume(&tmp, custom)?;
+        drop(tmp_lock);
         if sm.entries.is_empty() {
             return Err("没有可导入的会话条目".into());
         }
@@ -1280,7 +1363,9 @@ impl SessionManager {
         next.persist = self.persist;
         next.custom_session_dir = self.custom_session_dir.clone();
         next.session_file = Some(path.clone());
+        next.base_system = self.base_system.clone();
         if path.try_exists().map_err(|e| e.to_string())? {
+            let _lock = lock_session_path(&path).map_err(|e| e.to_string())?;
             let (mut raw, skipped, missing) = read_rows(&path)?;
             // An empty file becomes a fresh session; a non-empty non-session file is an error.
             if raw.is_empty() {
@@ -1493,16 +1578,19 @@ impl SessionManager {
             if let Some(d) = f.parent() {
                 std::fs::create_dir_all(d)?;
             }
+            let _lock = lock_session_path(&f)?;
             save_session(&f, &self.file_text(), true)?;
             self.flushed = true;
         } else {
+            let _lock = lock_session_path(&f)?;
             let mut file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .open(&f)?;
-            file.lock()?;
-            use std::io::{Seek, SeekFrom};
-            let len = file.seek(SeekFrom::End(0))?;
+            file.try_lock().map_err(std::io::Error::from)?;
+            // commit_entry 已在内存中暂存了待写条目。
+            let previous = self.entries.iter().rev().nth(1);
+            let len = verify_append(&mut file, &self.session_id, previous)?;
             if let Err(err) = file.write_all(&encoded).and_then(|_| file.write_all(b"\n")) {
                 file.set_len(len)?;
                 return Err(err);
@@ -1512,11 +1600,15 @@ impl SessionManager {
     }
 
     fn append_entry(&mut self, kind: EntryKind) -> Result<String, String> {
+        self.append_at(self.leaf_id.clone(), kind)
+    }
+
+    fn append_at(&mut self, parent_id: Option<String>, kind: EntryKind) -> Result<String, String> {
         let ids = &self.ids;
         let id = generate_id(&|c| ids.contains(c));
         let entry = SessionEntry {
             id: id.clone(),
-            parent_id: self.leaf_id.clone(),
+            parent_id,
             timestamp: now_iso(),
             kind,
         };
@@ -1916,14 +2008,16 @@ impl SessionManager {
             }
         }
         let from_id = self.leaf_id.clone().unwrap_or_else(|| "root".into());
-        self.leaf_id = branch_from_id.map(String::from);
-        self.append_entry(EntryKind::BranchSummary {
-            from_id,
-            summary: summary.into(),
-            details,
-            usage,
-            from_hook,
-        })
+        self.append_at(
+            branch_from_id.map(String::from),
+            EntryKind::BranchSummary {
+                from_id,
+                summary: summary.into(),
+                details,
+                usage,
+                from_hook,
+            },
+        )
     }
 
     /// Replace the session with a new one holding only root → `leaf_id` (labels re-added).
@@ -2004,6 +2098,7 @@ impl SessionManager {
         next.session_dir = self.session_dir.clone();
         next.custom_session_dir = self.custom_session_dir.clone();
         next.header = header;
+        next.base_system = self.base_system.clone();
         next.wire_fields = kept
             .iter()
             .filter_map(|e| {
@@ -2185,6 +2280,79 @@ mod tests {
         sm.set_session_file(&src).unwrap();
         let dst = sm.create_branched_session(&id).unwrap().unwrap();
         assert_eq!(load_raw_entries(&dst)[1]["message"], rows[1]["message"]);
+    }
+
+    #[test]
+    fn batch_12_stale_writer_rejects_changed_disk_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = SessionManager::create(".", Some(dir.path()), Default::default()).unwrap();
+        let first = sm.append_message(AgentMessage::user("first")).unwrap();
+        let file = sm.session_file().unwrap().to_owned();
+        let mut other = SessionManager::open(&file, Some(dir.path()), None).unwrap();
+        other.append_message(AgentMessage::user("second")).unwrap();
+        let bytes = std::fs::read(&file).unwrap();
+        assert!(sm.append_message(AgentMessage::user("stale")).is_err());
+        assert_eq!(sm.leaf_id(), Some(first.as_str()));
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        other.branch_from(&first).unwrap();
+        other.append_message(AgentMessage::user("branch")).unwrap();
+        assert_eq!(
+            SessionManager::open_readonly(&file).unwrap().entries(),
+            other.entries()
+        );
+    }
+
+    #[test]
+    fn batch_12_migration_reads_after_acquiring_path_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v1.jsonl");
+        let lock = std::fs::File::create(dir.path().join("v1.jsonl.lock")).unwrap();
+        lock.lock().unwrap();
+        let header =
+            r#"{"type":"session","id":"x","timestamp":"2025-01-01T00:00:00.000Z","cwd":"/"}"#;
+        std::fs::write(&path, header).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (ready, started) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                ready.send(()).unwrap();
+                tx.send(SessionManager::open(&path, None, Some("/")))
+                    .unwrap();
+            });
+            started.recv().unwrap();
+            let before_release = rx.recv_timeout(Duration::from_millis(200));
+            let row = r#"{"type":"message","id":"kept","parentId":null,"timestamp":"2025-01-01T00:00:00.000Z","message":{"role":"user","content":"a","timestamp":0}}"#;
+            let upgraded = format!("{}\n{row}\n", header.replace("{", "{\"version\":3,"));
+            std::fs::write(&path, &upgraded).unwrap();
+            lock.unlock().unwrap();
+            assert!(matches!(
+                before_release,
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            let mut sm = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert_eq!(sm.leaf_id(), Some("kept"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), upgraded);
+            sm.append_message(AgentMessage::user("next")).unwrap();
+            assert_eq!(
+                sm.entries.last().unwrap().parent_id.as_deref(),
+                Some("kept")
+            );
+        });
+    }
+
+    #[test]
+    fn batch_12_failed_branch_summary_preserves_leaf() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = SessionManager::create(".", Some(dir.path()), Default::default()).unwrap();
+        let first = sm.append_message(AgentMessage::user("first")).unwrap();
+        let last = sm.append_message(assistant("last")).unwrap();
+        std::fs::remove_file(sm.session_file().unwrap()).unwrap();
+        assert!(sm
+            .branch_with_summary(Some(&first), "summary", None, None, None)
+            .is_err());
+        assert_eq!(sm.leaf_id(), Some(last.as_str()));
     }
 
     #[test]

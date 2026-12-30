@@ -453,7 +453,7 @@ impl AgentTool for ApplyPatchTool {
                             });
                         }
                         PatchOp::Delete { path } => {
-                            let snapshot = Snapshot::open(&abs, false).map_err(|e| {
+                            let snapshot = Snapshot::for_delete(&abs).map_err(|e| {
                                 anyhow::anyhow!("Preflight failed for {path}: {e}")
                             })?;
                             staged.push(StagedOp::Delete {
@@ -685,6 +685,37 @@ mod tests {
                 noop(),
             )
             .await
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn batch_12_delete_symlink_fails_before_any_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("data");
+        let link = dir.path().join("link");
+        std::fs::write(&target, "original").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_file(&target, &link) {
+            if e.raw_os_error() == Some(1314) {
+                eprintln!("本机无创建符号链接权限，跳过");
+                return;
+            }
+            panic!("{e}");
+        }
+        let result = patch(
+            dir.path(),
+            "*** Add File: new\n+test\n*** Delete File: link",
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(!dir.path().join("new").exists());
+        assert!(link.is_symlink());
+        // 即使其他调用方直接打开链接，提交阶段也不能删除目标。
+        let snapshot = Snapshot::open(&link, false).unwrap();
+        assert!(snapshot.remove(&CancellationToken::new()).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
     }
 
     #[tokio::test]

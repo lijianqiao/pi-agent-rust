@@ -61,6 +61,16 @@ impl Snapshot {
         })
     }
 
+    fn check_delete_path(path: &Path) -> Result<()> {
+        ensure!(!path.symlink_metadata()?.is_symlink(), "拒绝删除符号链接");
+        Ok(())
+    }
+
+    pub(super) fn for_delete(path: &Path) -> Result<Self> {
+        Self::check_delete_path(path)?;
+        Self::open(path, false)
+    }
+
     /// 新增操作不能在预检后悄悄转换成替换已有文件。
     pub(super) fn new_exclusive(path: &Path) -> Result<Self> {
         let snapshot = Self::open(path, true)?;
@@ -127,9 +137,10 @@ impl Snapshot {
                 && identity == same_file::Handle::from_path(&self.target)?,
             "文件已被替换，请重新读取"
         );
-        drop(file);
+        Self::check_delete_path(&self.path)?;
         ensure!(!cancel.is_cancelled(), "Operation aborted");
-        std::fs::remove_file(&self.target)?;
+        // 只移除用户指定的目录项，不使用解引用后的路径执行删除。
+        std::fs::remove_file(&self.path)?;
         Ok(())
     }
 }

@@ -862,9 +862,17 @@ fn session_root_is_used_for_new_and_continued_sessions() {
         .unwrap()
         .unwrap()
         .path();
-    let entries: Vec<_> = std::fs::read_dir(project).unwrap().collect();
-    assert_eq!(entries.len(), 1);
-    let session = std::fs::read_to_string(entries[0].as_ref().unwrap().path()).unwrap();
+    let entries: Vec<_> = std::fs::read_dir(project)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(entries.len(), 2);
+    let jsonl = entries
+        .iter()
+        .find(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .unwrap();
+    assert!(entries.contains(&jsonl.with_extension("jsonl.lock")));
+    let session = std::fs::read_to_string(jsonl).unwrap();
     assert!(session.contains("first") && session.contains("second"));
     run(false, &["legacy"]);
     assert!(legacy.is_dir());
