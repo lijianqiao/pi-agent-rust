@@ -862,9 +862,9 @@ impl ExtensionRunner {
                     self.next_turn.lock().unwrap().push(msg);
                 } else if session.is_streaming() {
                     if deliver == Some("followUp") {
-                        session.agent.follow_up(msg);
+                        session.agent.follow_up(msg).map_err(anyhow::Error::msg)?;
                     } else {
-                        session.agent.steer(msg);
+                        session.agent.steer(msg).map_err(anyhow::Error::msg)?;
                     }
                 } else if opts["triggerTurn"].as_bool() == Some(true) {
                     tokio::spawn(async move {

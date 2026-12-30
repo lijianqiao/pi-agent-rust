@@ -278,26 +278,62 @@ fn verification_kind(command: &str) -> String {
 }
 
 fn command_may_mutate_files(command: &str) -> bool {
-    let lower = command.to_ascii_lowercase();
-    [
-        "cargo fmt",
-        "ruff format",
-        "sed -i",
-        "perl -i",
-        "git checkout",
-        "git reset",
-        "git revert",
-        "git apply",
-        "git restore",
-        "rm ",
-        "mv ",
-        "cp ",
-        "tee ",
-        " >",
-        ">>",
-    ]
-    .iter()
-    .any(|p| lower.contains(p))
+    // 只给能辨认的简单只读命令豁免。复合命令、重定向、未知脚本都可能写工作树。
+    if uncertain_status(command) || command.contains(['>', '<']) {
+        return true;
+    }
+    let mut words = command.split_whitespace();
+    let Some(program) = words.next() else {
+        return false;
+    };
+    let args: Vec<_> = words.collect();
+    let sub = args.first().copied().unwrap_or_default();
+    let flag = |s: &str| args.iter().take_while(|a| **a != "--").any(|a| *a == s);
+    if args.iter().any(|a| {
+        matches!(
+            *a,
+            "--fix"
+                | "--fix-only"
+                | "--write"
+                | "--output"
+                | "--output-file"
+                | "--apply"
+                | "--no-dry-run"
+                | "--no-check"
+                | "--ext-diff"
+                | "--pre"
+        ) || a.starts_with("--output=")
+            || a.starts_with("--output-file=")
+    }) {
+        return true;
+    }
+    match program {
+        "git" => match sub {
+            "diff" | "log" | "status" | "rev-parse" | "ls-files" | "show" | "grep" | "blame" => {
+                false
+            }
+            "stash" => !matches!(args.get(1), Some(&"list" | &"show")),
+            "apply" => !flag("--check"),
+            "clean" => {
+                !flag("--dry-run")
+                    && !args.iter().take_while(|a| **a != "--").any(|a| {
+                        // -e 后面是排除模式，不能把模式里的 n 当成 -n。
+                        a.strip_prefix('-').is_some_and(|s| {
+                            s.contains('n') && s.chars().all(|c| "dfiqnxX".contains(c))
+                        })
+                    })
+            }
+            // git pull -n 表示 --no-stat，仍可能更新工作树。
+            "pull" => !flag("--dry-run"),
+            "push" | "add" | "rm" | "mv" => !flag("--dry-run") && !flag("-n"),
+            _ => true,
+        },
+        "cargo" if sub == "fmt" => !args.contains(&"--check"),
+        "ruff" if sub == "format" => !flag("--check") && !flag("--diff"),
+        "cat" | "pwd" | "ls" | "head" | "tail" | "wc" | "echo" | "true" | "false" | "rg"
+        | "grep" => false,
+        _ => !is_verification_command(command),
+    }
 }
 
 // 只认可可直接核实退出码的单命令。复合 shell 语法即便最后成功也不能为前序步骤背书。
@@ -497,6 +533,7 @@ pub struct BatchDiagnosticsRunner {
     settings: Arc<SharedSettings>,
     verification: Arc<VerificationTracker>,
     last_diagnosed_generation: AtomicU64,
+    attempted_generation: AtomicU64,
     pending_message: Mutex<Option<AgentMessage>>,
 }
 
@@ -513,6 +550,7 @@ impl BatchDiagnosticsRunner {
             settings,
             verification,
             last_diagnosed_generation: AtomicU64::new(0),
+            attempted_generation: AtomicU64::new(0),
             pending_message: Mutex::new(None),
         }
     }
@@ -532,6 +570,12 @@ impl BatchDiagnosticsRunner {
         Some((cmd, timeout, shell_path))
     }
 
+    // 只在外层运行开始时重置，同一次运行的续轮、重试共享尝试标记。
+    pub(crate) fn begin_run(&self) {
+        self.attempted_generation.store(0, Ordering::SeqCst);
+        self.pending_message.lock().unwrap().take();
+    }
+
     fn pending_run(&self) -> Option<(String, f64, Option<String>, u64)> {
         let (cmd, timeout, shell_path) = self.configured_command()?;
         let current = self.verification.current_generation();
@@ -543,6 +587,9 @@ impl BatchDiagnosticsRunner {
         {
             self.last_diagnosed_generation
                 .store(current, Ordering::SeqCst);
+            return None;
+        }
+        if self.attempted_generation.swap(current, Ordering::SeqCst) == current {
             return None;
         }
         Some((cmd, timeout, shell_path, current))
@@ -586,8 +633,13 @@ impl BatchDiagnosticsRunner {
             .filter(|f| matches!(f, OutputFileResult::Partial(_)))
             .and_then(OutputFileResult::error);
         let record_tracker = self.settings.read().experimental_verification_tracker();
-        self.last_diagnosed_generation
-            .store(generation, Ordering::SeqCst);
+        if matches!(
+            exec,
+            Ok(ExecOutcome::Exited(_) | ExecOutcome::TimedOut { .. })
+        ) {
+            self.last_diagnosed_generation
+                .store(generation, Ordering::SeqCst);
+        }
 
         let first_error = first
             .finish()
@@ -791,6 +843,101 @@ mod tests {
         }
         tracker.observe_bash_result("cargo test", "", &Value::Null, false, true);
         assert!(!tracker.has_valid_pass_for_current());
+    }
+
+    #[tokio::test]
+    async fn batch_42_incomplete_diagnostics_only_consume_local_attempt() {
+        use crate::settings::SettingsManager;
+        for abort in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let project = dir.path().join(".pi");
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join("settings.json"),json!({"experimental":{"batchDiagnostics":true},"diagnostics":{"command":"echo pass"}}).to_string()).unwrap();
+            let settings = Arc::new(SharedSettings::new(SettingsManager::for_project(
+                dir.path(),
+                Some(&dir.path().join("agent")),
+                true,
+            )));
+            let tracker = Arc::new(VerificationTracker::new());
+            let mut runner =
+                BatchDiagnosticsRunner::new(dir.path().to_owned(), true, settings, tracker.clone());
+            tracker.note_mutation();
+            let cancel = CancellationToken::new();
+            if abort {
+                cancel.cancel();
+            } else {
+                runner.cwd = dir.path().join("missing");
+            }
+            let out = runner.run_once(&cancel).await.unwrap();
+            assert!(!out.passed);
+            assert!(runner.run_once(&CancellationToken::new()).await.is_none());
+            assert_eq!(
+                runner.last_diagnosed_generation.load(Ordering::SeqCst),
+                0,
+                "{}",
+                out.text
+            );
+            runner.cwd = dir.path().to_owned();
+            runner.begin_run();
+            assert!(
+                runner
+                    .run_once(&CancellationToken::new())
+                    .await
+                    .unwrap()
+                    .passed
+            );
+            runner.begin_run();
+            assert!(runner.run_once(&CancellationToken::new()).await.is_none());
+        }
+    }
+
+    #[test]
+    fn batch_42_changes_expire_pass_but_read_only_checks_do_not() {
+        let ok = json!({"structuredContent":{"exit_code":0}});
+        for cmd in [
+            "git switch next",
+            "git pull",
+            "git pull -n",
+            "git clean -fd -enotes",
+            "git clean -fd --dry-run --no-dry-run",
+            "git apply --check --apply diff",
+            "git clean -f -- -n",
+            "git merge other",
+            "git rebase HEAD~2",
+            "git cherry-pick rev",
+            "git stash pop",
+            "git clean -fd",
+            "git -C dir switch next",
+            "./generate",
+            "cargo fmt",
+            "ruff format a.py",
+            "git diff >result",
+            "cargo fmt --check && git switch next",
+            "ruff check --fix",
+        ] {
+            let tracker = VerificationTracker::new();
+            tracker.observe_bash_result("cargo test", "", &ok, false, true);
+            assert!(tracker.has_valid_pass_for_current());
+            tracker.observe_bash_result(cmd, "", &ok, false, true);
+            assert!(!tracker.has_valid_pass_for_current(), "{cmd}");
+            assert!(tracker.current_generation() > 0, "{cmd}");
+        }
+        for cmd in [
+            "cargo fmt --check",
+            "cargo fmt --all -- --check",
+            "ruff format --check a.py",
+            "git clean -nd",
+            "git clean --dry-run",
+            "git pull --dry-run",
+            "git stash list",
+            "git diff",
+            "git status --short",
+            "git apply --check diff",
+            "echo 'git switch next'",
+            "cargo test",
+        ] {
+            assert!(!command_may_mutate_files(cmd), "{cmd}");
+        }
     }
 
     #[tokio::test]

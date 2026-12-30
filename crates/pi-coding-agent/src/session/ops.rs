@@ -123,12 +123,12 @@ impl AgentSession {
         match behavior {
             None => Err("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.".into()),
             Some(StreamingBehavior::Steer) => {
-                self.agent.steer(crate::session_manager::validate_input(user_message(text,images),None)?);
+                self.agent.steer(crate::session_manager::validate_input(user_message(text,images),None)?)?;
                 on_disposition(PromptDisposition::Queued);
                 Ok(())
             }
             Some(StreamingBehavior::FollowUp) => {
-                self.agent.follow_up(crate::session_manager::validate_input(user_message(text,images),None)?);
+                self.agent.follow_up(crate::session_manager::validate_input(user_message(text,images),None)?)?;
                 on_disposition(PromptDisposition::Queued);
                 Ok(())
             }
@@ -143,7 +143,7 @@ impl AgentSession {
     ) -> Result<PromptDisposition, String> {
         let msg = user_message(&self.expand_skill_command(text), images);
         self.agent
-            .steer(crate::session_manager::validate_input(msg, None)?);
+            .steer(crate::session_manager::validate_input(msg, None)?)?;
         Ok(PromptDisposition::Queued)
     }
 
@@ -155,7 +155,7 @@ impl AgentSession {
     ) -> Result<PromptDisposition, String> {
         let msg = user_message(&self.expand_skill_command(text), images);
         self.agent
-            .follow_up(crate::session_manager::validate_input(msg, None)?);
+            .follow_up(crate::session_manager::validate_input(msg, None)?)?;
         Ok(PromptDisposition::Queued)
     }
 
@@ -173,8 +173,7 @@ impl AgentSession {
     }
 
     pub fn pending_message_count(&self) -> usize {
-        let (s, f) = self.agent.queued_messages();
-        s.len() + f.len()
+        self.agent.queued_message_count()
     }
 
     pub fn is_streaming(&self) -> bool {

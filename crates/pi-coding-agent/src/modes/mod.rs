@@ -1,5 +1,6 @@
 pub mod interactive;
 pub mod json_event;
+mod output;
 pub mod print_mode;
 pub mod rpc_mode;
 pub mod runtime;

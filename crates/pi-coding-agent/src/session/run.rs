@@ -539,6 +539,7 @@ impl AgentSession {
         request: &pi_agent::RunRequest,
         cancel: &CancellationToken,
     ) -> Result<(), String> {
+        self.batch_diagnostics.begin_run();
         let parent = self
             .session_manager
             .lock()
@@ -928,6 +929,31 @@ mod tests {
         }
         drop(sm);
         s.refresh_context();
+    }
+
+    #[tokio::test]
+    async fn batch_42_image_queue_and_busy_prompt_share_bytes() {
+        let (s, _, _, _dir) = test_session(100000, 4096, 1024);
+        let img = || pi_ai::ImageContent {
+            data: "A".repeat(8 * 1024 * 1024),
+            mime_type: "image/png".into(),
+        };
+        s.steer("first", vec![img()]).unwrap();
+        let busy = s.run.busy.lock().await;
+        let second = s
+            .prompt_with(
+                "second",
+                vec![img()],
+                Some(StreamingBehavior::FollowUp),
+                |_| {},
+            )
+            .await;
+        assert!(second.is_err(), "字节配额应覆盖两种队列及图片");
+        assert_eq!(s.pending_message_count(), 1);
+        drop(busy);
+        s.agent.clear_steering_queue();
+        s.follow_up("again", vec![img()]).unwrap();
+        assert_eq!(s.clear_queue().1, ["again"]);
     }
 
     #[tokio::test]

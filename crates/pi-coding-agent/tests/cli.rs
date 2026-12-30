@@ -217,6 +217,209 @@ fn errors_without_auth_or_model() {
 }
 
 #[test]
+fn batch_42_print_rejects_earlier_failure_but_honors_retries() {
+    let sb = Sandbox::new();
+    let run = |reason: &str, error: &str| {
+        sb.run(
+            Some(json!([
+                {"blocks":[],"stopReason":reason,"errorMessage":error},
+                {"blocks":[{"type":"text","text":"next"}]}
+            ])),
+            &["--model", "faux/faux-1", "-p", "first", "second"],
+            None,
+        )
+    };
+    for reason in ["error", "aborted", "length"] {
+        let out = run(reason, "boom");
+        assert_eq!(out.status.code(), Some(1), "{reason}: {}", s(&out.stdout));
+        assert!(!s(&out.stdout).contains("next"));
+    }
+    std::fs::write(
+        sb.dir.path().join("agent/settings.json"),
+        r#"{"retry":{"baseDelayMs":1}}"#,
+    )
+    .unwrap();
+    let out=sb.run(Some(json!([{"stopReason":"error","errorMessage":"503 Service Unavailable: overloaded"},{"blocks":[{"type":"text","text":"recovered"}]}])), &["--model","faux/faux-1","-p","retry"],None);
+    assert!(out.status.success(), "{}", s(&out.stderr));
+    assert_eq!(s(&out.stdout), "recovered\n");
+}
+
+#[test]
+fn batch_42_empty_print_does_not_replay_history() {
+    let sb = Sandbox::new();
+    let args = ["--model", "faux/faux-1", "-p", "first"];
+    let out = sb.run(
+        Some(json!([{"blocks":[{"type":"text","text":"history"}]}])),
+        &args,
+        None,
+    );
+    assert_eq!(s(&out.stdout), "history\n");
+    let out = sb.run(
+        Some(json!([])),
+        &["--model", "faux/faux-1", "--continue", "-p"],
+        None,
+    );
+    assert!(out.status.success(), "{}", s(&out.stderr));
+    assert!(out.stdout.is_empty(), "{}", s(&out.stdout));
+}
+
+#[test]
+fn batch_42_rpc_accepted_save_error_is_correlated_and_not_a_second_response() {
+    let sb = Sandbox::new();
+    let mut rpc = RpcClient::start(&sb, json!([{"blocks":[{"type":"text","text":"ok"}]}]), &[]);
+    let state = rpc.call("before", json!({"type":"get_state"}));
+    let file = state["data"]["sessionFile"].as_str().unwrap();
+    std::fs::create_dir_all(file).unwrap();
+    let reply = rpc.call("p", json!({"type":"prompt","message":"hello"}));
+    assert_eq!(reply["data"]["disposition"], "started", "{reply}");
+    rpc.wait_for(|v| v["type"] == "agent_end");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let state = rpc.call("after", json!({"type":"get_state"}));
+        if state["data"]["saveError"].is_string()
+            && rpc.seen.iter().any(|v| v["type"] == "extension_error")
+        {
+            break;
+        }
+        if std::time::Instant::now() > until {
+            panic!("缺少保存失败通知: {}", state["data"]["saveError"]);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let events: Vec<_> = rpc.seen.iter().filter(|v| v["id"] == "p").collect();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1]["type"], "extension_error");
+    assert_eq!(events[1]["event"], "save");
+    assert_eq!(events[1]["extensionPath"], "session");
+    assert!(events[1]["error"].is_string());
+    drop(rpc.stdin.take());
+    assert!(rpc.child.wait().unwrap().success());
+}
+
+#[test]
+fn batch_42_rpc_queue_limit_is_shared_and_clear_returns_credit() {
+    let sb = Sandbox::new();
+    let mut rpc = RpcClient::start(&sb, json!([]), &[]);
+    for i in 0..64 {
+        let ty = if i % 2 == 0 { "steer" } else { "follow_up" };
+        assert_eq!(
+            rpc.call("q", json!({"type":ty,"message":"queued"}))["success"],
+            true
+        );
+    }
+    let full = rpc.call("q", json!({"type":"follow_up","message":"overflow"}));
+    assert_eq!(full["success"], false, "{full}");
+    assert!(full["error"].as_str().unwrap().contains("队列"));
+    let cleared = rpc.call("c", json!({"type":"clear_queue"}));
+    for k in ["steering", "followUp"] {
+        assert_eq!(cleared["data"][k].as_array().unwrap().len(), 32);
+    }
+    assert_eq!(
+        rpc.call("q", json!({"type":"steer","message":"again"}))["success"],
+        true
+    );
+    drop(rpc.stdin.take());
+    assert!(rpc.child.wait().unwrap().success());
+}
+
+fn wait_pipe_failure(mut child: std::process::Child) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert_eq!(status.code(), Some(1));
+            break;
+        }
+        if std::time::Instant::now() > until {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("管道失败后未退出");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+#[test]
+fn batch_42_rpc_unread_pipe_stops_even_with_stdin_open() {
+    let sb = Sandbox::new();
+    let mut child = sb
+        .cmd(Some(json!([])))
+        .args(["--mode", "rpc", "--model", "faux/faux-1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let sender = std::thread::spawn(move || {
+        for i in 0..2048 {
+            if writeln!(stdin, "{}", json!({"id":i,"type":"get_state"})).is_err() {
+                break;
+            }
+        }
+        stdin
+    });
+    wait_pipe_failure(child);
+    drop(sender.join().unwrap());
+}
+
+#[test]
+fn batch_42_idle_rpc_stalled_on_one_large_response() {
+    let sb = Sandbox::new();
+    let mut child = sb
+        .cmd(Some(json!([])))
+        .args(["--mode", "rpc", "--model", "faux/faux-1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"id":"x".repeat(2*1024*1024),"type":"get_state"})
+    )
+    .unwrap();
+    wait_pipe_failure(child);
+    drop(stdin);
+}
+
+#[test]
+fn batch_42_broken_stdout_is_failure_without_panic() {
+    for mode in ["rpc", "json", "text"] {
+        let sb = Sandbox::new();
+        let mut cmd = sb.cmd(Some(json!([{"blocks":[{"type":"text","text":"answer"}]}])));
+        cmd.args(["--model", "faux/faux-1"]);
+        if mode == "text" {
+            cmd.args(["-p", "first"]);
+        } else {
+            cmd.args(["--mode", mode]);
+            if mode == "json" {
+                cmd.arg("first");
+            }
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        if mode == "rpc" {
+            writeln!(
+                child.stdin.as_mut().unwrap(),
+                "{}",
+                json!({"type":"get_state"})
+            )
+            .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{mode}: {}", s(&out.stderr));
+        assert!(!s(&out.stderr).contains("panicked"));
+    }
+}
+
+#[test]
 fn model_error_is_reported_with_exit_code() {
     let sb = Sandbox::new();
     let script = json!([{ "blocks": [], "stopReason": "error", "errorMessage": "boom" }]);

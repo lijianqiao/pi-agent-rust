@@ -127,10 +127,10 @@ impl SessionRuntime {
         let new = AgentSession::build(options, Some(&old))?;
         let (steering, follow_up) = old.agent.take_all_queued();
         for msg in steering {
-            new.agent.steer(msg);
+            new.agent.steer(msg)?;
         }
         for msg in follow_up {
-            new.agent.follow_up(msg);
+            new.agent.follow_up(msg)?;
         }
         self.install(template, new);
         Ok(())

@@ -84,24 +84,62 @@ impl Default for AgentOptions {
     }
 }
 
-/// Queue of messages waiting for a drain point.
+const QUEUE_MESSAGES: usize = 64;
+const QUEUE_BYTES: usize = 16 * 1024 * 1024;
+const QUEUE_FULL: &str = "待发消息队列已满（合计最多 64 条、16 MiB）";
+
+// 按真实 JSON 字节计算图片、转义字符和扩展消息；不复制整个编码结果。
+#[derive(Default)]
+struct EncodedSize(usize);
+impl std::io::Write for EncodedSize {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.len() > QUEUE_BYTES - self.0 {
+            return Err(std::io::Error::other(QUEUE_FULL));
+        }
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct PendingMessageQueue {
-    messages: Vec<AgentMessage>,
+    messages: Vec<(AgentMessage, usize)>,
     mode: QueueMode,
 }
 
 impl PendingMessageQueue {
-    fn peek(&self) -> Vec<AgentMessage> {
+    fn next_count(&self) -> usize {
         match self.mode {
-            QueueMode::All => self.messages.clone(),
-            QueueMode::OneAtATime => self.messages.first().cloned().into_iter().collect(),
+            QueueMode::All => self.messages.len(),
+            QueueMode::OneAtATime => self.messages.len().min(1),
         }
     }
+    fn snapshot(&self, n: usize) -> Vec<AgentMessage> {
+        self.messages
+            .iter()
+            .take(n)
+            .map(|(m, _)| m.clone())
+            .collect()
+    }
+    fn take(&mut self, n: usize) -> Vec<AgentMessage> {
+        self.messages.drain(..n).map(|(m, _)| m).collect()
+    }
     fn drain(&mut self) -> Vec<AgentMessage> {
-        let drained = self.peek();
-        self.messages.drain(..drained.len());
-        drained
+        self.take(self.next_count())
+    }
+}
+
+// 两种队列共用一把锁。额度随消息移除，不另存容易漂移的计数器。
+struct PendingQueues {
+    steering: PendingMessageQueue,
+    follow_up: PendingMessageQueue,
+}
+impl PendingQueues {
+    fn len(&self) -> usize {
+        self.steering.messages.len() + self.follow_up.messages.len()
     }
 }
 
@@ -124,8 +162,7 @@ struct Inner {
     tools_changed: AtomicBool,
     listeners: Mutex<Vec<(u64, AgentListener)>>,
     next_listener: AtomicU64,
-    steering: Mutex<PendingMessageQueue>,
-    follow_up: Mutex<PendingMessageQueue>,
+    queues: Mutex<PendingQueues>,
     active: Mutex<Option<Arc<ActiveRun>>>,
     /// `true` while idle; `wait_for_idle` waits for it.
     idle: watch::Sender<bool>,
@@ -218,13 +255,15 @@ impl Agent {
                 tools_changed: AtomicBool::new(false),
                 listeners: Mutex::new(vec![]),
                 next_listener: AtomicU64::new(1),
-                steering: Mutex::new(PendingMessageQueue {
-                    messages: vec![],
-                    mode: options.steering_mode,
-                }),
-                follow_up: Mutex::new(PendingMessageQueue {
-                    messages: vec![],
-                    mode: options.follow_up_mode,
+                queues: Mutex::new(PendingQueues {
+                    steering: PendingMessageQueue {
+                        mode: options.steering_mode,
+                        ..Default::default()
+                    },
+                    follow_up: PendingMessageQueue {
+                        mode: options.follow_up_mode,
+                        ..Default::default()
+                    },
                 }),
                 active: Mutex::new(None),
                 idle,
@@ -347,59 +386,84 @@ impl Agent {
     // ---- queues ----
 
     pub fn steering_mode(&self) -> QueueMode {
-        self.inner.steering.lock().unwrap().mode
+        self.inner.queues.lock().unwrap().steering.mode
     }
     pub fn set_steering_mode(&self, mode: QueueMode) {
-        self.inner.steering.lock().unwrap().mode = mode;
+        self.inner.queues.lock().unwrap().steering.mode = mode;
     }
     pub fn follow_up_mode(&self) -> QueueMode {
-        self.inner.follow_up.lock().unwrap().mode
+        self.inner.queues.lock().unwrap().follow_up.mode
     }
     pub fn set_follow_up_mode(&self, mode: QueueMode) {
-        self.inner.follow_up.lock().unwrap().mode = mode;
+        self.inner.queues.lock().unwrap().follow_up.mode = mode;
     }
 
-    /// Queue a message to inject after the current assistant turn finishes.
-    pub fn steer(&self, message: AgentMessage) {
-        self.inner.steering.lock().unwrap().messages.push(message);
+    fn enqueue(
+        &self,
+        message: AgentMessage,
+        select: fn(&mut PendingQueues) -> &mut PendingMessageQueue,
+    ) -> Result<(), String> {
+        let mut size = EncodedSize::default();
+        serde_json::to_writer(&mut size, &message).map_err(|e| e.to_string())?;
+        let mut q = self.inner.queues.lock().unwrap();
+        let used: usize = q
+            .steering
+            .messages
+            .iter()
+            .chain(&q.follow_up.messages)
+            .map(|(_, n)| *n)
+            .sum();
+        if q.len() >= QUEUE_MESSAGES || size.0 > QUEUE_BYTES - used {
+            return Err(QUEUE_FULL.into());
+        }
+        select(&mut q).messages.push((message, size.0));
+        Ok(())
     }
-    /// Queue a message to run only after the agent would otherwise stop.
-    pub fn follow_up(&self, message: AgentMessage) {
-        self.inner.follow_up.lock().unwrap().messages.push(message);
+    /// 当前工具批次结束后优先注入。
+    pub fn steer(&self, message: AgentMessage) -> Result<(), String> {
+        self.enqueue(message, |q| &mut q.steering)
+    }
+    /// 仅在运行即将停止时注入。
+    pub fn follow_up(&self, message: AgentMessage) -> Result<(), String> {
+        self.enqueue(message, |q| &mut q.follow_up)
     }
     pub fn clear_steering_queue(&self) {
-        self.inner.steering.lock().unwrap().messages.clear();
+        self.inner.queues.lock().unwrap().steering.messages.clear();
     }
     pub fn clear_follow_up_queue(&self) {
-        self.inner.follow_up.lock().unwrap().messages.clear();
+        self.inner.queues.lock().unwrap().follow_up.messages.clear();
     }
     pub fn clear_all_queues(&self) {
-        self.clear_steering_queue();
-        self.clear_follow_up_queue();
+        let mut q = self.inner.queues.lock().unwrap();
+        q.steering.messages.clear();
+        q.follow_up.messages.clear();
     }
-    /// Remove and return every queued message (steering first).
     pub fn take_all_queued(&self) -> (Vec<AgentMessage>, Vec<AgentMessage>) {
-        let s = std::mem::take(&mut self.inner.steering.lock().unwrap().messages);
-        let f = std::mem::take(&mut self.inner.follow_up.lock().unwrap().messages);
-        (s, f)
+        let mut q = self.inner.queues.lock().unwrap();
+        let s = q.steering.messages.len();
+        let f = q.follow_up.messages.len();
+        (q.steering.take(s), q.follow_up.take(f))
+    }
+    pub fn queued_message_count(&self) -> usize {
+        self.inner.queues.lock().unwrap().len()
     }
     pub fn has_queued_messages(&self) -> bool {
-        !self.inner.steering.lock().unwrap().messages.is_empty()
-            || !self.inner.follow_up.lock().unwrap().messages.is_empty()
+        self.queued_message_count() != 0
     }
-    /// The messages the next drain point would take, without consuming them.
     pub fn peek_queued_messages(&self) -> Vec<AgentMessage> {
-        let s = self.inner.steering.lock().unwrap().peek();
-        if !s.is_empty() {
-            return s;
-        }
-        self.inner.follow_up.lock().unwrap().peek()
+        let q = self.inner.queues.lock().unwrap();
+        let next = if q.steering.messages.is_empty() {
+            &q.follow_up
+        } else {
+            &q.steering
+        };
+        next.snapshot(next.next_count())
     }
-    /// All queued messages: (steering, follow-up).
     pub fn queued_messages(&self) -> (Vec<AgentMessage>, Vec<AgentMessage>) {
+        let q = self.inner.queues.lock().unwrap();
         (
-            self.inner.steering.lock().unwrap().messages.clone(),
-            self.inner.follow_up.lock().unwrap().messages.clone(),
+            q.steering.snapshot(q.steering.messages.len()),
+            q.follow_up.snapshot(q.follow_up.messages.len()),
         )
     }
 
@@ -509,11 +573,11 @@ impl Agent {
             return Err("No messages to continue from".into());
         }
         if last_is_assistant {
-            let steering = self.inner.steering.lock().unwrap().drain();
+            let steering = self.inner.queues.lock().unwrap().steering.drain();
             if !steering.is_empty() {
                 return self.run_prompt_messages(steering, true, request).await;
             }
-            let follow_ups = self.inner.follow_up.lock().unwrap().drain();
+            let follow_ups = self.inner.queues.lock().unwrap().follow_up.drain();
             if !follow_ups.is_empty() {
                 return self.run_prompt_messages(follow_ups, false, request).await;
             }
@@ -793,13 +857,13 @@ impl AgentHooks for RunHooks {
             return vec![];
         }
         match self.agent.upgrade() {
-            Some(a) => a.steering.lock().unwrap().drain(),
+            Some(a) => a.queues.lock().unwrap().steering.drain(),
             None => vec![],
         }
     }
     async fn get_follow_up_messages(&self) -> Vec<AgentMessage> {
         match self.agent.upgrade() {
-            Some(a) => a.follow_up.lock().unwrap().drain(),
+            Some(a) => a.queues.lock().unwrap().follow_up.drain(),
             None => vec![],
         }
     }

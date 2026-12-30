@@ -616,7 +616,7 @@ async fn agent_steering_is_injected_after_the_turn() {
             let mut s = st.lock().unwrap();
             if !*s {
                 *s = true;
-                a2.steer(AgentMessage::user("also do b"));
+                a2.steer(AgentMessage::user("also do b")).unwrap();
             }
         }
     });
@@ -642,10 +642,42 @@ async fn agent_follow_up_runs_after_stop() {
     faux.push(FauxResponse::text("first"));
     faux.push(FauxResponse::text("second"));
     let agent = agent_with(&faux, vec![]);
-    agent.follow_up(AgentMessage::user("then this"));
+    agent.follow_up(AgentMessage::user("then this")).unwrap();
     agent.prompt_text("go", vec![]).await.unwrap();
     let roles: Vec<_> = agent.messages().iter().map(|m| m.role()).collect();
     assert_eq!(roles, ["system", "user", "assistant", "user", "assistant"]);
+}
+
+#[test]
+fn batch_42_concurrent_queue_reservations_and_release() {
+    let agent = agent_with(&FauxProvider::new(), vec![]);
+    let mut workers = vec![];
+    for n in 0..4 {
+        let a = agent.clone();
+        workers.push(std::thread::spawn(move || {
+            (0..64)
+                .filter(|_| {
+                    let msg = AgentMessage::user("queued");
+                    if n % 2 == 0 {
+                        a.steer(msg)
+                    } else {
+                        a.follow_up(msg)
+                    }
+                    .is_ok()
+                })
+                .count()
+        }));
+    }
+    let accepted: usize = workers.into_iter().map(|w| w.join().unwrap()).sum();
+    assert_eq!(accepted, 64);
+    assert_eq!(agent.queued_message_count(), 64);
+    let (s, f) = agent.take_all_queued();
+    assert_eq!(s.len() + f.len(), 64);
+    for _ in 0..64 {
+        agent.steer(AgentMessage::user("again")).unwrap();
+    }
+    agent.clear_all_queues();
+    assert_eq!(agent.queued_message_count(), 0);
 }
 
 #[tokio::test]
@@ -655,8 +687,8 @@ async fn agent_one_at_a_time_queue() {
     faux.push(FauxResponse::text("2"));
     faux.push(FauxResponse::text("3"));
     let agent = agent_with(&faux, vec![]);
-    agent.follow_up(AgentMessage::user("a"));
-    agent.follow_up(AgentMessage::user("b"));
+    agent.follow_up(AgentMessage::user("a")).unwrap();
+    agent.follow_up(AgentMessage::user("b")).unwrap();
     assert_eq!(agent.peek_queued_messages().len(), 1);
     agent.prompt_text("go", vec![]).await.unwrap();
     assert_eq!(faux.requests.lock().unwrap().len(), 3);

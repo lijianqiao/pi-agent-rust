@@ -9,12 +9,12 @@
 //! events; other commands respond when done. The process exits when stdin closes.
 
 use super::json_event::to_json_event;
+use super::output::Output;
 pub use super::runtime::SessionRuntime as RpcRuntime;
 use crate::input_limits::{read_line, PROTOCOL_BYTES};
 use crate::session::{AgentSession, SessionOptions, StreamingBehavior};
 use pi_ai::{ImageContent, ThinkingLevel};
 use serde_json::{json, Value};
-use std::io::Write;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
@@ -39,7 +39,8 @@ async fn batch_21_rpc_model_does_not_expose_headers() {
     o.no_context_files = true;
     o.no_skills = true;
     let rt = RpcRuntime::new(o.template(), AgentSession::new(o).unwrap(), |_| (0, 0));
-    let resp = handle_command(&rt, &json!({"type":"get_state"}), rt.session())
+    let output = Output::new(std::io::sink()).unwrap();
+    let resp = handle_command(&rt, &json!({"type":"get_state"}), rt.session(), &output)
         .await
         .unwrap()
         .unwrap();
@@ -47,13 +48,6 @@ async fn batch_21_rpc_model_does_not_expose_headers() {
     assert!(resp["data"]["model"].get("headers").is_none());
     assert!(!resp.to_string().contains("rpc-private-marker"));
     assert_eq!(rt.session().model().unwrap().headers, model.headers);
-}
-
-/// Write one JSON line to stdout.
-fn output(v: &Value) {
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{v}");
-    let _ = out.flush();
 }
 
 fn success(id: &Option<Value>, command: &str, data: Option<Value>) -> Value {
@@ -173,6 +167,7 @@ async fn handle_command(
     rt: &Arc<RpcRuntime>,
     cmd: &Value,
     s: Arc<AgentSession>,
+    output: &Output,
 ) -> Result<Option<Value>, String> {
     let imgs = validate(cmd)?;
     let id = cmd.get("id").cloned();
@@ -197,11 +192,24 @@ async fn handle_command(
             let result = s
                 .prompt_with(&message, imgs, behavior, |d| {
                     accepted = true;
-                    output(&success(&id, "prompt", Some(json!({ "disposition": d }))));
+                    output.json(&success(&id, "prompt", Some(json!({ "disposition": d }))));
                 })
                 .await;
-            if !accepted {
-                result?;
+            if let Err(e) = result {
+                if !accepted {
+                    return Err(e);
+                }
+                // 确认后不得再回第二条 response，也不能把 agent_end 当作保存成功。
+                let event = if s.save_status().is_err() {
+                    "save"
+                } else {
+                    "prompt"
+                };
+                let mut notice = json!({"type":"extension_error","extensionPath":"session","event":event,"error":e});
+                if let Some(id) = id {
+                    notice["id"] = id;
+                }
+                output.json(&notice);
             }
             Ok(None)
         }
@@ -329,13 +337,14 @@ async fn handle_command(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             let id2 = id.clone();
+            let output = output.clone();
             let r = s
                 .execute_bash(&command, exclude, move |delta| {
                     let mut v = json!({ "type": "bash_execution_update", "delta": delta });
                     if let Some(i) = &id2 {
                         v["id"] = i.clone();
                     }
-                    output(&v);
+                    output.json(&v);
                 })
                 .await?;
             ok(Some(serde_json::to_value(r).unwrap_or_default()))
@@ -447,24 +456,49 @@ async fn handle_command(
 
 /// Run RPC mode until stdin closes. Returns the exit code.
 pub async fn run_rpc_mode(template: SessionOptions, session: AgentSession) -> i32 {
-    let rt = RpcRuntime::new(template, session, |s| {
-        let a = s.subscribe(|e| output(&to_json_event(e)));
-        let b = s
-            .events
-            .subscribe(|e| output(&serde_json::to_value(e).unwrap_or_default()));
+    let Ok(output) = Output::new(std::io::stdout()) else {
+        return 1;
+    };
+    let events = output.clone();
+    let rt = RpcRuntime::new(template, session, move |s| {
+        let agent = events.clone();
+        let session = events.clone();
+        let a = s.subscribe(move |e| agent.json(&to_json_event(e)));
+        let b = s.events.subscribe(move |e| session.json(e));
         (a, b)
     });
+    let mut background = super::BackgroundTasks::default();
+    let code = tokio::select! {
+        biased;
+        _=output.wait()=>1,
+        code=commands(&rt,&output,&mut background)=>code,
+    };
+    let s = rt.session();
+    background.stop(&s);
+    background.drain().await;
+    s.extensions.shutdown().await;
+    if output.finish().await {
+        code
+    } else {
+        1
+    }
+}
+
+async fn commands(
+    rt: &Arc<RpcRuntime>,
+    output: &Output,
+    background: &mut super::BackgroundTasks,
+) -> i32 {
     rt.session().start_extensions("startup").await;
     let mut input = tokio::io::BufReader::new(tokio::io::stdin());
     let tasks = Arc::new(Semaphore::new(8));
-    let mut background = super::BackgroundTasks::default();
     let mut code = 0;
-    loop {
+    while !output.failed() {
         let line = match read_line(&mut input, PROTOCOL_BYTES).await {
             Ok(Some(l)) => l,
             Ok(None) => break,
             Err(e) => {
-                output(&error(&None, "read", &e.to_string()));
+                output.json(&error(&None, "read", &e.to_string()));
                 code = 1;
                 break;
             }
@@ -475,7 +509,7 @@ pub async fn run_rpc_mode(template: SessionOptions, session: AgentSession) -> i3
         let cmd: Value = match serde_json::from_slice(&line) {
             Ok(v) => v,
             Err(e) => {
-                output(&error(
+                output.json(&error(
                     &None,
                     "parse",
                     &format!("Failed to parse command: {e}"),
@@ -484,7 +518,7 @@ pub async fn run_rpc_mode(template: SessionOptions, session: AgentSession) -> i3
             }
         };
         if !cmd.is_object() {
-            output(&error(&None, "parse", "Expected a JSON object"));
+            output.json(&error(&None, "parse", "Expected a JSON object"));
             continue;
         }
         if cmd.get("type").and_then(Value::as_str) == Some("extension_ui_response") {
@@ -502,7 +536,7 @@ pub async fn run_rpc_mode(template: SessionOptions, session: AgentSession) -> i3
         let concurrent = matches!(ty.as_str(), "compact" | "bash" | "prompt");
         let permit = if concurrent {
             let Ok(guard) = tasks.clone().try_acquire_owned() else {
-                output(&error(&id, &ty, "并发任务已达上限"));
+                output.json(&error(&id, &ty, "并发任务已达上限"));
                 continue;
             };
             Some(guard)
@@ -510,12 +544,13 @@ pub async fn run_rpc_mode(template: SessionOptions, session: AgentSession) -> i3
             None
         };
         let session = rt.session();
+        let output = output.clone();
         let fut = async move {
             let _permit = permit;
-            match handle_command(&rt2, &cmd, session).await {
-                Ok(Some(resp)) => output(&resp),
+            match handle_command(&rt2, &cmd, session, &output).await {
+                Ok(Some(resp)) => output.json(&resp),
                 Ok(None) => {}
-                Err(e) => output(&error(&id, &ty, &e)),
+                Err(e) => output.json(&error(&id, &ty, &e)),
             }
         };
         if concurrent {
@@ -524,10 +559,5 @@ pub async fn run_rpc_mode(template: SessionOptions, session: AgentSession) -> i3
             fut.await;
         }
     }
-    // stdin closed: stop work in progress and exit.
-    let s = rt.session();
-    background.stop(&s);
-    background.drain().await;
-    s.extensions.shutdown().await;
     code
 }
