@@ -664,6 +664,141 @@ async fn agent_one_at_a_time_queue() {
 }
 
 #[tokio::test]
+async fn batch_22_dropped_prompt_releases_agent_and_cancels_stream() {
+    let faux = FauxProvider::new();
+    let mut slow = FauxResponse::text("slow");
+    slow.chunk_delay_ms = Some(500);
+    faux.push(slow);
+    let agent = agent_with(&faux, vec![]);
+    let other = agent.clone();
+    let task = tokio::spawn(async move { other.prompt_text("first", vec![]).await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while faux.requests.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let cancel = agent.cancel_token().unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(cancel.is_cancelled());
+    assert!(!agent.is_streaming());
+    tokio::time::timeout(Duration::from_secs(1), agent.wait_for_idle())
+        .await
+        .unwrap();
+    faux.push(FauxResponse::text("ok"));
+    agent.prompt_text("second", vec![]).await.unwrap();
+}
+
+#[tokio::test]
+async fn batch_22_listener_panic_is_isolated() {
+    let faux = FauxProvider::new();
+    faux.push(FauxResponse::text("ok"));
+    let agent = agent_with(&faux, vec![]);
+    agent.subscribe(|event| {
+        if matches!(event, AgentEvent::AgentStart) {
+            panic!("监听器测试");
+        }
+    });
+    let (sink, events) = recorder();
+    agent.subscribe(move |e| sink(e));
+    agent.prompt_text("go", vec![]).await.unwrap();
+    let events = events.lock().unwrap();
+    assert!(matches!(events.first(), Some(AgentEvent::AgentStart)));
+    assert!(matches!(events.last(), Some(AgentEvent::AgentEnd { .. })));
+    assert!(!agent.is_streaming());
+}
+
+#[tokio::test]
+async fn batch_22_tool_end_waits_for_inflight_update() {
+    struct BackgroundTool(CancellationToken);
+    #[async_trait]
+    impl AgentTool for BackgroundTool {
+        fn name(&self) -> &str {
+            "background"
+        }
+        fn description(&self) -> &str {
+            "并发进度"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type":"object"})
+        }
+        async fn execute(
+            &self,
+            _: &str,
+            _: Value,
+            _: CancellationToken,
+            update: ToolUpdateFn,
+        ) -> anyhow::Result<AgentToolResult> {
+            std::thread::spawn(move || update(AgentToolResult::text("progress")));
+            tokio::time::timeout(Duration::from_secs(1), self.0.cancelled()).await?;
+            Ok(AgentToolResult::text("done"))
+        }
+    }
+    let faux = FauxProvider::new();
+    faux.push(FauxResponse::default().with_block(tc("bg", "background", json!({}))));
+    faux.push(FauxResponse::text("done"));
+    let started = CancellationToken::new();
+    let agent = agent_with(&faux, vec![Arc::new(BackgroundTool(started.clone()))]);
+    let (sink, events) = recorder();
+    let finished = CancellationToken::new();
+    let signal = finished.clone();
+    agent.subscribe(move |e| {
+        if matches!(e, AgentEvent::ToolExecutionUpdate { .. }) {
+            started.cancel();
+            std::thread::sleep(Duration::from_millis(100));
+            sink(e);
+            signal.cancel();
+        } else {
+            sink(e);
+        }
+    });
+    agent.prompt_text("go", vec![]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), finished.cancelled())
+        .await
+        .unwrap();
+    let events = events.lock().unwrap();
+    let update = events
+        .iter()
+        .position(|e| matches!(e, AgentEvent::ToolExecutionUpdate { .. }))
+        .unwrap();
+    let end = events
+        .iter()
+        .position(|e| matches!(e, AgentEvent::ToolExecutionEnd { .. }))
+        .unwrap();
+    assert!(update < end);
+}
+
+#[tokio::test]
+async fn batch_22_consecutive_truncated_calls_stop_with_terminal_error() {
+    let faux = FauxProvider::new();
+    for i in 0..3 {
+        let mut response = FauxResponse::default().with_block(tc(
+            &i.to_string(),
+            "echo",
+            json!({"value":"never"}),
+        ));
+        response.stop_reason = Some(StopReason::Length);
+        faux.push(response);
+    }
+    faux.push(FauxResponse::text("too late"));
+    let log = Arc::new(Mutex::new(vec![]));
+    let agent = agent_with(&faux, vec![Arc::new(EchoTool::new("echo", log.clone()))]);
+    let (sink, events) = recorder();
+    agent.subscribe(move |e| sink(e));
+    agent.prompt_text("go", vec![]).await.unwrap();
+    assert_eq!(faux.requests.lock().unwrap().len(), 2);
+    assert!(log.lock().unwrap().is_empty());
+    let events = events.lock().unwrap();
+    assert!(matches!(events.last(), Some(AgentEvent::AgentEnd { .. })));
+    assert!(
+        matches!(&events[events.len()-2],AgentEvent::TurnEnd{message:AgentMessage::Assistant(m),..} if m.stop_reason == StopReason::Error && m.error_message.is_some())
+    );
+    assert!(agent.state().error_message.is_some());
+}
+
+#[tokio::test]
 async fn batch_13_idle_subscriber_joins_after_start() {
     let faux = FauxProvider::new();
     let mut slow = FauxResponse::text("waiting for abort");

@@ -31,7 +31,6 @@ use pi_ai::{
     SystemMessage, ThinkingLevel, ToolCall, ToolResultMessage,
 };
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
@@ -209,6 +208,7 @@ async fn run_loop(
     let mut last_completed: Option<CompletedTurn> = None;
     // finish_turn 返回 Continue 时，即使没有工具调用也要再请求一次模型。
     let mut explicit_continuation = false;
+    let mut truncated_calls = 0u8;
     // 启动时先看一眼 steering 队列（用户可能在等待期间已经输入了内容）。
     let mut pending: Vec<AgentMessage> = hooks.get_steering_messages().await;
 
@@ -284,12 +284,20 @@ async fn run_loop(
             }
 
             // 第 4 步：流式请求模型，得到这一轮的 assistant 消息。
-            let message =
-                stream_assistant_response(&mut current, &config, cancel, emit, stream_fn).await;
+            let message = stream_assistant_response(
+                &mut current,
+                &config,
+                cancel,
+                emit,
+                stream_fn,
+                &mut truncated_calls,
+            )
+            .await;
+            let stalled = truncated_calls >= MAX_TRUNCATED_CALLS;
             new_messages.push(AgentMessage::Assistant(message.clone()));
 
             // 第 5 步：出错或被中止 → 立即结束整个运行（不执行任何工具）。
-            if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
+            if !stalled && matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
                 let turn = CompletedTurn {
                     message: message.clone(),
                     tool_results: vec![],
@@ -314,8 +322,8 @@ async fn run_loop(
             if !tool_calls.is_empty() {
                 // stop_reason 为 length 说明输出被 token 上限截断，所有工具调用的参数都可能残缺。
                 // 这时一个都不执行，全部报错，让模型重新发出完整的调用。
-                let batch = if message.stop_reason == StopReason::Length {
-                    fail_tool_calls_from_truncated_message(&tool_calls, emit)
+                let batch = if truncated_calls != 0 {
+                    fail_tool_calls_from_truncated_message(&tool_calls, emit, stalled)
                 } else {
                     execute_tool_calls(&current, &message, &tool_calls, &config, cancel, emit).await
                 };
@@ -344,7 +352,7 @@ async fn run_loop(
             });
             last_completed = Some(turn);
 
-            if decision == Some(TurnDecision::End) {
+            if stalled || decision == Some(TurnDecision::End) {
                 emit(&AgentEvent::AgentEnd {
                     messages: new_messages.clone(),
                 });
@@ -470,6 +478,8 @@ fn with_tool_changes(message: &SystemMessage, changes: &ToolStateChanges) -> Sys
 // 调用模型
 // ===========================================================================
 
+const MAX_TRUNCATED_CALLS: u8 = 2;
+
 /// 流式请求一次模型。这里是 `AgentMessage[]` 转成 `Message[]` 的唯一地方。
 async fn stream_assistant_response(
     context: &mut AgentContext,
@@ -477,6 +487,7 @@ async fn stream_assistant_response(
     cancel: &CancellationToken,
     emit: &EventSink,
     stream_fn: &StreamFn,
+    truncated_calls: &mut u8,
 ) -> AssistantMessage {
     let hooks = &config.hooks;
 
@@ -543,7 +554,18 @@ async fn stream_assistant_response(
     }
 
     // 流没有正常结束（provider 中途消失）：result() 会合成一条错误消息。
-    let final_message = finalize(stream.result().await);
+    let mut final_message = finalize(stream.result().await);
+    // 在 MessageEnd 前统一终态，避免会话层看见 Length 后再次进入压缩重试。
+    if final_message.stop_reason == StopReason::Length && !final_message.tool_calls().is_empty() {
+        *truncated_calls += 1;
+        if *truncated_calls >= MAX_TRUNCATED_CALLS {
+            final_message.stop_reason = StopReason::Error;
+            final_message.error_message =
+                Some("连续两轮工具调用被截断，已停止运行，请缩小单次工具参数。".into());
+        }
+    } else {
+        *truncated_calls = 0;
+    }
     if added_partial {
         let last = context.messages.len() - 1;
         context.messages[last] = AgentMessage::Assistant(final_message.clone());
@@ -574,6 +596,7 @@ struct ExecutedBatch {
 fn fail_tool_calls_from_truncated_message(
     tool_calls: &[ToolCall],
     emit: &EventSink,
+    terminate: bool,
 ) -> ExecutedBatch {
     let mut messages = vec![];
     for tc in tool_calls {
@@ -594,7 +617,7 @@ fn fail_tool_calls_from_truncated_message(
     }
     ExecutedBatch {
         messages,
-        terminate: false,
+        terminate,
     }
 }
 
@@ -855,11 +878,14 @@ async fn execute_prepared(
     cancel: &CancellationToken,
     on_update: ToolUpdateFn,
 ) -> Executed {
-    let accepting = Arc::new(AtomicBool::new(true));
+    let accepting = Arc::new(tokio::sync::RwLock::new(true));
     let gate = accepting.clone();
     let scoped_update: ToolUpdateFn = Arc::new(move |partial| {
-        if gate.load(Ordering::SeqCst) {
-            on_update(partial);
+        // 写者排队后 try_read 立即拒绝新更新。回调同步执行，结束方异步等待在途回调。
+        if let Ok(open) = gate.try_read() {
+            if *open {
+                on_update(partial);
+            }
         }
     });
     let started = Instant::now();
@@ -873,7 +899,7 @@ async fn execute_prepared(
         )
         .await;
     let duration_ms = started.elapsed().as_millis() as u64;
-    accepting.store(false, Ordering::SeqCst);
+    *accepting.write().await = false;
     match outcome {
         Ok(result) => {
             let is_error = result.is_error;

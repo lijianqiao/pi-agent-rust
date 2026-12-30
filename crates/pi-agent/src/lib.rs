@@ -7,7 +7,7 @@ pub mod agent;
 pub mod agent_loop;
 pub mod types;
 
-pub use agent::{Agent, AgentInitialState, AgentListener, AgentOptions, AgentState};
+pub use agent::{Agent, AgentInitialState, AgentListener, AgentOptions, AgentState, WeakAgent};
 pub use agent_loop::{
     agent_loop, agent_loop_continue, declare_tool_changes, run_agent_loop, run_agent_loop_continue,
     run_tool_call, AgentEventStream, RunToolCallOptions,

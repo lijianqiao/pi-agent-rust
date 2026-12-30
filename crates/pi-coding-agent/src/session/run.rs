@@ -12,40 +12,92 @@ use std::sync::atomic::AtomicBool;
 #[derive(Default)]
 pub(super) struct RunState {
     pub compacting: AtomicBool,
-    pub compaction_cancel: Mutex<Option<CancellationToken>>,
+    pub compaction_cancel: Mutex<Option<Arc<CancellationToken>>>,
     pub auto_compaction: Mutex<Option<bool>>,
     pub auto_retry: Mutex<Option<bool>>,
     pub pending_bash: Mutex<Vec<BashExecutionMessage>>,
     pub bash_cancels: Mutex<Vec<CancellationToken>>,
     retry_cancel: Mutex<Option<CancellationToken>>,
-    pub(super) dispatch_cancel: Mutex<Option<CancellationToken>>,
+    pub(super) dispatch_cancel: Mutex<Option<Arc<CancellationToken>>>,
     pub(super) shutdown: CancellationToken,
     pub(super) busy: tokio::sync::Mutex<()>,
     pub(super) extension_events:
         std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<serde_json::Value>>,
 }
+// 注册时分配唯一的所有权标识；旧守卫不能误清除后续运行的令牌。
+pub(super) struct RunSlot<'a> {
+    slot: &'a Mutex<Option<Arc<CancellationToken>>>,
+    token: Arc<CancellationToken>,
+    compacting: Option<&'a AtomicBool>,
+}
 
-// 持有 busy 期间只有一个运行可以登记；先撤销令牌，再释放 busy。
-struct DispatchGuard<'a>(&'a RunState);
-
-impl Drop for DispatchGuard<'_> {
+impl Drop for RunSlot<'_> {
     fn drop(&mut self) {
-        if let Some(token) = self.0.dispatch_cancel.lock().unwrap().take() {
-            token.cancel();
+        let mut slot = self.slot.lock().unwrap();
+        if slot
+            .as_ref()
+            .is_some_and(|token| Arc::ptr_eq(token, &self.token))
+        {
+            *slot = None;
+            if let Some(flag) = self.compacting {
+                flag.store(false, Ordering::SeqCst);
+            }
         }
+        drop(slot);
+        self.token.cancel();
     }
 }
 
 impl RunState {
-    fn register_dispatch(&self, token: &CancellationToken) -> DispatchGuard<'_> {
+    fn register_dispatch(&self, cancel: &CancellationToken) -> RunSlot<'_> {
+        let token = Arc::new(cancel.clone());
         *self.dispatch_cancel.lock().unwrap() = Some(token.clone());
-        DispatchGuard(self)
+        RunSlot {
+            slot: &self.dispatch_cancel,
+            token,
+            compacting: None,
+        }
+    }
+
+    pub(super) fn register_compaction(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<RunSlot<'_>, String> {
+        let mut slot = self.compaction_cancel.lock().unwrap();
+        if slot.is_some() {
+            return Err("Already compacting".into());
+        }
+        let token = Arc::new(cancel.clone());
+        *slot = Some(token.clone());
+        self.compacting.store(true, Ordering::SeqCst);
+        Ok(RunSlot {
+            slot: &self.compaction_cancel,
+            token,
+            compacting: Some(&self.compacting),
+        })
+    }
+}
+
+struct RetryGuard<'a> {
+    session: &'a AgentSession,
+    attempt: u32,
+    error: Option<String>,
+}
+
+impl Drop for RetryGuard<'_> {
+    fn drop(&mut self) {
+        self.session.run.retry_cancel.lock().unwrap().take();
+        self.session.events.emit(SessionEvent::AutoRetryEnd {
+            attempt: self.attempt,
+            success: self.error.is_none(),
+            final_error: self.error.take(),
+        });
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct AutoCompactor {
-    pub(super) agent: Agent,
+    pub(super) agent: pi_agent::WeakAgent,
     pub(super) session_manager: Arc<Mutex<SessionManager>>,
     pub(super) registry: ModelRegistry,
     pub(super) settings: Arc<SharedSettings>,
@@ -57,6 +109,9 @@ pub(crate) struct AutoCompactor {
 
 impl AutoCompactor {
     fn refresh_context(&self) {
+        let Some(agent) = self.agent.upgrade() else {
+            return;
+        };
         let model = self.model.lock().unwrap();
         let mut messages = self
             .session_manager
@@ -66,7 +121,7 @@ impl AutoCompactor {
             .messages;
         if !matches!(messages.first(), Some(AgentMessage::System(_))) {
             if let Some(m @ AgentMessage::System(_)) =
-                self.agent.with_state(|s| s.messages.first().cloned())
+                agent.with_state(|s| s.messages.first().cloned())
             {
                 messages.insert(0, m);
             }
@@ -74,7 +129,7 @@ impl AutoCompactor {
         if let Some(model) = model.as_ref() {
             refresh_model_section(&mut messages, model);
         }
-        self.agent.set_messages(messages);
+        agent.set_messages(messages);
     }
 
     fn retry_policy(&self) -> RetryPolicy {
@@ -155,7 +210,7 @@ impl AutoCompactor {
             }
         }
         req.cancel = cancel;
-        req.stream_fn = Some(self.agent.stream_fn());
+        req.stream_fn = Some(self.agent.upgrade().ok_or("会话已关闭")?.stream_fn());
         req.retry = Some(self.retry_policy());
         Ok(req)
     }
@@ -188,11 +243,12 @@ impl AutoCompactor {
     }
 
     pub(crate) fn cancel_token(&self) -> Option<CancellationToken> {
-        self.agent.cancel_token()
+        self.agent.upgrade()?.cancel_token()
     }
 
     pub(crate) async fn compact_before_next_turn(&self) -> Option<Vec<AgentMessage>> {
-        if self.agent.cancel_token().is_some_and(|c| c.is_cancelled()) {
+        let agent = self.agent.upgrade()?;
+        if agent.cancel_token().is_some_and(|c| c.is_cancelled()) {
             return None;
         }
         let model = self.model.lock().unwrap().clone()?;
@@ -211,11 +267,11 @@ impl AutoCompactor {
             CompactionReason::Threshold,
             None,
             false,
-            self.agent.cancel_token(),
+            agent.cancel_token(),
         )
         .await
         .ok()?;
-        Some(self.agent.messages())
+        Some(agent.messages())
     }
 
     async fn compact_for(
@@ -246,10 +302,7 @@ impl AutoCompactor {
             .collect();
         let prep = compaction::prepare_compaction(&path, self.compaction_settings())
             .ok_or("Nothing to compact")?;
-        if self.run.compacting.swap(true, Ordering::SeqCst) {
-            return Err("Already compacting".into());
-        }
-        *self.run.compaction_cancel.lock().unwrap() = Some(cancel.clone());
+        let guard = self.run.register_compaction(&cancel)?;
         self.events.emit(SessionEvent::CompactionStart { reason });
         let result =
             compaction::compact(&prep, &req, instructions, &self.summarization_callbacks())
@@ -267,17 +320,38 @@ impl AutoCompactor {
                     self.telemetry.note_compaction();
                     Ok(r)
                 });
-        self.run.compaction_cancel.lock().unwrap().take();
-        self.run.compacting.store(false, Ordering::SeqCst);
+        let aborted = cancel.is_cancelled();
+        drop(guard);
         self.events.emit(SessionEvent::CompactionEnd {
             reason,
             result: result.clone().ok(),
-            aborted: cancel.is_cancelled(),
+            aborted,
             will_retry: will_retry_on_success && result.is_ok(),
             error_message: result.clone().err(),
         });
         result
     }
+}
+
+// 允许标签等元数据位于失败响应之后，但不能跨过用户输入或其他会话消息。
+fn failed_response_id<'a>(
+    sm: &'a SessionManager,
+    failed: &AssistantMessage,
+) -> Result<&'a str, String> {
+    for entry in sm.branch(None).into_iter().rev() {
+        match &entry.kind {
+            EntryKind::Message {
+                message: AgentMessage::Assistant(m),
+            } if m == failed => return Ok(&entry.id),
+            EntryKind::Message { .. }
+            | EntryKind::CustomMessage { .. }
+            | EntryKind::ContextEdit { .. }
+            | EntryKind::Compaction { .. }
+            | EntryKind::BranchSummary { .. } => break,
+            _ => {}
+        }
+    }
+    Err("失败响应不再是当前分支最后一条消息，停止自动重试".into())
 }
 
 impl AgentSession {
@@ -299,7 +373,7 @@ impl AgentSession {
 
     fn compactor(&self) -> AutoCompactor {
         AutoCompactor {
-            agent: self.agent.clone(),
+            agent: self.agent.downgrade(),
             session_manager: self.session_manager.clone(),
             registry: self.registry.clone(),
             settings: self.settings.clone(),
@@ -426,6 +500,10 @@ impl AgentSession {
             messages.push(ops::user_message(&text, images));
             self.run_turn(messages, &request, &cancel).await
         }.await;
+        self.finish_dispatch(result)
+    }
+
+    fn finish_dispatch(&self, result: Result<(), String>) -> Result<(), String> {
         self.extensions.end_run();
         self.flush_pending_bash();
         self.check_saved()?;
@@ -444,7 +522,8 @@ impl AgentSession {
         let model = self.validate_model_and_auth().await?;
         let request = self.request_snapshot(&model, &cancel).await?;
         self.compact_before_prompt(&model, &cancel).await;
-        self.run_turn(messages, &request, &cancel).await
+        let result = self.run_turn(messages, &request, &cancel).await;
+        self.finish_dispatch(result)
     }
 
     async fn compact_before_prompt(&self, model: &Model, cancel: &CancellationToken) {
@@ -530,43 +609,65 @@ impl AgentSession {
                 && !overflow_or_length;
 
             if retry {
+                let id = {
+                    let sm = self.session_manager.lock().unwrap();
+                    failed_response_id(&sm, last)?.to_owned()
+                };
                 attempt += 1;
                 let delay_ms = retry_delay_ms(&policy, attempt);
-                let cancel = cancel.child_token();
-                *self.run.retry_cancel.lock().unwrap() = Some(cancel.clone());
+                let delay_cancel = cancel.child_token();
+                *self.run.retry_cancel.lock().unwrap() = Some(delay_cancel.clone());
+                let mut guard = RetryGuard {
+                    session: self,
+                    attempt,
+                    error: Some("Aborted".into()),
+                };
                 self.events.emit(SessionEvent::AutoRetryStart {
                     attempt,
                     max_attempts: policy.max_retries,
                     delay_ms,
                     error_message: last.error_message.clone().unwrap_or_default(),
                 });
-                tokio::select! {
-                    _ = cancel.cancelled() => {
-                        self.events.emit(SessionEvent::AutoRetryEnd { success: false, attempt, final_error: Some("Aborted".into()) });
-                        return Err("Aborted".into());
+                let result = async {
+                    tokio::select! {
+                        biased;
+                        _ = delay_cancel.cancelled() => return Err("Aborted".to_owned()),
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
                     }
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
+                    self.run.retry_cancel.lock().unwrap().take();
+                    {
+                        let mut sm = self.session_manager.lock().unwrap();
+                        if delay_cancel.is_cancelled() {
+                            return Err("Aborted".into());
+                        }
+                        if failed_response_id(&sm, last)? != id {
+                            return Err("分支已变更，停止自动重试".into());
+                        }
+                        sm.append_context_edit(&id, None)?;
+                        self.telemetry.note_context_edit();
+                    }
+                    self.refresh_context();
+                    self.agent.continue_with_request(Some(request)).await?;
+                    self.check_saved()
                 }
-                self.run.retry_cancel.lock().unwrap().take();
-                {
-                    let mut sm = self.session_manager.lock().unwrap();
-                    let id = sm.leaf_id().ok_or("Missing failed response")?.to_owned();
-                    sm.append_context_edit(&id, None)?;
-                    self.telemetry.note_context_edit();
-                }
-                self.refresh_context();
-                self.agent.continue_with_request(Some(request)).await?;
-                self.check_saved()?;
+                .await;
+                guard.error = match &result {
+                    Err(e) => Some(e.clone()),
+                    Ok(()) => self.agent.with_state(|state| match state.messages.last() {
+                        Some(AgentMessage::Assistant(m))
+                            if matches!(m.stop_reason, StopReason::Error | StopReason::Aborted) =>
+                        {
+                            Some(
+                                m.error_message
+                                    .clone()
+                                    .unwrap_or_else(|| "自动重试未完成".into()),
+                            )
+                        }
+                        _ => None,
+                    }),
+                };
+                result?;
                 continue;
-            }
-
-            if attempt > 0 {
-                self.events.emit(SessionEvent::AutoRetryEnd {
-                    success: last.stop_reason != StopReason::Error,
-                    attempt,
-                    final_error: last.error_message.clone(),
-                });
-                attempt = 0;
             }
 
             if last.stop_reason == StopReason::Aborted {
@@ -607,7 +708,7 @@ impl AgentSession {
                 recovered = true;
                 {
                     let mut sm = self.session_manager.lock().unwrap();
-                    let id = sm.leaf_id().ok_or("Missing failed response")?.to_owned();
+                    let id = failed_response_id(&sm, last)?.to_owned();
                     sm.append_context_edit(&id, None)?;
                     self.telemetry.note_context_edit();
                 }
@@ -912,6 +1013,166 @@ mod tests {
             )),
             "expected post-turn threshold compaction after StopReason::Length, got: {recorded:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn batch_22_dropped_compaction_releases_owned_slot() {
+        let run = Arc::new(RunState::default());
+        let cancel = CancellationToken::new();
+        let ready = CancellationToken::new();
+        let task = tokio::spawn({
+            let run = run.clone();
+            let cancel = cancel.clone();
+            let ready = ready.clone();
+            async move {
+                let _guard = run.register_compaction(&cancel).unwrap();
+                ready.cancel();
+                std::future::pending::<()>().await;
+            }
+        });
+        ready.cancelled().await;
+        assert!(run.register_compaction(&CancellationToken::new()).is_err());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(cancel.is_cancelled());
+        assert!(!run.compacting.load(Ordering::SeqCst));
+        assert!(run.compaction_cancel.lock().unwrap().is_none());
+        assert!(run.register_compaction(&CancellationToken::new()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn batch_22_dropped_retry_emits_end_and_releases_dispatch() {
+        let (s, faux, events, _dir) = test_session(100_000, 4096, 1000);
+        *s.settings.write() =
+            SettingsManager::in_memory(json!({"retry":{"enabled":true,"baseDelayMs":30000}}));
+        faux.push(FauxResponse::error("HTTP 503"));
+        let started = CancellationToken::new();
+        let signal = started.clone();
+        s.events.subscribe(move |e| {
+            if matches!(e, SessionEvent::AutoRetryStart { .. }) {
+                signal.cancel();
+            }
+        });
+        let session = s.clone();
+        let task = tokio::spawn(async move { session.prompt("go", vec![]).await });
+        tokio::time::timeout(std::time::Duration::from_secs(3), started.cancelled())
+            .await
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!s.run_busy());
+        assert!(s.run.dispatch_cancel.lock().unwrap().is_none());
+        assert!(s.run.retry_cancel.lock().unwrap().is_none());
+        assert!(matches!(
+            events.lock().unwrap().last(),
+            Some(SessionEvent::AutoRetryEnd { success: false, .. })
+        ));
+    }
+
+    #[test]
+    fn batch_22_drop_session_releases_compactor_state() {
+        let (s, _, _, _dir) = test_session(100_000, 4096, 1000);
+        let weak = Arc::downgrade(&s.session_manager);
+        drop(s);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn batch_22_retry_never_edits_a_new_input() {
+        let (s, faux, events, _dir) = test_session(100_000, 4096, 1000);
+        *s.settings.write() =
+            SettingsManager::in_memory(json!({"retry":{"enabled":true,"baseDelayMs":1}}));
+        faux.push(FauxResponse::error("HTTP 503"));
+        faux.push(FauxResponse::text("must not run"));
+        let sm = s.session_manager.clone();
+        s.events.subscribe(move |e| {
+            if matches!(e, SessionEvent::AutoRetryStart { .. }) {
+                sm.lock()
+                    .unwrap()
+                    .append_message(AgentMessage::user("inserted"))
+                    .unwrap();
+            }
+        });
+        let _ = s.prompt("go", vec![]).await;
+        assert_eq!(faux.requests.lock().unwrap().len(), 1);
+        let events = events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, SessionEvent::AutoRetryStart { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, SessionEvent::AutoRetryEnd { success: false, .. }))
+                .count(),
+            1
+        );
+        let sm = s.session_manager.lock().unwrap();
+        assert!(matches!(
+            sm.leaf_entry().unwrap().message(),
+            Some(AgentMessage::User(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn batch_22_retry_end_per_attempt_and_listener_isolation() {
+        let (s, faux, events, _dir) = test_session(100_000, 4096, 1000);
+        *s.settings.write() = SettingsManager::in_memory(
+            json!({"retry":{"enabled":true,"maxRetries":2,"baseDelayMs":1}}),
+        );
+        faux.push_all(vec![
+            FauxResponse::error("HTTP 503"),
+            FauxResponse::error("HTTP 503"),
+            FauxResponse::text("ok"),
+        ]);
+        s.events.subscribe(|e| {
+            if matches!(e, SessionEvent::AutoRetryStart { .. }) {
+                panic!("模拟监听失败")
+            }
+        });
+        s.prompt("go", vec![]).await.unwrap();
+        let pairs = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                SessionEvent::AutoRetryStart { attempt, .. } => Some((*attempt, None)),
+                SessionEvent::AutoRetryEnd {
+                    success, attempt, ..
+                } => Some((*attempt, Some(*success))),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            pairs,
+            vec![(1, None), (1, Some(false)), (2, None), (2, Some(true))]
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_22_run_messages_flushes_pending_bash() {
+        let (s, faux, _, _dir) = test_session(100_000, 4096, 1000);
+        faux.push(FauxResponse::text("ok"));
+        let session = Arc::downgrade(&s);
+        s.subscribe(move |e| {
+            if matches!(e, AgentEvent::AgentStart) {
+                session
+                    .upgrade()
+                    .unwrap()
+                    .record_bash_result("test", &Default::default(), false);
+            }
+        });
+        s.run_messages(vec![AgentMessage::user("go")])
+            .await
+            .unwrap();
+        assert!(s.run.pending_bash.lock().unwrap().is_empty());
+        assert!(matches!(
+            s.messages().last(),
+            Some(AgentMessage::BashExecution(_))
+        ));
     }
 
     #[tokio::test]

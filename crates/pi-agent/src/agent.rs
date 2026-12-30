@@ -126,7 +126,7 @@ struct Inner {
     next_listener: AtomicU64,
     steering: Mutex<PendingMessageQueue>,
     follow_up: Mutex<PendingMessageQueue>,
-    active: Mutex<Option<ActiveRun>>,
+    active: Mutex<Option<Arc<ActiveRun>>>,
     /// `true` while idle; `wait_for_idle` waits for it.
     idle: watch::Sender<bool>,
     settings: Mutex<Settings>,
@@ -138,6 +138,47 @@ pub struct Agent {
     inner: Arc<Inner>,
 }
 
+/// 钩子只持有弱引用，不能反过来延长 Agent 的生命周期。
+#[derive(Clone)]
+pub struct WeakAgent(std::sync::Weak<Inner>);
+
+impl WeakAgent {
+    pub fn upgrade(&self) -> Option<Agent> {
+        self.0.upgrade().map(|inner| Agent { inner })
+    }
+}
+
+struct RunGuard<'a> {
+    agent: &'a Agent,
+    run: Arc<ActiveRun>,
+}
+
+impl Drop for RunGuard<'_> {
+    fn drop(&mut self) {
+        self.run.cancel.cancel();
+        let inner = &self.agent.inner;
+        // active 在复位完成前始终由本次运行占有，不嵌套持有状态锁和 active 锁。
+        if !inner
+            .active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|r| Arc::ptr_eq(r, &self.run))
+        {
+            return;
+        }
+        {
+            let mut s = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.is_streaming = false;
+            s.streaming_message = None;
+            s.pending_tool_calls.clear();
+        }
+        let mut active = inner.active.lock().unwrap();
+        *active = None;
+        inner.idle.send_replace(true);
+    }
+}
+
 fn default_model() -> Model {
     let mut m = Model::new("unknown", "unknown", "unknown", "");
     m.name = "unknown".into();
@@ -147,6 +188,10 @@ fn default_model() -> Model {
 }
 
 impl Agent {
+    pub fn downgrade(&self) -> WeakAgent {
+        WeakAgent(Arc::downgrade(&self.inner))
+    }
+
     pub fn new(options: AgentOptions) -> Self {
         let init = options.initial_state;
         let mut messages = init.messages;
@@ -516,7 +561,7 @@ impl Agent {
         )
     }
 
-    fn begin_run(&self, request: Option<&RunRequest>) -> Result<CancellationToken, String> {
+    fn begin_run(&self, request: Option<&RunRequest>) -> Result<RunGuard<'_>, String> {
         let mut active = self.inner.active.lock().unwrap();
         if active.is_some() {
             return Err("Agent is already processing.".into());
@@ -527,28 +572,18 @@ impl Agent {
         if cancel.is_cancelled() {
             return Err("Aborted".into());
         }
-        *active = Some(ActiveRun {
-            cancel: cancel.clone(),
-        });
+        let guard = RunGuard {
+            agent: self,
+            run: Arc::new(ActiveRun { cancel }),
+        };
+        *active = Some(guard.run.clone());
         self.inner.idle.send_replace(false);
         drop(active);
         let mut s = self.inner.state.lock().unwrap();
         s.is_streaming = true;
         s.streaming_message = None;
         s.error_message = None;
-        Ok(cancel)
-    }
-
-    fn finish_run(&self) {
-        {
-            let mut s = self.inner.state.lock().unwrap();
-            s.is_streaming = false;
-            s.streaming_message = None;
-            s.pending_tool_calls.clear();
-        }
-        let mut active = self.inner.active.lock().unwrap();
-        *active = None;
-        self.inner.idle.send_replace(true);
+        Ok(guard)
     }
 
     fn sink(&self) -> EventSink {
@@ -566,16 +601,17 @@ impl Agent {
         skip_initial_steering_poll: bool,
         request: Option<&RunRequest>,
     ) -> Result<(), String> {
-        let cancel = self.begin_run(request)?;
+        let guard = self.begin_run(request)?;
+        let cancel = guard.run.cancel.clone();
         let (config, stream_fn) = self.loop_config(skip_initial_steering_poll, request);
         let context = self.snapshot();
         run_agent_loop(messages, context, config, self.sink(), cancel, stream_fn).await;
-        self.finish_run();
         Ok(())
     }
 
     async fn run_continuation(&self, request: Option<&RunRequest>) -> Result<(), String> {
-        let cancel = self.begin_run(request)?;
+        let guard = self.begin_run(request)?;
+        let cancel = guard.run.cancel.clone();
         let (config, stream_fn) = self.loop_config(false, request);
         let context = self.snapshot();
         let result =
@@ -584,7 +620,6 @@ impl Agent {
             // The original reports a failed run as an error assistant message.
             self.handle_run_failure(e, cancel.is_cancelled());
         }
-        self.finish_run();
         Ok(())
     }
 
@@ -673,7 +708,13 @@ fn process_event(inner: &Inner, event: &AgentEvent) {
         .map(|(_, l)| l.clone())
         .collect();
     for l in listeners {
-        l(event);
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| l(event))).is_err() {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "Agent事件监听器发生异常，已继续通知其他监听器"
+            );
+        }
     }
 }
 

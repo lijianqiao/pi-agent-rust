@@ -333,9 +333,12 @@ impl AgentSession {
             timestamp: chrono::Utc::now().timestamp_millis(),
             exclude_from_context: exclude_from_context.then_some(true),
         };
+        // 与运行收尾的 take 在同一锁下判断，避免已冲刷后才写入待发队列。
+        let mut pending = self.run.pending_bash.lock().unwrap();
         if self.agent.is_streaming() {
-            self.run.pending_bash.lock().unwrap().push(msg);
+            pending.push(msg);
         } else {
+            drop(pending);
             self.append_bash(msg);
         }
     }

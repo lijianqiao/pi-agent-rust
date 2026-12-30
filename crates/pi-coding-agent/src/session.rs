@@ -435,7 +435,7 @@ impl AgentSession {
             ..Default::default()
         });
         let compactor = Arc::new(AutoCompactor {
-            agent: agent.clone(),
+            agent: agent.downgrade(),
             session_manager: session_manager.clone(),
             registry: o.registry.clone(),
             settings: o.settings.clone(),

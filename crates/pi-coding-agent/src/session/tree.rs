@@ -7,7 +7,6 @@ use crate::compaction::{
 };
 use crate::session_manager::{EntryKind, SessionEntry};
 use pi_agent::types::AgentMessage;
-use pi_ai::CancellationToken;
 use serde_json::json;
 
 /// Options for [`AgentSession::navigate_tree`].
@@ -84,9 +83,8 @@ impl AgentSession {
         let mut summary: Option<(String, serde_json::Value, Option<pi_ai::Usage>)> = None;
         if opts.summarize && !entries.is_empty() {
             let model = self.model().ok_or("No model available for summarization")?;
-            let cancel = CancellationToken::new();
-            *self.run.compaction_cancel.lock().unwrap() = Some(cancel.clone());
-            self.run.compacting.store(true, Ordering::SeqCst);
+            let cancel = self.run.shutdown.child_token();
+            let guard = self.run.register_compaction(&cancel)?;
             let r = async {
                 let req = self.summarization_request(&model, cancel.clone()).await?;
                 let reserve = self.settings.read().branch_summary_reserve_tokens();
@@ -106,10 +104,10 @@ impl AgentSession {
                 )
             }
             .await;
-            *self.run.compaction_cancel.lock().unwrap() = None;
-            self.run.compacting.store(false, Ordering::SeqCst);
+            let aborted = cancel.is_cancelled();
+            drop(guard);
             let r = r?;
-            if r.aborted || cancel.is_cancelled() {
+            if r.aborted || aborted {
                 return Ok(NavigateTreeResult {
                     cancelled: true,
                     aborted: true,

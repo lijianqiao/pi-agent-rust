@@ -133,8 +133,6 @@ impl SessionRuntime {
             new.agent.follow_up(msg);
         }
         self.install(template, new);
-        // 空闲旧 Agent 不再处理请求，断开其钩子和自动压缩器对自身的引用。
-        old.agent.set_hooks(Arc::new(pi_agent::types::NoHooks));
         Ok(())
     }
 

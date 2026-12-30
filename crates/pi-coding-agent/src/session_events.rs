@@ -109,7 +109,13 @@ impl SessionEventBus {
             .map(|(_, l)| l.clone())
             .collect();
         for l in ls {
-            l(&event);
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| l(&event))).is_err() {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "会话事件监听器发生异常，已继续通知其他监听器"
+                );
+            }
         }
     }
 }
