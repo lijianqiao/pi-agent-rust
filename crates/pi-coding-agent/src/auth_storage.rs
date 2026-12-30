@@ -112,6 +112,8 @@ pub(crate) struct RefreshGuard {
 }
 
 const STALE: Duration = Duration::from_secs(30);
+const READ_BUSY_MAX_WAIT: Duration = Duration::from_secs(2);
+const READ_BUSY_POLL_INTERVAL: Duration = Duration::from_millis(15);
 
 #[derive(Serialize, Deserialize)]
 struct LockOwner {
@@ -146,15 +148,114 @@ fn lock_path(real: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+#[cfg(windows)]
+const WIN_ERROR_ACCESS_DENIED: i32 = 5;
+#[cfg(windows)]
+const WIN_ERROR_SHARING_VIOLATION: i32 = 32;
+#[cfg(windows)]
+const WIN_ERROR_DIR_NOT_EMPTY: i32 = 145;
+#[cfg(windows)]
+const WIN_LOCK_CLEANUP_RETRIES: usize = 50;
+#[cfg(windows)]
+const WIN_LOCK_CLEANUP_DELAY: Duration = Duration::from_millis(10);
+
+#[cfg(windows)]
+fn dir_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    if !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    let file = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(0x7)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
+    let info = winapi_util::file::information(&file).ok()?;
+    Some((info.volume_serial_number(), info.file_index()))
+}
+
+fn remove_owner_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        for attempt in 0..=10 {
+            match std::fs::remove_file(path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(WIN_ERROR_SHARING_VIOLATION | WIN_ERROR_ACCESS_DENIED)
+                    ) && attempt < 10 =>
+                {
+                    std::thread::sleep(WIN_LOCK_CLEANUP_DELAY);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+    #[cfg(not(windows))]
+    {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn remove_lock_dir(dir: &Path, expected_id: Option<(u64, u64)>) -> bool {
+    for attempt in 0..=WIN_LOCK_CLEANUP_RETRIES {
+        match std::fs::remove_dir(dir) {
+            Ok(()) => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(
+                        WIN_ERROR_DIR_NOT_EMPTY
+                            | WIN_ERROR_SHARING_VIOLATION
+                            | WIN_ERROR_ACCESS_DENIED
+                    )
+                ) && attempt < WIN_LOCK_CLEANUP_RETRIES =>
+            {
+                // 仅在目录仍为本次持有的同一实目录时等待 delete-pending 结束，绝不误删他方重建的锁目录。
+                if let Some(expected) = expected_id {
+                    if dir_identity(dir) != Some(expected) {
+                        return false;
+                    }
+                } else if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+                    return false;
+                }
+                std::thread::sleep(WIN_LOCK_CLEANUP_DELAY);
+            }
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 struct DirLock {
     dir: PathBuf,
+    #[cfg(windows)]
+    dir_id: Option<(u64, u64)>,
     owner: Option<std::fs::File>,
 }
 
 impl DirLock {
     fn create(dir: PathBuf) -> anyhow::Result<Self> {
         use std::io::Write;
-        let mut guard = Self { dir, owner: None };
+        #[cfg(windows)]
+        let dir_id = dir_identity(&dir);
+        let mut guard = Self {
+            dir,
+            #[cfg(windows)]
+            dir_id,
+            owner: None,
+        };
         // 元数据完整且租约生效后才发布。空目录和旧版锁绝不自动抢占。
         let mut temp = tempfile::NamedTempFile::new_in(&guard.dir)?;
         let owner = LockOwner {
@@ -177,10 +278,17 @@ impl DirLock {
 impl Drop for DirLock {
     fn drop(&mut self) {
         if let Some(file) = self.owner.take() {
-            let _ = std::fs::remove_file(self.dir.join("owner.json"));
+            let _ = remove_owner_file(&self.dir.join("owner.json"));
             drop(file);
         }
-        let _ = std::fs::remove_dir(&self.dir);
+        #[cfg(windows)]
+        {
+            let _ = remove_lock_dir(&self.dir, self.dir_id);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::fs::remove_dir(&self.dir);
+        }
     }
 }
 
@@ -189,6 +297,8 @@ fn recover_abandoned_lock(dir: &Path) -> bool {
     if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return false;
     }
+    #[cfg(windows)]
+    let expected_dir_id = dir_identity(dir);
     let path = dir.join("owner.json");
     if !path
         .symlink_metadata()
@@ -221,17 +331,26 @@ fn recover_abandoned_lock(dir: &Path) -> bool {
     if !same_file::Handle::from_path(&path).is_ok_and(|current| identity == current) {
         return false;
     }
-    if std::fs::remove_file(&path).is_err() {
+    if remove_owner_file(&path).is_err() {
         return false;
     }
     drop(identity);
-    std::fs::remove_dir(dir).is_ok()
+    #[cfg(windows)]
+    {
+        remove_lock_dir(dir, expected_dir_id)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::remove_dir(dir).is_ok()
+    }
 }
 
 fn acquire_lock(path: &Path) -> anyhow::Result<DirLock> {
     let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let lock = lock_path(&real);
     let deadline = std::time::Instant::now() + STALE;
+    #[cfg(windows)]
+    let mut delete_pending_retries = 0usize;
     loop {
         match std::fs::create_dir(&lock) {
             Ok(()) => return DirLock::create(lock),
@@ -243,6 +362,17 @@ fn acquire_lock(path: &Path) -> anyhow::Result<DirLock> {
                     continue;
                 }
                 std::thread::sleep(Duration::from_millis(20));
+            }
+            #[cfg(windows)]
+            Err(e)
+                if e.raw_os_error() == Some(WIN_ERROR_ACCESS_DENIED)
+                    && delete_pending_retries < 25
+                    && lock.parent().is_some_and(|p| std::fs::metadata(p).is_ok()) =>
+            {
+                // Windows NTFS 上并发 remove_dir 刚释放锁目录时，CreateDirectoryW 会短暂返回
+                // STATUS_DELETE_PENDING（映射为 ERROR_ACCESS_DENIED）；短有界重试避免误报权限错误。
+                delete_pending_retries += 1;
+                std::thread::sleep(WIN_LOCK_CLEANUP_DELAY);
             }
             Err(e) => return Err(e.into()),
         }
@@ -328,8 +458,28 @@ impl AuthStorage {
                 };
                 let lock = lock_path(&real);
                 // 写方以同目录原子替换发布，多个读者无需互斥。
-                if lock.try_exists()? && !recover_abandoned_lock(&lock) {
-                    return Err(StorageError::Busy);
+                match std::fs::symlink_metadata(&lock) {
+                    Ok(_) => {
+                        if !recover_abandoned_lock(&lock) {
+                            return Err(StorageError::Busy);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    #[cfg(windows)]
+                    Err(e)
+                        if matches!(
+                            e.raw_os_error(),
+                            Some(WIN_ERROR_ACCESS_DENIED | WIN_ERROR_SHARING_VIOLATION)
+                        ) =>
+                    {
+                        // Windows 并发释放 auth.json.lock 瞬间可能处于 delete-pending（映射为
+                        // ERROR_ACCESS_DENIED）；只要父目录可读即归类为瞬态忙，交由异步读重试。
+                        if lock.parent().is_some_and(|p| std::fs::metadata(p).is_ok()) {
+                            return Err(StorageError::Busy);
+                        }
+                        return Err(StorageError::Permission);
+                    }
+                    Err(e) => return Err(e.into()),
                 }
                 match std::fs::read_to_string(path) {
                     Ok(text) => text,
@@ -338,6 +488,10 @@ impl AuthStorage {
                             && path.symlink_metadata().is_err() =>
                     {
                         return Ok(AuthSnapshot(Data::new()))
+                    }
+                    #[cfg(windows)]
+                    Err(e) if e.raw_os_error() == Some(WIN_ERROR_SHARING_VIOLATION) => {
+                        return Err(StorageError::Busy);
                     }
                     Err(e) => return Err(e.into()),
                 }
@@ -356,9 +510,49 @@ impl AuthStorage {
     }
 
     pub(crate) async fn read_async(&self, provider: &str) -> anyhow::Result<Option<Credential>> {
-        let storage = self.clone();
-        let provider = provider.to_owned();
-        Ok(tokio::task::spawn_blocking(move || storage.try_read_raw(&provider)).await??)
+        self.read_async_with_budget(
+            provider,
+            READ_BUSY_MAX_WAIT,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// 异步读取凭据：仅对瞬时 `StorageError::Busy` 做有界退避重试（总预算不超过 2 秒），
+    /// 同步 UI `snapshot()` 快速路径仍保持遇锁立即返回 `Busy`，非锁错误立即向上传播。
+    pub(crate) async fn read_async_with_budget(
+        &self,
+        provider: &str,
+        max_wait: Duration,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<Option<Credential>> {
+        let budget = max_wait.min(READ_BUSY_MAX_WAIT);
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            if cancel.is_cancelled() {
+                anyhow::bail!("凭据读取已取消");
+            }
+            let storage = self.clone();
+            let provider_owned = provider.to_owned();
+            let res =
+                tokio::task::spawn_blocking(move || storage.try_read_raw(&provider_owned)).await?;
+            match res {
+                Ok(cred) => return Ok(cred),
+                Err(StorageError::Busy) => {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return Err(StorageError::Busy.into());
+                    }
+                    let wait = (deadline - now).min(READ_BUSY_POLL_INTERVAL);
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => anyhow::bail!("凭据读取已取消"),
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                }
+                Err(other) => return Err(other.into()),
+            }
+        }
     }
 
     /// 使用系统文件锁，进程退出时自动释放。网络请求期间不持有 auth.json 写锁。
@@ -735,5 +929,108 @@ if ($env:PI_INIT -eq '1') {
         s.delete("anthropic").unwrap();
         assert!(!s.has("anthropic"));
         assert!(!p.with_extension("json.lock").exists());
+    }
+
+    #[tokio::test]
+    async fn s01_read_async_retries_transient_busy_without_changing_sync_snapshot() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("auth.json");
+        let storage = AuthStorage::create(Some(path.clone()));
+        storage.set("test", Credential::api_key("initial")).unwrap();
+
+        // 1) 写锁短暂占用 60ms 后写入新值并释放：异步读取等待后读到新值，同步 snapshot 仍立即报 Busy
+        let lock = acquire_lock(&path).unwrap();
+        assert!(matches!(storage.snapshot(), Err(StorageError::Busy)));
+        let path_writer = path.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            write_private(
+                &path_writer,
+                &serde_json::to_string_pretty(
+                    &serde_json::json!({"test": Credential::api_key("updated")}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            drop(lock);
+        });
+        let got = storage.read_async("test").await.unwrap();
+        writer.join().unwrap();
+        assert_eq!(got, Some(Credential::api_key("updated")));
+
+        // 2) 未知残留锁（无 owner.json）：超过调用方预算返回 Busy，不按年龄抢锁
+        let lock_dir = lock_path(&path.canonicalize().unwrap());
+        std::fs::create_dir(&lock_dir).unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let err = storage
+            .read_async_with_budget("test", Duration::from_millis(60), &cancel)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<StorageError>(),
+            Some(StorageError::Busy)
+        ));
+        assert!(lock_dir.exists());
+
+        // 3) 等待 Busy 期间收到取消信号立即返回，不等满 2 秒预算
+        let cancel2 = tokio_util::sync::CancellationToken::new();
+        let c_trigger = cancel2.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            c_trigger.cancel();
+        });
+        let start = tokio::time::Instant::now();
+        let err = storage
+            .read_async_with_budget("test", Duration::from_secs(2), &cancel2)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("取消"), "{err}");
+        assert!(start.elapsed() < Duration::from_millis(500));
+        std::fs::remove_dir(&lock_dir).unwrap();
+
+        // 4) 非锁错误（JSON 损坏）立即返回，不等待重试预算
+        std::fs::write(&path, "{").unwrap();
+        let start = tokio::time::Instant::now();
+        let err = storage
+            .read_async_with_budget("test", Duration::from_secs(2), &cancel)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<StorageError>(),
+            Some(StorageError::Invalid)
+        ));
+        assert!(start.elapsed() < Duration::from_millis(200));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn s01_dir_lock_release_cleans_up_even_when_owner_delete_is_delayed() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        // 复现 Windows AV/筛选驱动短暂持有 owner.json 读句柄导致 delete-pending 的场景：
+        // 若 DirLock::drop 不等待瞬时 ERROR_DIR_NOT_EMPTY，会遗留空 auth.json.lock 导致后续永久 Busy。
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("auth.json");
+        let storage = AuthStorage::create(Some(path.clone()));
+        let lock = acquire_lock(&path).unwrap();
+        let lock_dir = lock_path(&path);
+        let owner_path = lock_dir.join("owner.json");
+        let scanner_handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x7)
+            .open(&owner_path)
+            .unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            drop(scanner_handle);
+        });
+        drop(lock);
+        releaser.join().unwrap();
+        assert!(
+            !lock_dir.exists(),
+            "lock dir leaked after delayed owner.json unlink"
+        );
+        // 后续写入无需等待，应立即成功。
+        storage.set("test", Credential::api_key("ok")).unwrap();
     }
 }

@@ -794,15 +794,17 @@ mod tests {
             ("\u{feff}bar\r\nfoo\r\nbaz", "\u{feff}bar\r\nbaz"),
         ] {
             std::fs::write(&f, input).unwrap();
-            patch(dir.path(), "*** Update File: a\n@@\n-foo")
+            let res = patch(dir.path(), "*** Update File: a\n@@\n-foo")
                 .await
                 .unwrap();
+            assert!(!res.is_error, "patch returned tool error: {res:?}");
             assert_eq!(std::fs::read_to_string(&f).unwrap(), expected);
         }
         std::fs::write(&f, "foobar\nfoo").unwrap();
-        patch(dir.path(), "*** Update File: a\n@@\n-foo\n+new")
+        let res = patch(dir.path(), "*** Update File: a\n@@\n-foo\n+new")
             .await
             .unwrap();
+        assert!(!res.is_error, "patch returned tool error: {res:?}");
         assert_eq!(std::fs::read_to_string(f).unwrap(), "foobar\nnew");
     }
 

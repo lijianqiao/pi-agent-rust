@@ -519,6 +519,39 @@ mod tests {
         assert!(a.read_raw("test").is_none());
     }
 
+    #[tokio::test]
+    async fn s01_refresh_tolerates_transient_auth_write_lock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("auth.json");
+        let storage = AuthStorage::create(Some(path.clone()));
+        let credential = |expires| Credential::OAuth {
+            refresh: "dummy".into(),
+            access: "dummy".into(),
+            expires,
+            extra: Default::default(),
+        };
+        storage.set("test", credential(0)).unwrap();
+
+        // 在并发写者持有 auth.json.lock 更新其他提供商的短暂窗口内启动 refresh_with
+        let lock_dir = path.canonicalize().unwrap().with_extension("json.lock");
+        std::fs::create_dir(&lock_dir).unwrap();
+        let lock_holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            let _ = std::fs::remove_dir(&lock_dir);
+        });
+        let count = AtomicUsize::new(0);
+        refresh_with(&storage, "test", |_| async {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(credential(i64::MAX))
+        })
+        .await
+        .unwrap();
+        lock_holder.join().unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(storage.read_raw("test"), Some(credential(i64::MAX)));
+    }
+
     #[test]
     fn invalid_prefilled_link_is_omitted_without_losing_manual_login() {
         let mut data = json!({"user_code":"ABCD", "verification_uri":"https://example.org/pair", "expires_in":60});
