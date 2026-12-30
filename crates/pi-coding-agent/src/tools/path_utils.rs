@@ -154,6 +154,31 @@ pub fn read_candidates(file_path: &str, cwd: &Path) -> Vec<PathCandidate> {
 }
 
 /// The first candidate naming a local entry (by `symlink_metadata`), else the path as written.
+/// 打开前拒绝特殊文件，打开后再检查句柄，防止路径在检查后被换成管道。
+pub(super) fn open_read_file(
+    candidates: &[PathCandidate],
+) -> std::io::Result<(PathCandidate, std::fs::File)> {
+    let candidate = find_file(candidates)?;
+    let path = &candidate.absolute_path;
+    let unsupported =
+        || std::io::Error::new(std::io::ErrorKind::InvalidInput, "read 只支持普通文件");
+    if !path.metadata()?.is_file() {
+        return Err(unsupported());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(unsupported());
+    }
+    Ok((candidate, file))
+}
+
 /// Returns the candidate, or an error for a failure other than absence.
 pub fn find_file(candidates: &[PathCandidate]) -> Result<PathCandidate, std::io::Error> {
     let written = candidates[0].clone();

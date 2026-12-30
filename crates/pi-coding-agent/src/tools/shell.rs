@@ -60,7 +60,10 @@ pub fn get_shell_config(custom_shell_path: Option<&str>) -> anyhow::Result<Shell
 
 /// Process environment with `~/.pi/agent/bin` prepended to PATH.
 pub fn get_shell_env() -> HashMap<String, String> {
-    let mut env: HashMap<String, String> = std::env::vars().collect();
+    // SpawnHook 使用字符串映射；不能无损转换的环境项整项跳过，避免替换字符造成键碰撞。
+    let mut env: HashMap<String, String> = std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
     let bin = crate::config::get_bin_dir().to_string_lossy().into_owned();
     let key = env
         .keys()

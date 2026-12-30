@@ -570,19 +570,21 @@ impl BatchDiagnosticsRunner {
             shell_path.as_deref(),
             Some(timeout),
             cancel,
-            |chunk| {
-                first.append(chunk);
-                output.append(chunk)
-            },
+            (&mut output, |chunk, _| first.append(chunk)),
         )
         .await;
         output.finish();
-        output.close_temp_file();
+        output.close_temp_file(cancel).await;
         let snapshot = output.snapshot(true);
         let log_path = match &snapshot.full_output_file {
             Some(OutputFileResult::Saved(p)) => Some(p.clone()),
             _ => None,
         };
+        let partial = snapshot
+            .full_output_file
+            .as_ref()
+            .filter(|f| matches!(f, OutputFileResult::Partial(_)))
+            .and_then(OutputFileResult::error);
         let record_tracker = self.settings.read().experimental_verification_tracker();
         self.last_diagnosed_generation
             .store(generation, Ordering::SeqCst);
@@ -655,6 +657,8 @@ impl BatchDiagnosticsRunner {
                 let mut text = format!("[Batch diagnostics timed out after {secs}s: {cmd}]");
                 if let Some(p) = &log_path {
                     text.push_str(&format!("\nFull output: {}", p.display()));
+                } else if let Some(reason) = &partial {
+                    text.push_str(&format!("\n{reason}"));
                 }
                 Some(BatchDiagnosticsOutcome {
                     passed: false,
@@ -681,6 +685,8 @@ impl BatchDiagnosticsRunner {
                     format!("[Batch diagnostics failed (exit {code_str}): {cmd}]\n{excerpt}");
                 if let Some(p) = &log_path {
                     text.push_str(&format!("\n[Full output: {}]", p.display()));
+                } else if let Some(reason) = &partial {
+                    text.push_str(&format!("\n{reason}"));
                 }
                 Some(BatchDiagnosticsOutcome {
                     passed: false,

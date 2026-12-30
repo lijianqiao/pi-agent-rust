@@ -9,11 +9,29 @@ use super::truncate::{
 };
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use tokio_util::sync::CancellationToken;
+
+mod log;
+use log::{LogWriter, MAX_LOG_BYTES};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum OutputFileResult {
     Saved(PathBuf),
+    Partial(PathBuf),
     Failed(String),
+}
+
+impl OutputFileResult {
+    pub(crate) fn error(&self) -> Option<String> {
+        match self {
+            Self::Saved(_) => None,
+            Self::Partial(path) => Some(format!(
+                "超过日志上限，仅保存前 128 MiB：{}",
+                path.display()
+            )),
+            Self::Failed(e) => Some(e.clone()),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -39,7 +57,9 @@ pub struct OutputAccumulator {
     current_line_bytes: usize,
     has_open_line: bool,
     finished: bool,
-    temp_file: Option<(Option<std::fs::File>, OutputFileResult)>,
+    temp_file: Option<OutputFileResult>,
+    writer: Option<LogWriter>,
+    log_limit: usize,
 }
 
 /// Create a private temp file path `<tmp>/<prefix>-<16 hex>.<ext>`.
@@ -133,6 +153,8 @@ impl OutputAccumulator {
             has_open_line: false,
             finished: false,
             temp_file: None,
+            writer: None,
+            log_limit: MAX_LOG_BYTES,
         }
     }
 
@@ -159,7 +181,12 @@ impl OutputAccumulator {
         }
     }
 
-    pub fn append(&mut self, data: &[u8]) {
+    pub async fn append(
+        &mut self,
+        data: &[u8],
+        cancel: &CancellationToken,
+        deadline: Option<tokio::time::Instant>,
+    ) {
         assert!(
             !self.finished,
             "Cannot append to a finished output accumulator"
@@ -167,16 +194,22 @@ impl OutputAccumulator {
         self.total_raw_bytes += data.len();
         let text = self.decode(data, false);
         self.append_decoded(&text);
-        if self.temp_file.is_some() || self.should_use_temp_file() {
+        let remaining = self
+            .log_limit
+            .saturating_sub(self.total_raw_bytes - data.len());
+        let chunk = &data[..remaining.min(data.len())];
+        if self.writer.is_some() || self.should_use_temp_file() {
             self.ensure_temp_file();
-            if let Some((Some(f), OutputFileResult::Saved(path))) = &mut self.temp_file {
-                if let Err(e) = f.write_all(data) {
-                    let _ = std::fs::remove_file(path);
-                    self.temp_file = Some((None, OutputFileResult::Failed(e.to_string())));
+            if !chunk.is_empty() {
+                if let Some(writer) = &mut self.writer {
+                    if let Err(e) = writer.append(chunk, cancel, deadline).await {
+                        self.temp_file = Some(OutputFileResult::Failed(e));
+                        self.writer = None;
+                    }
                 }
             }
-        } else if !data.is_empty() {
-            self.raw_chunks.push(data.to_vec());
+        } else if !chunk.is_empty() {
+            self.raw_chunks.push(chunk.to_vec());
         }
     }
 
@@ -230,13 +263,17 @@ impl OutputAccumulator {
         OutputSnapshot {
             content: truncation.content.clone(),
             truncation,
-            full_output_file: self.temp_file.as_ref().map(|(_, r)| r.clone()),
+            full_output_file: self.temp_file.clone(),
         }
     }
 
-    pub fn close_temp_file(&mut self) {
-        if let Some((Some(f), _)) = &mut self.temp_file {
-            let _ = f.flush();
+    pub async fn close_temp_file(&mut self, cancel: &CancellationToken) {
+        if let Some(writer) = self.writer.take() {
+            self.temp_file = Some(
+                writer
+                    .finish(cancel, self.total_raw_bytes > self.log_limit)
+                    .await,
+            );
         }
     }
 
@@ -246,12 +283,12 @@ impl OutputAccumulator {
 
     /// Full output up to `max_bytes` (head + tail with an omission marker beyond that).
     pub fn read_full_output(&self, max_bytes: usize) -> (String, bool) {
-        let result = match self.temp_file.as_ref().map(|(_, r)| r) {
+        let result = match self.temp_file.as_ref() {
             None => read_window(std::io::Cursor::new(self.raw_chunks.concat()), max_bytes).ok(),
             Some(OutputFileResult::Saved(path)) => std::fs::File::open(path)
                 .and_then(|file| read_window(file, max_bytes))
                 .ok(),
-            Some(OutputFileResult::Failed(_)) => None,
+            Some(OutputFileResult::Failed(_) | OutputFileResult::Partial(_)) => None,
         };
         result.unwrap_or_else(|| {
             let text = self.retained_text();
@@ -333,27 +370,13 @@ impl OutputAccumulator {
     }
 
     fn ensure_temp_file(&mut self) {
-        if self.temp_file.is_some() {
+        if self.temp_file.is_some() || self.writer.is_some() {
             return;
         }
         let path = create_output_file_path(&self.temp_prefix, ".log");
-        match open_private(&path) {
-            Ok(mut f) => {
-                let mut result = OutputFileResult::Saved(path.clone());
-                for c in &self.raw_chunks {
-                    if let Err(e) = f.write_all(c) {
-                        result = OutputFileResult::Failed(e.to_string());
-                        let _ = std::fs::remove_file(&path);
-                        break;
-                    }
-                }
-                self.raw_chunks.clear();
-                self.temp_file = Some((Some(f), result));
-            }
-            Err(e) => {
-                // keep a dummy handle-less state
-                self.temp_file = Some((None, OutputFileResult::Failed(e.to_string())));
-            }
+        match LogWriter::start(path, std::mem::take(&mut self.raw_chunks)) {
+            Ok(writer) => self.writer = Some(writer),
+            Err(e) => self.temp_file = Some(OutputFileResult::Failed(e.to_string())),
         }
     }
 }
@@ -362,16 +385,110 @@ impl OutputAccumulator {
 mod tests {
     use super::*;
 
-    #[test]
-    fn failed_append_never_reports_saved() {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn batch_34_slow_output_does_not_starve_timer() {
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+        use std::time::{Duration, Instant};
+        let (writer, reader) = UnixStream::pair().unwrap();
+        let rescue = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            drop(reader);
+        });
+        let mut a = OutputAccumulator::new("pi-test");
+        a.writer = Some(
+            LogWriter::with_opener(PathBuf::new(), vec![], move |_| {
+                Ok(std::fs::File::from(OwnedFd::from(writer)))
+            })
+            .unwrap(),
+        );
+        let started = Instant::now();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(60);
+        let cancel = CancellationToken::new();
+        for _ in 0..256 {
+            a.append(&[b'x'; 8192], &cancel, Some(deadline)).await;
+            if a.temp_file.is_some() {
+                break;
+            }
+        }
+        assert!(matches!(a.temp_file,Some(OutputFileResult::Failed(ref e)) if e.contains("超时")));
+        let elapsed = started.elapsed();
+        tokio::task::spawn_blocking(|| rescue.join().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "定时器被阻塞 {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_34_log_cancels_full_queue_and_bounds_final_ack() {
+        use tokio::time::{timeout, Duration, Instant};
+        for fill in [false, true] {
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let mut a = OutputAccumulator::new("pi-test");
+            a.writer = Some(
+                LogWriter::with_opener(PathBuf::new(), vec![], move |_| {
+                    let _ = wait.recv_timeout(Duration::from_secs(1));
+                    Err(std::io::Error::other("模拟慢磁盘"))
+                })
+                .unwrap(),
+            );
+            let cancel = CancellationToken::new();
+            let deadline = (!fill).then(|| Instant::now() + Duration::from_millis(60));
+            let writing = async {
+                for _ in 0..if fill { 33 } else { 1 } {
+                    a.append(b"test", &cancel, deadline).await;
+                }
+                a.finish();
+                a.close_temp_file(&cancel).await;
+            };
+            if fill {
+                let token = cancel.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    token.cancel();
+                });
+            }
+            let result = timeout(Duration::from_millis(400), writing).await;
+            drop(release);
+            result.expect("等待日志不应超过命令截止时间或忽略取消");
+            assert!(
+                matches!(a.temp_file, Some(OutputFileResult::Failed(ref e)) if e.contains(if fill {"取消"} else {"超时"}))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_34_quota_marks_partial_log_and_keeps_display_tail() {
+        let mut a = OutputAccumulator::with_limits("pi-test", 10, 4);
+        a.log_limit = 8;
+        let cancel = CancellationToken::new();
+        for chunk in [b"abc", b"def", b"ghi", b"jkl"] {
+            a.append(chunk, &cancel, None).await;
+        }
+        a.finish();
+        a.close_temp_file(&cancel).await;
+        let snapshot = a.snapshot(true);
+        let Some(OutputFileResult::Partial(path)) = snapshot.full_output_file else {
+            panic!()
+        };
+        assert_eq!(std::fs::read(&path).unwrap(), b"abcdefgh");
+        assert_eq!(snapshot.content, "ijkl");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_append_never_reports_saved() {
         let mut a = OutputAccumulator::new("pi-test");
         let file = tempfile::NamedTempFile::new().unwrap();
-        a.temp_file = Some((
-            Some(std::fs::File::open(file.path()).unwrap()),
-            OutputFileResult::Saved(file.path().into()),
-        ));
-        a.append(b"test");
+        let readonly = std::fs::File::open(file.path()).unwrap();
+        a.writer =
+            Some(LogWriter::with_opener(PathBuf::new(), vec![], move |_| Ok(readonly)).unwrap());
+        a.append(b"test", &CancellationToken::new(), None).await;
         a.finish();
+        a.close_temp_file(&CancellationToken::new()).await;
         assert!(matches!(
             a.snapshot(true).full_output_file,
             Some(OutputFileResult::Failed(_))
@@ -382,7 +499,7 @@ mod tests {
     fn full_output_counts_only_retained_utf8_bytes() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut a = OutputAccumulator::new("pi-test");
-        a.temp_file = Some((None, OutputFileResult::Saved(file.path().into())));
+        a.temp_file = Some(OutputFileResult::Saved(file.path().into()));
         std::fs::write(file.path(), "ab中123😀cd").unwrap();
         assert_eq!(
             a.read_full_output(7),
@@ -400,16 +517,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn sparse_output_is_bounded_and_missing_file_uses_tail() {
+    #[tokio::test]
+    async fn sparse_output_is_bounded_and_missing_file_uses_tail() {
         let file = tempfile::NamedTempFile::new().unwrap();
         file.as_file().set_len(128 * 1024 * 1024).unwrap();
         let (out, truncated) = read_window(file.as_file(), 5).unwrap();
         assert!(truncated && out.contains("134217723 bytes omitted"));
         let mut a = OutputAccumulator::new("pi-test");
-        a.append(b"retained");
+        a.append(b"retained", &CancellationToken::new(), None).await;
         a.finish();
-        a.temp_file = Some((None, OutputFileResult::Saved(file.path().into())));
+        a.temp_file = Some(OutputFileResult::Saved(file.path().into()));
         file.close().unwrap();
         assert_eq!(
             a.read_full_output(4),
@@ -417,11 +534,12 @@ mod tests {
         );
     }
 
-    #[test]
-    fn small_output_not_truncated() {
+    #[tokio::test]
+    async fn small_output_not_truncated() {
         let mut a = OutputAccumulator::new("pi-test");
-        a.append(b"hello\nwor");
-        a.append(b"ld\n");
+        a.append(b"hello\nwor", &CancellationToken::new(), None)
+            .await;
+        a.append(b"ld\n", &CancellationToken::new(), None).await;
         a.finish();
         let s = a.snapshot(true);
         assert_eq!(s.content, "hello\nworld\n");
@@ -430,30 +548,35 @@ mod tests {
         assert!(s.full_output_file.is_none());
     }
 
-    #[test]
-    fn large_output_spills_to_file() {
+    #[tokio::test]
+    async fn large_output_spills_to_file() {
         let mut a = OutputAccumulator::with_limits("pi-test", 3, 1000);
         for i in 0..10 {
-            a.append(format!("line{i}\n").as_bytes());
+            a.append(
+                format!("line{i}\n").as_bytes(),
+                &CancellationToken::new(),
+                None,
+            )
+            .await;
         }
         a.finish();
+        a.close_temp_file(&CancellationToken::new()).await;
         let s = a.snapshot(true);
         assert!(s.truncation.truncated);
         assert_eq!(s.content, "line7\nline8\nline9");
         let Some(OutputFileResult::Saved(p)) = s.full_output_file else {
             panic!()
         };
-        a.close_temp_file();
         assert!(std::fs::read_to_string(&p).unwrap().starts_with("line0\n"));
         std::fs::remove_file(p).unwrap();
     }
 
-    #[test]
-    fn split_utf8_sequences_decode() {
+    #[tokio::test]
+    async fn split_utf8_sequences_decode() {
         let mut a = OutputAccumulator::new("pi-test");
         let s = "é".as_bytes();
-        a.append(&s[..1]);
-        a.append(&s[1..]);
+        a.append(&s[..1], &CancellationToken::new(), None).await;
+        a.append(&s[1..], &CancellationToken::new(), None).await;
         a.finish();
         assert_eq!(a.snapshot(false).content, "é");
     }

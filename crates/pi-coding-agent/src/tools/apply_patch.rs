@@ -310,6 +310,20 @@ fn target_key(path: &Path) -> anyhow::Result<(PathBuf, PathBuf)> {
     anyhow::bail!("No existing ancestor for {}", path.display())
 }
 
+const MAX_SNAPSHOTS: usize = 128;
+const MAX_PREFLIGHT_BYTES: usize = 128 * 1024 * 1024;
+
+struct PatchBudget(usize);
+impl PatchBudget {
+    fn charge(&mut self, bytes: usize) -> anyhow::Result<()> {
+        self.0 = self
+            .0
+            .checked_sub(bytes)
+            .ok_or_else(|| anyhow::anyhow!("补丁预检超出 128 MiB 累计字节预算"))?;
+        Ok(())
+    }
+}
+
 enum StagedOp {
     Update {
         shown: String,
@@ -391,6 +405,14 @@ impl AgentTool for ApplyPatchTool {
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("apply_patch requires a string 'patch' argument"))?;
         let ops = parse_patch(patch)?;
+        let handles = ops
+            .iter()
+            .filter(|op| !matches!(op, PatchOp::Add { .. }))
+            .count();
+        anyhow::ensure!(
+            handles <= MAX_SNAPSHOTS,
+            "补丁预检超出 {MAX_SNAPSHOTS} 个快照句柄上限"
+        );
         let mut resolved_paths = Vec::with_capacity(ops.len());
         let mut seen = HashSet::new();
         let mut folded = HashSet::new();
@@ -419,20 +441,25 @@ impl AgentTool for ApplyPatchTool {
                 check_cancel()?;
 
                 // 第 1 阶段：全量预检（任一失败则 0 文件落盘）
+                let mut budget=PatchBudget(MAX_PREFLIGHT_BYTES);
                 let mut staged = Vec::with_capacity(ops.len());
                 for (op, abs) in ops.into_iter().zip(resolved_paths) {
                     check_cancel()?;
                     match op {
                         PatchOp::Update { path, hunks } => {
-                            let snapshot = Snapshot::open(&abs, false).map_err(|e| {
+                            let snapshot = Snapshot::open_bounded(&abs, false, budget.0).map_err(|e| {
                                 anyhow::anyhow!("Preflight failed for {path}: {e}")
                             })?;
+                            budget.charge(snapshot.bytes.len())?;
                             let raw = std::str::from_utf8(&snapshot.bytes).map_err(|_| {
                                 anyhow::anyhow!("Preflight failed for {path}: file is not UTF-8")
                             })?;
                             let (bom, content) = split_bom(raw);
-                            let updated=apply_hunks(content,&hunks,&path)?;
-                            let diff=generate_edit_diff(&path,&normalize_to_lf(content),&normalize_to_lf(&updated));
+                            let updated = apply_hunks(content, &hunks, &path)?;
+                            budget.charge(bom.len())?;
+                            budget.charge(updated.len())?;
+                            let diff = generate_edit_diff(&path, &normalize_to_lf(content), &normalize_to_lf(&updated));
+                            budget.charge(diff.diff.len())?;
                             let final_str=format!("{bom}{updated}");
                             staged.push(StagedOp::Update {
                                 shown: path,
@@ -446,6 +473,7 @@ impl AgentTool for ApplyPatchTool {
                                 matches!(abs.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
                                 "Preflight failed for {path}: file already exists"
                             );
+                            budget.charge(content.len())?;
                             staged.push(StagedOp::Add {
                                 shown: path,
                                 target: abs,
@@ -453,9 +481,10 @@ impl AgentTool for ApplyPatchTool {
                             });
                         }
                         PatchOp::Delete { path } => {
-                            let snapshot = Snapshot::for_delete(&abs).map_err(|e| {
+                            let snapshot = Snapshot::for_delete(&abs, budget.0).map_err(|e| {
                                 anyhow::anyhow!("Preflight failed for {path}: {e}")
                             })?;
+                            budget.charge(snapshot.bytes.len())?;
                             staged.push(StagedOp::Delete {
                                 shown: path,
                                 snapshot,
@@ -716,6 +745,37 @@ mod tests {
         let snapshot = Snapshot::open(&link, false).unwrap();
         assert!(snapshot.remove(&CancellationToken::new()).is_err());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+    }
+
+    #[tokio::test]
+    async fn batch_34_patch_handle_budget_fails_before_first_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut body = String::from("*** Add File: first\n+new");
+        for i in 0..129 {
+            std::fs::write(dir.path().join(format!("file{i}")), "ok").unwrap();
+            body.push_str(&format!("\n*** Delete File: file{i}"));
+        }
+        let err = patch(dir.path(), &body).await.unwrap_err();
+        assert!(err.to_string().contains("句柄"), "{err}");
+        assert!(!dir.path().join("first").exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 129);
+    }
+
+    #[tokio::test]
+    async fn batch_34_patch_input_budget_fails_before_first_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut body = String::from("*** Add File: first\n+new");
+        for i in 0..4 {
+            std::fs::File::create(dir.path().join(format!("file{i}")))
+                .unwrap()
+                .set_len(crate::input_limits::INPUT_BYTES as u64)
+                .unwrap();
+            body.push_str(&format!("\n*** Delete File: file{i}"));
+        }
+        let err = patch(dir.path(), &body).await.unwrap_err();
+        assert!(err.to_string().contains("预算"), "{err}");
+        assert!(!dir.path().join("first").exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 4);
     }
 
     #[tokio::test]

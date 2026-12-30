@@ -76,8 +76,11 @@ fn is_bmp(b: &[u8]) -> bool {
 pub fn detect_supported_image_mime_type_from_file(
     path: &std::path::Path,
 ) -> std::io::Result<Option<&'static str>> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path)?;
+    sniff_image(&mut std::fs::File::open(path)?)
+}
+
+pub(super) fn sniff_image(f: &mut std::fs::File) -> std::io::Result<Option<&'static str>> {
+    use std::io::{Read, Seek};
     let mut buf = vec![0u8; IMAGE_TYPE_SNIFF_BYTES];
     let mut n = 0;
     loop {
@@ -90,6 +93,7 @@ pub fn detect_supported_image_mime_type_from_file(
             break;
         }
     }
+    f.rewind()?;
     Ok(detect_supported_image_mime_type(&buf[..n]))
 }
 

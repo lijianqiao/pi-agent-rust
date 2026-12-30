@@ -95,7 +95,10 @@ pub async fn exec_shell(
     shell_path: Option<&str>,
     timeout_secs: Option<f64>,
     cancel: &CancellationToken,
-    mut on_data: impl FnMut(&[u8]),
+    (output, mut on_data): (
+        &mut OutputAccumulator,
+        impl FnMut(&[u8], &mut OutputAccumulator),
+    ),
 ) -> anyhow::Result<ExecOutcome> {
     let timeout_ms = match timeout_secs {
         None => None,
@@ -218,7 +221,10 @@ pub async fn exec_shell(
         };
         tokio::select! {
             chunk = rx.recv(), if streams_open => match chunk {
-                Some(c) => on_data(&c),
+                Some(c) => {
+                    output.append(&c, cancel, deadline).await;
+                    on_data(&c, output);
+                }
                 None => streams_open = false,
             },
             st = child.wait(), if status.is_none() => {
@@ -247,7 +253,8 @@ pub async fn exec_shell(
                 let Ok(Some(c)) = tokio::time::timeout_at(until, rx.recv()).await else {
                     break;
                 };
-                on_data(&c);
+                output.append(&c, cancel, Some(until)).await;
+                on_data(&c, output);
             }
             for r in &readers {
                 r.abort();
@@ -298,8 +305,8 @@ fn output_file_details(s: &OutputSnapshot, details: &mut serde_json::Map<String,
         Some(OutputFileResult::Saved(p)) => {
             details.insert("fullOutputPath".into(), json!(p.to_string_lossy()));
         }
-        Some(OutputFileResult::Failed(e)) => {
-            details.insert("fullOutputError".into(), json!(e));
+        Some(file) => {
+            details.insert("fullOutputError".into(), json!(file.error()));
         }
         None => {}
     }
@@ -319,6 +326,7 @@ fn format_output(s: &OutputSnapshot, last_line_bytes: usize, empty_text: &str) -
         output_file_details(s, &mut details);
         let full = match &s.full_output_file {
             Some(OutputFileResult::Failed(e)) => format!("Could not save the full output: {e}"),
+            Some(file @ OutputFileResult::Partial(_)) => file.error().unwrap_or_default(),
             Some(OutputFileResult::Saved(p)) => format!("Full output: {}", p.display()),
             None => "Full output: undefined".into(),
         };
@@ -454,26 +462,25 @@ impl AgentTool for BashTool {
             self.options.shell_path.as_deref(),
             timeout,
             &cancel,
-            |data| {
+            (&mut output, |data, output| {
                 if generation.is_some() {
                     first.append(data);
                 }
-                output.append(data);
                 dirty = true;
                 // Throttle: at most one partial update per BASH_UPDATE_THROTTLE_MS.
                 if last_update.elapsed() >= Duration::from_millis(BASH_UPDATE_THROTTLE_MS) {
                     last_update = Instant::now();
                     dirty = false;
-                    emit(&mut output);
+                    emit(output);
                 }
-            },
+            }),
         )
         .await;
         output.finish();
+        output.close_temp_file(&cancel).await;
         if dirty {
             emit(&mut output);
         }
-        output.close_temp_file();
         let snapshot = output.snapshot(true);
         let outcome = match outcome {
             Ok(outcome) => outcome,
@@ -551,9 +558,7 @@ impl AgentTool for BashTool {
                         Some(OutputFileResult::Saved(p)) => {
                             structured["full_output_path"] = json!(p.to_string_lossy())
                         }
-                        Some(OutputFileResult::Failed(e)) => {
-                            structured["full_output_error"] = json!(e)
-                        }
+                        Some(file) => structured["full_output_error"] = json!(file.error()),
                         None => {}
                     }
                 }
@@ -600,6 +605,40 @@ mod tests {
             pi_ai::Content::Text(t) => t.text.clone(),
             _ => panic!(),
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn batch_34_non_unicode_environment_does_not_break_bash() {
+        use std::os::unix::ffi::OsStrExt;
+        const MARKER: &str = "PI_TEST_NON_UNICODE_ENV";
+        if std::env::var_os(MARKER).is_none() {
+            // 在独立进程中设置环境，避免改动并行用例。
+            let status = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tools::bash::tests::batch_34_non_unicode_environment_does_not_break_bash",
+                ])
+                .env(MARKER, std::ffi::OsStr::from_bytes(b"raw-\xff"))
+                .env(std::ffi::OsStr::from_bytes(b"PI_TEST_\xfe"), "x")
+                .status()
+                .await
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let t = BashTool::new(dir.path(), Default::default());
+        let r = t
+            .execute(
+                "test",
+                json!({"command":"printf ok"}),
+                CancellationToken::new(),
+                noop(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(text(&r), "ok");
     }
 
     #[tokio::test]

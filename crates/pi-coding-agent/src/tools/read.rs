@@ -1,8 +1,8 @@
 //! `read` tool (port of `core/tools/read.ts`): text with head truncation and continuation
 //! hints, or supported images as attachments.
 
-use super::mime::detect_supported_image_mime_type_from_file;
-use super::path_utils::{find_file, read_candidates};
+use super::mime::sniff_image;
+use super::path_utils::{open_read_file, read_candidates};
 use super::truncate::{
     format_size, truncate_head, TruncatedBy, TruncationOptions, DEFAULT_MAX_BYTES,
     DEFAULT_MAX_LINES,
@@ -50,13 +50,13 @@ fn aborted() -> anyhow::Error {
 
 // Like Buffer.toString("utf-8"): invalid sequences become U+FFFD; a BOM is kept.
 fn read_window(
-    path: &std::path::Path,
+    file: std::fs::File,
     start: usize,
     limit: Option<f64>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<(super::truncate::TruncationResult, usize, usize, usize)> {
     use std::io::{BufRead, BufReader, Read};
-    let mut reader = BufReader::new(std::fs::File::open(path)?);
+    let mut reader = BufReader::new(file);
     let end = if let Some(l) = limit.filter(|l| *l < 0.0) {
         // 先计行再复用普通窗口，不分配整个文件和逐行索引。
         use std::io::Seek;
@@ -190,111 +190,122 @@ impl AgentTool for ReadTool {
             offset.into_iter().chain(limit).all(f64::is_finite),
             "Invalid range"
         );
-        let candidate = find_file(&read_candidates(&path, &self.cwd))?;
-        let abs = candidate.absolute_path.clone();
-
-        if let Some(mime) = detect_supported_image_mime_type_from_file(&abs)? {
-            // Images: base64 attachment. (Resizing is done by the image module when enabled.)
-            let bytes = tokio::task::spawn_blocking(move || {
-                crate::input_limits::read_bytes(
-                    std::fs::File::open(abs)?,
-                    crate::input_limits::INPUT_BYTES,
-                )
-            })
-            .await??;
-            let auto_resize = self.auto_resize;
-            let processed = tokio::task::spawn_blocking(move || {
-                crate::image::prepare(&bytes, mime, auto_resize)
-            })
-            .await?;
-            let mut details = json!({});
-            let content = match processed {
-                Err(msg) => vec![Content::text(format!("Read image file [{mime}]\n{msg}"))],
-                Ok(img) => {
-                    let mut note = format!("Read image file [{}]", img.mime_type);
-                    if !img.hints.is_empty() {
-                        note.push('\n');
-                        note.push_str(&img.hints.join("\n"));
-                    }
-                    if let Some(m) = unsupported {
-                        details = json!({ "imageUnsupportedByModel": m });
-                    }
-                    vec![
-                        Content::text(note),
-                        Content::Image(ImageContent {
-                            data: base64::engine::general_purpose::STANDARD.encode(&img.data),
-                            mime_type: img.mime_type,
-                        }),
-                    ]
-                }
-            };
-            if cancel.is_cancelled() {
-                return Err(aborted());
-            }
-            return Ok(AgentToolResult {
-                content,
-                details,
-                ..Default::default()
-            });
-        }
-
-        // offset is 1-indexed; 0/absent means from the start.
-        let start_line = match offset {
-            Some(o) if o != 0.0 => (o - 1.0).max(0.0) as usize,
-            _ => 0,
-        };
-        let start_display = start_line.saturating_add(1);
+        let cwd = self.cwd.clone();
+        let auto_resize = self.auto_resize;
         let token = cancel.clone();
-        let (truncation, total, end_line, first_size) =
-            tokio::task::spawn_blocking(move || read_window(&abs, start_line, limit, &token))
-                .await??;
-        if start_line >= total {
-            anyhow::bail!(
-                "Offset {} is beyond end of file ({total} lines total)",
-                super::bash::fmt_num(offset.unwrap_or(0.0))
-            );
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(aborted()),
+            result = tokio::task::spawn_blocking(move || {
+                read_file(&cwd, &path, offset, limit, auto_resize, unsupported, &token)
+            }) => result?,
         }
-        let user_limited = limit.map(|_| end_line - start_line);
+    }
+}
 
+fn read_file(
+    cwd: &std::path::Path,
+    path: &str,
+    offset: Option<f64>,
+    limit: Option<f64>,
+    auto_resize: bool,
+    unsupported: Option<String>,
+    cancel: &CancellationToken,
+) -> anyhow::Result<AgentToolResult> {
+    if cancel.is_cancelled() {
+        return Err(aborted());
+    }
+    let (candidate, mut file) = open_read_file(&read_candidates(path, cwd))?;
+    if let Some(mime) = sniff_image(&mut file)? {
+        if cancel.is_cancelled() {
+            return Err(aborted());
+        }
+        let bytes = crate::input_limits::read_bytes(file, crate::input_limits::INPUT_BYTES)?;
+        let processed = crate::image::prepare(&bytes, mime, auto_resize);
         let mut details = json!({});
-        let output = if truncation.first_line_exceeds_limit {
-            let size = format_size(first_size);
-            details = json!({ "truncation": truncation.to_json() });
-            format!(
+        let content = match processed {
+            Err(msg) => vec![Content::text(format!("Read image file [{mime}]\n{msg}"))],
+            Ok(img) => {
+                let mut note = format!("Read image file [{}]", img.mime_type);
+                if !img.hints.is_empty() {
+                    note.push('\n');
+                    note.push_str(&img.hints.join("\n"));
+                }
+                if let Some(m) = unsupported {
+                    details = json!({ "imageUnsupportedByModel": m });
+                }
+                vec![
+                    Content::text(note),
+                    Content::Image(ImageContent {
+                        data: base64::engine::general_purpose::STANDARD.encode(&img.data),
+                        mime_type: img.mime_type,
+                    }),
+                ]
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err(aborted());
+        }
+        return Ok(AgentToolResult {
+            content,
+            details,
+            ..Default::default()
+        });
+    }
+
+    // offset is 1-indexed; 0/absent means from the start.
+    let start_line = match offset {
+        Some(o) if o != 0.0 => (o - 1.0).max(0.0) as usize,
+        _ => 0,
+    };
+    let start_display = start_line.saturating_add(1);
+    let (truncation, total, end_line, first_size) = read_window(file, start_line, limit, cancel)?;
+    if start_line >= total {
+        anyhow::bail!(
+            "Offset {} is beyond end of file ({total} lines total)",
+            super::bash::fmt_num(offset.unwrap_or(0.0))
+        );
+    }
+    let user_limited = limit.map(|_| end_line - start_line);
+
+    let mut details = json!({});
+    let output = if truncation.first_line_exceeds_limit {
+        let size = format_size(first_size);
+        details = json!({ "truncation": truncation.to_json() });
+        format!(
                 "[Line {start_display} is {size}, exceeds {} limit. Use bash: sed -n '{start_display}p' {} | head -c {DEFAULT_MAX_BYTES}]",
                 format_size(DEFAULT_MAX_BYTES),
                 candidate.spelling
             )
-        } else if truncation.truncated {
-            let end_display = start_display + truncation.output_lines - 1;
-            let next = end_display + 1;
-            let mut out = truncation.content.clone();
-            if truncation.truncated_by == Some(TruncatedBy::Lines) {
-                out.push_str(&format!("\n\n[Showing lines {start_display}-{end_display} of {total}. Use offset={next} to continue.]"));
-            } else {
-                out.push_str(&format!(
+    } else if truncation.truncated {
+        let end_display = start_display + truncation.output_lines - 1;
+        let next = end_display + 1;
+        let mut out = truncation.content.clone();
+        if truncation.truncated_by == Some(TruncatedBy::Lines) {
+            out.push_str(&format!("\n\n[Showing lines {start_display}-{end_display} of {total}. Use offset={next} to continue.]"));
+        } else {
+            out.push_str(&format!(
                     "\n\n[Showing lines {start_display}-{end_display} of {total} ({} limit). Use offset={next} to continue.]",
                     format_size(DEFAULT_MAX_BYTES)
                 ));
-            }
-            details = json!({ "truncation": truncation.to_json() });
-            out
-        } else if let Some(n) = user_limited.filter(|n| start_line + n < total) {
-            let remaining = total - (start_line + n);
-            format!(
-                "{}\n\n[{remaining} more lines in file. Use offset={} to continue.]",
-                truncation.content,
-                start_line + n + 1
-            )
-        } else {
-            truncation.content.clone()
-        };
-        Ok(AgentToolResult {
-            content: vec![Content::text(output)],
-            details,
-            ..Default::default()
-        })
-    }
+        }
+        details = json!({ "truncation": truncation.to_json() });
+        out
+    } else if let Some(n) = user_limited.filter(|n| start_line + n < total) {
+        let remaining = total - (start_line + n);
+        format!(
+            "{}\n\n[{remaining} more lines in file. Use offset={} to continue.]",
+            truncation.content,
+            start_line + n + 1
+        )
+    } else {
+        truncation.content.clone()
+    };
+    Ok(AgentToolResult {
+        content: vec![Content::text(output)],
+        details,
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]
@@ -310,6 +321,52 @@ mod tests {
             Content::Text(t) => t.text.clone(),
             _ => unreachable!(),
         })
+    }
+
+    #[tokio::test]
+    async fn batch_34_read_rejects_non_regular_input_before_sniffing() {
+        let d = tempfile::tempdir().unwrap();
+        let tool = ReadTool::new(d.path());
+        let err = run(&tool, json!({"path":"."})).await.unwrap_err();
+        assert!(err.to_string().contains("普通文件"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn batch_34_fifo_read_does_not_wait_for_writer() {
+        use std::os::unix::fs::OpenOptionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let fifo = d.path().join("pipe");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        // 旧实现会两次打开同一路径，给阻塞的读端提供兜底 EOF，避免卡死测试进程。
+        let (stop, done) = std::sync::mpsc::channel::<()>();
+        let rescue = std::thread::spawn(move || {
+            let mut waited = false;
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                done.recv_timeout(std::time::Duration::from_millis(400))
+            {
+                if std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo)
+                    .is_ok()
+                {
+                    waited = true;
+                }
+                if !fifo.exists() {
+                    break;
+                }
+            }
+            waited
+        });
+        let result = run(&ReadTool::new(d.path()), json!({"path":"pipe"})).await;
+        let _ = stop.send(());
+        assert!(!rescue.join().unwrap(), "读取 FIFO 等待了写端");
+        assert!(result.unwrap_err().to_string().contains("普通文件"));
     }
 
     #[tokio::test]
@@ -385,7 +442,13 @@ fn window_matches_full_text() {
         format!("ok\n{}\nend", "x".repeat(90000)),
     ] {
         std::fs::write(&p, &text).unwrap();
-        let (got, ..) = read_window(&p, 0, None, &CancellationToken::new()).unwrap();
+        let (got, ..) = read_window(
+            std::fs::File::open(&p).unwrap(),
+            0,
+            None,
+            &CancellationToken::new(),
+        )
+        .unwrap();
         let want = truncate_head(&text, Default::default());
         assert_eq!(got.to_json(), want.to_json());
         assert_eq!(got.content, want.content);

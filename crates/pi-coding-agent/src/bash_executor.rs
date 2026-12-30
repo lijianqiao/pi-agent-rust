@@ -54,17 +54,16 @@ pub async fn execute_bash(
         shell_path,
         None,
         cancel,
-        |data| {
-            output.append(data);
+        (&mut output, |data, _| {
             let text = strip_ansi(&String::from_utf8_lossy(data)).replace('\r', "");
             if !text.is_empty() {
                 on_chunk(&text);
             }
-        },
+        }),
     )
     .await?;
     output.finish();
-    output.close_temp_file();
+    output.close_temp_file(cancel).await;
     let snap = output.snapshot(true);
     let cancelled = matches!(outcome, ExecOutcome::Aborted) || cancel.is_cancelled();
     let exit_code = match outcome {
@@ -73,7 +72,7 @@ pub async fn execute_bash(
     };
     let (full_output_path, full_output_error) = match &snap.full_output_file {
         Some(OutputFileResult::Saved(p)) => (Some(p.to_string_lossy().into_owned()), None),
-        Some(OutputFileResult::Failed(e)) if snap.truncation.truncated => (None, Some(e.clone())),
+        Some(file) if snap.truncation.truncated => (None, file.error()),
         _ => (None, None),
     };
     Ok(BashResult {

@@ -5,6 +5,9 @@ use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod acl;
+
 pub(super) struct Snapshot {
     path: PathBuf,
     target: PathBuf,
@@ -29,6 +32,10 @@ fn check_file(file: &File) -> Result<()> {
 
 impl Snapshot {
     pub fn open(path: &Path, create: bool) -> Result<Self> {
+        Self::open_bounded(path, create, crate::input_limits::INPUT_BYTES)
+    }
+
+    pub(super) fn open_bounded(path: &Path, create: bool, remaining: usize) -> Result<Self> {
         let target = match path.symlink_metadata() {
             Ok(_) => path.canonicalize()?,
             Err(e) if create && e.kind() == std::io::ErrorKind::NotFound => {
@@ -52,7 +59,12 @@ impl Snapshot {
         ensure!(target.is_file(), "只能写入普通文件");
         let file = OpenOptions::new().read(true).write(true).open(&target)?;
         check_file(&file)?;
-        let bytes = crate::input_limits::read_bytes(&file, crate::input_limits::INPUT_BYTES)?;
+        let limit = remaining.min(crate::input_limits::INPUT_BYTES);
+        ensure!(
+            file.metadata()?.len() <= limit as u64,
+            "输入超出剩余预算（{limit} 字节）"
+        );
+        let bytes = crate::input_limits::read_bytes(&file, limit)?;
         Ok(Self {
             path: path.to_owned(),
             target,
@@ -66,9 +78,9 @@ impl Snapshot {
         Ok(())
     }
 
-    pub(super) fn for_delete(path: &Path) -> Result<Self> {
+    pub(super) fn for_delete(path: &Path, remaining: usize) -> Result<Self> {
         Self::check_delete_path(path)?;
-        Self::open(path, false)
+        Self::open_bounded(path, false, remaining)
     }
 
     /// 新增操作不能在预检后悄悄转换成替换已有文件。
@@ -101,6 +113,8 @@ impl Snapshot {
             );
             temp.as_file()
                 .set_permissions(file.metadata()?.permissions())?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            acl::preserve(&file, temp.as_file())?;
             temp.as_file().sync_all()?;
             ensure!(
                 self.path.canonicalize()? == self.target
@@ -194,6 +208,62 @@ pub(crate) fn replace(file: tempfile::NamedTempFile, target: &Path) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn batch_34_replacement_preserves_named_access_acl() {
+        use std::os::fd::AsRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("acl");
+        std::fs::write(&path, b"before").unwrap();
+        let file = File::open(&path).unwrap();
+        let key = c"system.posix_acl_access";
+        // Linux POSIX ACL v2：属主、指定用户、属组、掩码、其他用户。
+        let mut acl = 2_u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [
+            (1u16, 6u16, u32::MAX),
+            (2, 4, 12345),
+            (4, 0, u32::MAX),
+            (16, 4, u32::MAX),
+            (32, 0, u32::MAX),
+        ] {
+            acl.extend(tag.to_le_bytes());
+            acl.extend(perm.to_le_bytes());
+            acl.extend(id.to_le_bytes());
+        }
+        // SAFETY: 句柄有效，键以 NUL 结尾，缓冲区在调用期间可读且长度匹配。
+        let ret = unsafe {
+            libc::fsetxattr(
+                file.as_raw_fd(),
+                key.as_ptr(),
+                acl.as_ptr().cast(),
+                acl.len(),
+                0,
+            )
+        };
+        if ret != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOTSUP) {
+            eprintln!("临时目录不支持 ACL，跳过");
+            return;
+        }
+        assert_eq!(ret, 0, "{}", std::io::Error::last_os_error());
+        Snapshot::open(&path, false)
+            .unwrap()
+            .commit(b"after", &CancellationToken::new())
+            .unwrap();
+        let replaced = File::open(&path).unwrap();
+        let mut actual = vec![0u8; acl.len()];
+        // SAFETY: 读取新文件句柄的属性，目标缓冲区可写且长度匹配。
+        let size = unsafe {
+            libc::fgetxattr(
+                replaced.as_raw_fd(),
+                key.as_ptr(),
+                actual.as_mut_ptr().cast(),
+                actual.len(),
+            )
+        };
+        assert_eq!(size, acl.len() as isize);
+        assert_eq!(actual, acl);
+    }
+
     #[test]
     fn stale_cancelled_and_racing_writes_preserve_bytes() {
         let d = tempfile::tempdir().unwrap();
