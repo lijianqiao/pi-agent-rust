@@ -82,36 +82,22 @@ impl FileId {
 }
 
 /// 仅清理本次持有且身份核对一致的暂存文件，绝不按文件名模式扫描删除。
-fn cleanup_owned_temp_path(temp: tempfile::TempPath, temp_identity: FileId) {
-    let path = temp.to_path_buf();
+fn cleanup_owned_temp_path(mut temp: tempfile::TempPath, temp_identity: FileId) {
+    // keep() 在 Windows 会修改路径属性，且失败后仍可能触发析构删除。
+    temp.disable_cleanup(true);
     for attempt in 0..=STAGED_RETRY_LIMIT {
-        match FileId::from_path(&path) {
-            Ok(current) if current == temp_identity => match std::fs::remove_file(&path) {
-                Ok(()) => {
-                    let _ = temp.keep();
-                    return;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    let _ = temp.keep();
-                    return;
-                }
-                Err(e) if is_transient_cleanup_error(&e) && attempt < STAGED_RETRY_LIMIT => {
-                    std::thread::sleep(STAGED_RETRY_DELAY);
-                }
-                Err(_) => break,
-            },
-            Err(e) if is_transient_cleanup_error(&e) && attempt < STAGED_RETRY_LIMIT => {
+        let result = match FileId::from_path(&temp) {
+            Ok(current) if current == temp_identity => std::fs::remove_file(&temp),
+            Ok(_) => return,
+            Err(err) => Err(err),
+        };
+        match result {
+            Err(err) if is_transient_cleanup_error(&err) && attempt < STAGED_RETRY_LIMIT => {
                 std::thread::sleep(STAGED_RETRY_DELAY);
             }
-            // 已被移除或路径身份已变化：不要误删非本次持有的文件。
-            _ => {
-                let _ = temp.keep();
-                return;
-            }
+            _ => return,
         }
     }
-    // 未能成功清理时放弃 TempPath 的无条件盲删，避免误删已变更身份的路径。
-    let _ = temp.keep();
 }
 
 fn cleanup_owned_temp(temp: tempfile::NamedTempFile, temp_identity: FileId) {
@@ -170,6 +156,8 @@ fn maybe_inject_replace(temp: &Path, target: &Path) -> Option<std::io::Result<()
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CommitHookPoint {
+    #[cfg(windows)]
+    AfterRetryWait,
     AfterFirstChunk,
     BeforePublish,
     AfterPublish,
@@ -362,61 +350,23 @@ impl Snapshot {
                     return Err(err);
                 }
             };
-            // 关闭暂存文件的写句柄，保持原文件锁与句柄直到替换完成。
-            let temp_path = temp.into_temp_path();
-            let mut attempt = 0usize;
-            loop {
-                match replace_temp_path(&temp_path, &self.target) {
-                    Ok(()) => {
-                        let _ = temp_path.keep();
-                        #[cfg(test)]
-                        fire_commit_hook(&self.target, CommitHookPoint::AfterPublish);
-                        break;
-                    }
-                    Err(err)
-                        if is_transient_sharing_error(&err) && attempt < STAGED_RETRY_LIMIT =>
-                    {
-                        attempt += 1;
-                        // 先核实替换是否已实际发生，绝不盲目重放。
-                        let target_now = FileId::from_path(&self.target).ok();
-                        let temp_now = FileId::from_path(&temp_path).ok();
-                        if target_now == Some(temp_identity) {
-                            let _ = temp_path.keep();
-                            #[cfg(test)]
-                            fire_commit_hook(&self.target, CommitHookPoint::AfterPublish);
-                            break;
-                        }
-                        if cancel.is_cancelled() {
-                            cleanup_owned_temp_path(temp_path, temp_identity);
-                            anyhow::bail!("Operation aborted");
-                        }
-                        let target_unchanged =
-                            self.path.canonicalize().is_ok_and(|p| p == self.target)
-                                && target_now == Some(identity);
-                        let temp_unchanged = temp_now == Some(temp_identity);
-                        if !target_unchanged || !temp_unchanged {
-                            cleanup_owned_temp_path(temp_path, temp_identity);
-                            return Err(err.into());
-                        }
-                        std::thread::sleep(STAGED_RETRY_DELAY);
-                        if cancel.is_cancelled() {
-                            cleanup_owned_temp_path(temp_path, temp_identity);
-                            anyhow::bail!("Operation aborted");
-                        }
-                    }
-                    Err(err) => {
-                        // 替换结果不明时先核实实际落盘状态，已生效则不误报失败。
-                        if FileId::from_path(&self.target).ok() == Some(temp_identity) {
-                            let _ = temp_path.keep();
-                            #[cfg(test)]
-                            fire_commit_hook(&self.target, CommitHookPoint::AfterPublish);
-                            break;
-                        }
-                        cleanup_owned_temp_path(temp_path, temp_identity);
-                        return Err(err.into());
-                    }
-                }
-            }
+            // 关闭暂存写句柄，原文件的句柄与锁保留到替换完成。
+            replace_existing(
+                temp.into_temp_path(),
+                temp_identity,
+                &self.target,
+                identity,
+                || {
+                    ensure!(
+                        self.path.canonicalize()? == self.target,
+                        "文件路径已变化，请重新读取"
+                    );
+                    ensure!(!cancel.is_cancelled(), "Operation aborted");
+                    Ok(())
+                },
+            )?;
+            #[cfg(test)]
+            fire_commit_hook(&self.target, CommitHookPoint::AfterPublish);
         } else {
             let prep_result: Result<()> = (|| {
                 temp.as_file().sync_all()?;
@@ -533,38 +483,60 @@ pub(crate) fn replace(file: tempfile::NamedTempFile, target: &Path) -> Result<()
 pub(crate) fn replace(file: tempfile::NamedTempFile, target: &Path) -> Result<()> {
     let temp_identity = FileId::from_file(file.as_file())?;
     let target_identity = FileId::from_path(target)?;
-    let temp = file.into_temp_path();
-    let mut attempt = 0usize;
-    loop {
-        match replace_temp_path(&temp, target) {
-            Ok(()) => {
-                let _ = temp.keep();
+    replace_existing(
+        file.into_temp_path(),
+        temp_identity,
+        target,
+        target_identity,
+        || Ok(()),
+    )
+}
+
+/// 普通写入与认证文件共用替换边界，失败时只清理身份仍匹配的暂存路径。
+fn replace_existing(
+    mut temp: tempfile::TempPath,
+    temp_identity: FileId,
+    target: &Path,
+    target_identity: FileId,
+    check_commit: impl Fn() -> Result<()>,
+) -> Result<()> {
+    temp.disable_cleanup(true);
+    let result = (|| -> Result<()> {
+        let mut attempt = 0;
+        loop {
+            ensure!(
+                FileId::from_path(target)? == target_identity
+                    && FileId::from_path(&temp)? == temp_identity,
+                "文件已被替换，请重新读取"
+            );
+            check_commit()?;
+            let Err(err) = replace_temp_path(&temp, target) else {
+                return Ok(());
+            };
+            // 替换可能已生效，不能因随后收到取消而误报失败或再次提交。
+            let current = FileId::from_path(target).ok();
+            if current == Some(temp_identity) {
                 return Ok(());
             }
-            Err(err) if is_transient_sharing_error(&err) && attempt < STAGED_RETRY_LIMIT => {
-                attempt += 1;
-                let target_now = FileId::from_path(target).ok();
-                let temp_now = FileId::from_path(&temp).ok();
-                if target_now == Some(temp_identity) {
-                    let _ = temp.keep();
-                    return Ok(());
-                }
-                if target_now != Some(target_identity) || temp_now != Some(temp_identity) {
-                    cleanup_owned_temp_path(temp, temp_identity);
-                    return Err(err.into());
-                }
-                std::thread::sleep(STAGED_RETRY_DELAY);
-            }
-            Err(err) => {
-                if FileId::from_path(target).ok() == Some(temp_identity) {
-                    let _ = temp.keep();
-                    return Ok(());
-                }
-                cleanup_owned_temp_path(temp, temp_identity);
+            if !is_transient_sharing_error(&err)
+                || attempt >= STAGED_RETRY_LIMIT
+                || current != Some(target_identity)
+                || FileId::from_path(&temp).ok() != Some(temp_identity)
+            {
                 return Err(err.into());
             }
+            check_commit()?;
+            attempt += 1;
+            std::thread::sleep(STAGED_RETRY_DELAY);
+            #[cfg(all(test, windows))]
+            fire_commit_hook(target, CommitHookPoint::AfterRetryWait);
+            // 回到循环开头，在等待后重新核对两条路径和取消状态。
         }
+    })();
+    if result.is_err() {
+        cleanup_owned_temp_path(temp, temp_identity);
     }
+    result
 }
 
 #[cfg(test)]
@@ -696,6 +668,77 @@ mod tests {
         assert!(old.commit(b"bad", &cancel).is_err());
         assert_eq!(std::fs::read(&p).unwrap(), b"two");
         assert_dir_contains_only(d.path(), &["data"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn review_cleanup_leaves_reused_temp_path_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        let identity = FileId::from_file(tmp.as_file()).unwrap();
+        let temp = tmp.into_temp_path();
+        let name = temp.to_path_buf();
+        std::fs::rename(&name, dir.path().join("owned")).unwrap();
+        std::fs::write(&name, b"other").unwrap();
+        let mut permissions = name.metadata().unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&name, permissions).unwrap();
+        cleanup_owned_temp_path(temp, identity);
+        assert_eq!(std::fs::read(&name).unwrap(), b"other");
+        assert!(name.metadata().unwrap().permissions().readonly());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn review_retry_rechecks_paths_after_wait() {
+        for direct in [false, true] {
+            for swap_temp in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let target = dir.path().join("target");
+                std::fs::write(&target, b"old").unwrap();
+                let target = target.canonicalize().unwrap();
+                let staged = std::sync::Arc::new(std::sync::OnceLock::new());
+                let captured = staged.clone();
+                let _inject = install_replace_injector(&target, move |path, _| {
+                    captured
+                        .set(path.to_path_buf())
+                        .expect("路径变化后不应再次替换");
+                    Some(Err(std::io::Error::from_raw_os_error(
+                        WIN_ERROR_SHARING_VIOLATION,
+                    )))
+                });
+                let dest = target.clone();
+                let path = staged.clone();
+                let _hook = install_commit_hook(&target, move |point| {
+                    if point == CommitHookPoint::AfterRetryWait {
+                        let changed = if swap_temp {
+                            path.get().unwrap()
+                        } else {
+                            &dest
+                        };
+                        std::fs::rename(changed, changed.with_extension("original")).unwrap();
+                        std::fs::write(changed, b"other").unwrap();
+                    }
+                });
+                let result = if direct {
+                    let mut tmp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+                    tmp.write_all(b"new").unwrap();
+                    replace(tmp, &target)
+                } else {
+                    Snapshot::open(&target, false)
+                        .unwrap()
+                        .commit(b"new", &CancellationToken::new())
+                };
+                assert!(result.is_err());
+                if swap_temp {
+                    assert_eq!(std::fs::read(staged.get().unwrap()).unwrap(), b"other");
+                    assert_eq!(std::fs::read(&target).unwrap(), b"old");
+                } else {
+                    assert_eq!(std::fs::read(&target).unwrap(), b"other");
+                    assert!(!staged.get().unwrap().exists());
+                }
+            }
+        }
     }
 
     #[test]
