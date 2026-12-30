@@ -597,7 +597,7 @@ mod tests {
     fn assert_dir_contains_only(dir: &Path, expected: &[&str]) {
         let mut expected_sorted: Vec<String> = expected.iter().map(|s| (*s).to_owned()).collect();
         expected_sorted.sort();
-        for attempt in 0..=30 {
+        let read_names = || {
             let mut names = Vec::new();
             let mut extra_paths = Vec::new();
             for entry in std::fs::read_dir(dir).unwrap() {
@@ -609,11 +609,15 @@ mod tests {
                 names.push(name);
             }
             names.sort();
-            if names == expected_sorted {
-                return;
-            }
-            #[cfg(windows)]
-            {
+            (names, extra_paths)
+        };
+        #[cfg(windows)]
+        {
+            for attempt in 0..=30 {
+                let (names, extra_paths) = read_names();
+                if names == expected_sorted {
+                    return;
+                }
                 let all_delete_pending = !extra_paths.is_empty()
                     && extra_paths.iter().all(|(_, p)| match File::open(p) {
                         Ok(_) => false,
@@ -626,9 +630,16 @@ mod tests {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                     continue;
                 }
+                panic!(
+                    "unexpected directory entries: got={names:?}, expected={expected_sorted:?}, extra={extra_paths:?}"
+                );
             }
-            let _ = attempt;
-            panic!(
+        }
+        #[cfg(not(windows))]
+        {
+            let (names, extra_paths) = read_names();
+            assert_eq!(
+                names, expected_sorted,
                 "unexpected directory entries: got={names:?}, expected={expected_sorted:?}, extra={extra_paths:?}"
             );
         }
