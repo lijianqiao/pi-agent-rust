@@ -67,9 +67,17 @@ try {
     $Stage = $null
     Write-Host "Installed $Version at $Dest"
     if ($env:PI_RS_NO_PATH -ne '1') {
-        $userPath = [string][Environment]::GetEnvironmentVariable('Path', 'User')
-        $dirs = @($userPath -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -ne $InstallDir.TrimEnd('\') })
-        [Environment]::SetEnvironmentVariable('Path', (@($InstallDir) + $dirs -join ';'), 'User')
+        try {
+            $userPath = [string][Environment]::GetEnvironmentVariable('Path', 'User')
+            $dirs = @($userPath -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -ne $InstallDir.TrimEnd('\') })
+            [Environment]::SetEnvironmentVariable('Path', (@($InstallDir) + $dirs -join ';'), 'User')
+        } catch {
+            $quoted = $InstallDir.Replace("'", "''")
+            # Keep the download ASCII-only for Windows PowerShell 5.1 (irm | iex).
+            $notice = [regex]::Unescape('\u7a0b\u5e8f\u5df2\u5b89\u88c5\u81f3 {0}\uff0c\u4ec5 PATH \u66f4\u65b0\u5931\u8d25\u3002\u8bf7\u5728 PowerShell \u4e2d\u624b\u52a8\u6267\u884c\uff1a')
+            Write-Warning ($notice -f $Dest)
+            Write-Warning "[Environment]::SetEnvironmentVariable('Path', '$quoted;' + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')"
+        }
     }
     $Resolved = Get-Command pi-rs -ErrorAction SilentlyContinue | Select-Object -First 1
     if (!$Resolved -or $Resolved.Source -ne $Dest) { Write-Warning "Current shell resolves pi-rs to '$($Resolved.Source)'. Check Get-Command pi-rs in a new terminal." }

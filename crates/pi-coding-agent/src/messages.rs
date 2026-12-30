@@ -183,15 +183,10 @@ impl AgentHooks for CodingHooks {
             .await
     }
 
-    async fn prepare_request(
-        &self,
-        request: &pi_agent::PrepareRequestContext<'_>,
-        _: &pi_ai::CancellationToken,
-    ) -> Option<pi_agent::RequestUpdate> {
+    fn observe_request(&self, request: &pi_agent::PrepareRequestContext<'_>) {
         if let Some(telemetry) = &self.telemetry {
             telemetry.before_request(request.context, request.model, request.thinking_level);
         }
-        None
     }
 
     async fn finish_turn(

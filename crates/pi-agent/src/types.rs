@@ -558,6 +558,8 @@ pub trait AgentHooks: Send + Sync {
     ) -> Option<TurnDecision> {
         None
     }
+    /// 在请求更新和上下文变换完成后只读观察，不影响下一轮上下文。
+    fn observe_request(&self, _request: &PrepareRequestContext<'_>) {}
     /// Right before every provider request.
     async fn prepare_request(
         &self,

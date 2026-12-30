@@ -939,7 +939,7 @@ impl State<'_> {
                     usage.cache_write = n("cacheWriteInputTokens");
                     usage.total_tokens = u["totalTokens"]
                         .as_u64()
-                        .unwrap_or(usage.input + usage.output);
+                        .unwrap_or_else(|| usage.input.saturating_add(usage.output));
                     calculate_cost(self.model, usage);
                 }
             }

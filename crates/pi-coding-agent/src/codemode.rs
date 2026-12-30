@@ -120,15 +120,14 @@ impl AgentTool for Codemode {
             telemetry: None,
             stall: None,
         };
-        let result = run(
+        run(
             code,
             tools,
             hooks,
             Some((id.to_owned(), session.telemetry.clone())),
             cancel,
         )
-        .await?;
-        Ok(AgentToolResult::text(result))
+        .await
     }
 }
 
@@ -138,7 +137,7 @@ async fn run(
     hooks: CodingHooks,
     telemetry: Option<(String, Arc<crate::telemetry::CacheTelemetry>)>,
     cancel: CancellationToken,
-) -> Result<String> {
+) -> Result<AgentToolResult> {
     let options: Value = match code
         .lines()
         .next()
@@ -254,7 +253,19 @@ async fn run(
             );
         }
         let output = result["value"].as_str().unwrap_or("");
-        Ok(output.chars().take(50_000).collect())
+        const LIMIT: usize = 50_000;
+        if let Some((end, _)) = output.char_indices().nth(LIMIT) {
+            let original_length = LIMIT + output[end..].chars().count();
+            let text = format!(
+                "{}\n\n【输出已截断，仅保留前 50000 个字符】",
+                &output[..end]
+            );
+            Ok(AgentToolResult::text(text).with_details(
+                json!({"truncated":true,"unit":"unicodeScalar","originalLength":original_length}),
+            ))
+        } else {
+            Ok(AgentToolResult::text(output))
+        }
     });
     let reason = tokio::select! {
         biased;
@@ -284,6 +295,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_51_codemode_signals_unicode_truncation_only_over_limit() {
+        let runner = ExtensionRunner::empty();
+        let (session, _, _dir) = crate::extensions::tests::session_with(runner.clone(), vec![]);
+        runner.bind_session(&session);
+        let tool = Codemode::new(runner, false, &[]);
+        for count in [50_000, 50_001] {
+            let res = tool
+                .execute(
+                    "test",
+                    json!({"code":format!("return '界'.repeat({count})")}),
+                    CancellationToken::new(),
+                    Arc::new(|_| {}),
+                )
+                .await
+                .unwrap();
+            let text = pi_ai::content_text(&res.content, "");
+            assert_eq!(text.matches('界').count(), 50_000);
+            if count == 50_000 {
+                assert_eq!(text.chars().count(), 50_000);
+                assert_eq!(res.details, json!({}));
+            } else {
+                assert!(text.ends_with("【输出已截断，仅保留前 50000 个字符】"));
+                assert_eq!(
+                    res.details,
+                    json!({"truncated":true,"unit":"unicodeScalar","originalLength":count})
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn calls_only_selected_tools() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("note"), "hello").unwrap();
@@ -300,7 +342,7 @@ mod tests {
             )
             .await
             .unwrap(),
-            "undefined\nundefined\nhello"
+            AgentToolResult::text("undefined\nundefined\nhello")
         );
         let err = run(
             "return await tools.write({})".into(),
@@ -329,7 +371,7 @@ mod tests {
             )
             .await
             .unwrap(),
-            "bridge"
+            AgentToolResult::text("bridge")
         );
     }
 
@@ -348,7 +390,7 @@ mod tests {
             )
             .await
             .unwrap(),
-            "7"
+            AgentToolResult::text("7")
         );
     }
 

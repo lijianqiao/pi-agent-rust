@@ -1521,9 +1521,11 @@ impl InteractiveUi {
                 let instructions = (!arg.is_empty()).then(|| arg.to_string());
                 let tx = self.tx.clone();
                 self.tasks.spawn(&self.handle, async move {
-                    // Errors also arrive as a compaction_end event.
-                    let _ = s.compact(instructions.as_deref()).await;
-                    let _ = tx;
+                    // 只补报本次命令启动前的错误；启动后由 CompactionEnd 统一显示。
+                    let mut started=false;
+                    if let Err(e)=s.compact_with_start(instructions.as_deref(),||started=true).await {
+                        if !started {let _=tx.send(UiMsg::Error(e));}
+                    }
                 });
             }
             "name" => {
@@ -3097,6 +3099,18 @@ mod tests {
             assert_eq!(ui.editor.borrow().text(), "first\n\nfirst\n\nlast\n\ndraft");
             assert!(ui.queued.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn batch_51_manual_compact_early_error_is_displayed_once() {
+        let term = VirtualTerminal::new(100, 40);
+        let (mut ui, _dir) = make_ui(&term);
+        ui.start(InteractiveOptions::default()).unwrap();
+        ui.run_command("compact", "");
+        ui.tasks.drain().await;
+        ui.step(Duration::ZERO);
+        assert_eq!(screen(&term).matches("Nothing to compact").count(), 1);
+        ui.shutdown();
     }
 
     #[tokio::test]

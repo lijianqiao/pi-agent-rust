@@ -218,20 +218,39 @@ impl Usage {
         if self.total_tokens > 0 {
             self.total_tokens
         } else {
-            self.input + self.output + self.cache_read + self.cache_write
+            self.input
+                .saturating_add(self.output)
+                .saturating_add(self.cache_read)
+                .saturating_add(self.cache_write)
         }
     }
-    pub fn add(&mut self, other: &Usage) {
-        self.input += other.input;
-        self.output += other.output;
-        self.cache_read += other.cache_read;
-        self.cache_write += other.cache_write;
-        self.total_tokens += other.total_tokens;
+    /// 合并分轮用量，字段溢出时不提交部分结果。推理已包含在输出中。
+    pub fn add(&mut self, other: &Usage) -> Result<(), &'static str> {
+        let sum = |a: u64, b: u64| a.checked_add(b).ok_or("合计用量超出范围");
+        let reasoning = match (self.reasoning, other.reasoning) {
+            (Some(a), Some(b)) => Some(sum(a, b)?),
+            (left, right) => left.or(right),
+        };
+        (
+            self.input,
+            self.output,
+            self.cache_read,
+            self.cache_write,
+            self.total_tokens,
+        ) = (
+            sum(self.input, other.input)?,
+            sum(self.output, other.output)?,
+            sum(self.cache_read, other.cache_read)?,
+            sum(self.cache_write, other.cache_write)?,
+            sum(self.total_tokens, other.total_tokens)?,
+        );
+        self.reasoning = reasoning;
         self.cost.input += other.cost.input;
         self.cost.output += other.cost.output;
         self.cost.cache_read += other.cost.cache_read;
         self.cost.cache_write += other.cost.cache_write;
         self.cost.total += other.cost.total;
+        Ok(())
     }
 }
 
@@ -667,6 +686,61 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_51_reasoning_aggregation_preserves_unknown_and_totals() {
+        for (left, right, expected) in [
+            (None, None, None),
+            (Some(0), None, Some(0)),
+            (None, Some(40), Some(40)),
+            (Some(100), Some(40), Some(140)),
+        ] {
+            let mut a = Usage {
+                output: 120,
+                total_tokens: 130,
+                reasoning: left,
+                ..Default::default()
+            };
+            a.add(&Usage {
+                output: 60,
+                total_tokens: 65,
+                reasoning: right,
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(
+                (a.reasoning, a.output, a.total_tokens),
+                (expected, 180, 195)
+            );
+        }
+    }
+
+    #[test]
+    fn batch_51_usage_overflow_does_not_publish_partial_totals() {
+        let mut a = Usage {
+            reasoning: Some(u64::MAX),
+            ..Default::default()
+        };
+        let prior = a.clone();
+        assert!(a
+            .add(&Usage {
+                input: 3,
+                reasoning: Some(1),
+                ..Default::default()
+            })
+            .is_err());
+        assert_eq!(a, prior);
+    }
+
+    #[test]
+    fn batch_51_extreme_context_fallback() {
+        let u = Usage {
+            input: u64::MAX,
+            output: 1,
+            ..Default::default()
+        };
+        assert_eq!(u.context_tokens(), u64::MAX);
+    }
 
     #[test]
     fn message_json_roundtrip_matches_ts_shape() {

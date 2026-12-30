@@ -1163,7 +1163,10 @@ fn parse_usage(raw: &Value, model: &Model) -> Usage {
         cache_read,
         cache_write,
         reasoning: Some(reasoning),
-        total_tokens: input + output + cache_read + cache_write,
+        total_tokens: input
+            .saturating_add(output)
+            .saturating_add(cache_read)
+            .saturating_add(cache_write),
         cost: Default::default(),
     };
     calculate_cost(model, &mut u);
@@ -1500,6 +1503,15 @@ mod tests {
     use super::*;
     use crate::providers::test_server::*;
     use crate::transcript::normalize_context;
+
+    #[test]
+    fn batch_51_completions_extreme_usage() {
+        let u = parse_usage(
+            &json!({"prompt_tokens":u64::MAX,"completion_tokens":2}),
+            &model(),
+        );
+        assert_eq!(u.total_tokens, u64::MAX);
+    }
 
     fn model() -> Model {
         let mut m = Model::new(

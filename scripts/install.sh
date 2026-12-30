@@ -74,8 +74,11 @@ case ":$PATH:" in
         esac
         line="export PATH='$dir':\$PATH"
         if [ -n "$rc" ] && [ "${PI_RS_NO_PATH:-}" != 1 ]; then
-            if ! grep -Fqx "$line" "$rc" 2>/dev/null; then printf '\n%s\n' "$line" >> "$rc"; fi
-            printf 'Open a new terminal to load %s.\n' "$rc"
+            if grep -Fqx "$line" "$rc" 2>/dev/null || printf '\n%s\n' "$line" >> "$rc"; then
+                printf 'Open a new terminal to load %s.\n' "$rc"
+            else
+                printf '程序已安装至 %s，仅 PATH 更新失败。请手动将以下命令加入 %s：\n%s\n' "$dest" "$rc" "$line" >&2
+            fi
         else
             printf 'Add %s to PATH manually.\n' "$dir"
         fi ;;

@@ -85,7 +85,7 @@ fn user_texts(ctx: &pi_ai::Context) -> Vec<String> {
 
 /// Records what it saw; reacts like a typical extension.
 #[derive(Default)]
-struct TestExt {
+pub(crate) struct TestExt {
     hang_on_shutdown: bool,
     seen: Mutex<Vec<String>>,
     host: Mutex<HostHandle>,

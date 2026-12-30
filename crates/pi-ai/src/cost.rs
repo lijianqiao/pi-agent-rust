@@ -4,7 +4,8 @@ use crate::types::{Model, Usage, UsageCost};
 
 /// Fill `usage.cost` from the model's prices (tiered pricing applies to the whole request).
 pub fn calculate_cost(model: &Model, usage: &mut Usage) {
-    let total_input = usage.input + usage.cache_read + usage.cache_write;
+    let total_input =
+        u128::from(usage.input) + u128::from(usage.cache_read) + u128::from(usage.cache_write);
     let mut rates = (
         model.cost.input,
         model.cost.output,
@@ -43,6 +44,25 @@ pub fn calculate_cost(model: &Model, usage: &mut Usage) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batch_51_tier_uses_wide_input_total() {
+        let mut m = Model::new("m", "faux", "faux", "");
+        m.cost.tiers = Some(vec![crate::types::CostTier {
+            input_tokens_above: 10.0,
+            output: 2.0,
+            ..Default::default()
+        }]);
+        let mut u = Usage {
+            input: u64::MAX,
+            cache_read: 2,
+            cache_write: u64::MAX,
+            output: 1_000_000,
+            ..Default::default()
+        };
+        calculate_cost(&m, &mut u);
+        assert_eq!(u.cost.output, 2.0);
+    }
+
     #[test]
     fn simple_cost() {
         let mut m = Model::new("x", "faux", "faux", "");

@@ -591,12 +591,10 @@ pub fn prepare_compaction(
             }
         }
     }
-    for m in messages_to_summarize
-        .iter()
-        .chain(turn_prefix_messages.iter())
-    {
-        extract_file_ops_from_message(m, &mut file_ops);
-    }
+    extract_file_ops(
+        messages_to_summarize.iter().chain(&turn_prefix_messages),
+        &mut file_ops,
+    );
     Some(CompactionPreparation {
         first_kept_entry_id: first_kept,
         messages_to_summarize,
@@ -905,7 +903,7 @@ pub async fn compact(
         .await?;
         let usage = match history_usage {
             Some(mut h) => {
-                h.add(&prefix_usage);
+                h.add(&prefix_usage)?;
                 h
             }
             None => prefix_usage,

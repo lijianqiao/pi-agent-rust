@@ -15,6 +15,7 @@ use pi_agent::types::AgentMessage;
 use pi_ai::retry::RetryCallbacks;
 use pi_ai::{content_text, Content, StopReason, Usage};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -138,10 +139,19 @@ pub fn prepare_branch_entries(
         .collect();
     let mut rev = vec![];
     for e in entries.iter().rev() {
+        // 分支摘要不发送工具结果正文，仍借用已选择区间的结果核对修改清单。
+        if let EntryKind::Message {
+            message: m @ AgentMessage::ToolResult(_),
+        } = &e.kind
+        {
+            if !edits.contains_key(e.id.as_str()) {
+                rev.push(Cow::Borrowed(m));
+            }
+            continue;
+        }
         let Some(m) = message_from_entry(e, edits.get(e.id.as_str()).copied()) else {
             continue;
         };
-        extract_file_ops_from_message(&m, &mut prep.file_ops);
         let t = estimate_tokens(&m);
         if let Some(token_budget) =
             token_budget.filter(|&limit| t > limit.saturating_sub(prep.total_tokens))
@@ -155,16 +165,23 @@ pub fn prepare_branch_entries(
                 && token_budget > 0
                 && (prep.total_tokens as f64) < token_budget as f64 * 0.9
             {
-                rev.push(m);
+                rev.push(Cow::Owned(m));
                 prep.total_tokens += t;
             }
             break;
         }
-        rev.push(m);
+        rev.push(Cow::Owned(m));
         prep.total_tokens += t;
     }
     rev.reverse();
-    prep.messages = rev;
+    extract_file_ops(rev.iter().map(Cow::as_ref), &mut prep.file_ops);
+    prep.messages = rev
+        .into_iter()
+        .filter_map(|m| match m {
+            Cow::Owned(m) => Some(m),
+            Cow::Borrowed(_) => None,
+        })
+        .collect();
     prep
 }
 

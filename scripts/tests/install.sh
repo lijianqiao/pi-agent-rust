@@ -28,6 +28,14 @@ PI_RS_ALLOW_DOWNGRADE=1 run
 run
 test "$(grep -c '^export PATH=' "$HOME/.bashrc")" = 1
 sh -c '. "$HOME/.bashrc"; test "$(command -v pi-rs)" = "$PI_RS_INSTALL_DIR/pi-rs" && test "$(pi-rs --version)" = 0.1.7'
+# 用目录模拟无法追加的启动文件；即使以 root 执行也会失败。
+mv "$HOME/.bashrc" "$HOME/backup"
+mkdir "$HOME/.bashrc"
+run >"$work/path.log" 2>&1
+grep -F "程序已安装至 $PI_RS_INSTALL_DIR/pi-rs，仅 PATH 更新失败" "$work/path.log"
+grep -F "export PATH='$PI_RS_INSTALL_DIR':\$PATH" "$work/path.log"
+grep -F 'current shell resolves pi-rs' "$work/path.log"
+test "$("$PI_RS_INSTALL_DIR/pi-rs" --version)" = 0.1.7
 printf 'tampered' >> "$work/$base.tar.gz"
 reject
 test "$("$PI_RS_INSTALL_DIR/pi-rs" --version)" = 0.1.7

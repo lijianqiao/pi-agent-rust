@@ -270,6 +270,7 @@ impl AutoCompactor {
             None,
             false,
             agent.cancel_token(),
+            || {},
         )
         .await
         .ok()?;
@@ -282,6 +283,7 @@ impl AutoCompactor {
         instructions: Option<&str>,
         will_retry_on_success: bool,
         parent_cancel: Option<CancellationToken>,
+        on_start: impl FnOnce(),
     ) -> Result<CompactionResult, String> {
         let barrier = self.session_manager.lock().unwrap().save_barrier(false);
         barrier.await?;
@@ -307,6 +309,7 @@ impl AutoCompactor {
             .ok_or("Nothing to compact")?;
         let guard = self.run.register_compaction(&cancel)?;
         self.events.emit(SessionEvent::CompactionStart { reason });
+        on_start();
         let result = async {
             let r = compaction::compact(&prep, &req, instructions, &self.summarization_callbacks())
                 .await?;
@@ -597,6 +600,7 @@ impl AgentSession {
                     None,
                     false,
                     Some(cancel.clone()),
+                    || {},
                 )
                 .await;
         }
@@ -735,6 +739,7 @@ impl AgentSession {
                             None,
                             false,
                             Some(cancel.clone()),
+                            || {},
                         )
                         .await;
                     break;
@@ -766,7 +771,13 @@ impl AgentSession {
                 }
                 self.refresh_context();
                 self.compactor()
-                    .compact_for(CompactionReason::Overflow, None, true, Some(cancel.clone()))
+                    .compact_for(
+                        CompactionReason::Overflow,
+                        None,
+                        true,
+                        Some(cancel.clone()),
+                        || {},
+                    )
                     .await?;
                 self.agent.continue_with_request(Some(request)).await?;
                 self.check_saved().await?;
@@ -783,6 +794,7 @@ impl AgentSession {
                         None,
                         false,
                         Some(cancel.clone()),
+                        || {},
                     )
                     .await;
             }
@@ -831,13 +843,27 @@ impl AgentSession {
     }
 
     pub async fn compact(&self, instructions: Option<&str>) -> Result<CompactionResult, String> {
+        self.compact_with_start(instructions, || {}).await
+    }
+
+    pub(crate) async fn compact_with_start(
+        &self,
+        instructions: Option<&str>,
+        on_start: impl FnOnce(),
+    ) -> Result<CompactionResult, String> {
         let _guard = self
             .run
             .busy
             .try_lock()
             .map_err(|_| "Agent is already processing")?;
         self.compactor()
-            .compact_for(CompactionReason::Manual, instructions, false, None)
+            .compact_for(
+                CompactionReason::Manual,
+                instructions,
+                false,
+                None,
+                on_start,
+            )
             .await
     }
 }

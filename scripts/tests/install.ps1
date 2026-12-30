@@ -1,4 +1,4 @@
-# Offline installer fixture. Run in a separate PowerShell process.
+﻿# Offline installer fixture. Run in a separate PowerShell process.
 $ErrorActionPreference = 'Stop'
 $dir = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
 $env:PI_RS_NO_PATH = '1'
@@ -6,6 +6,7 @@ $env:PI_RS_VERSION = '0.1.7'
 $env:PI_RS_INSTALL_DIR = Join-Path $dir 'install dir'
 $env:FIXTURE = $dir
 $installer = Join-Path $PSScriptRoot '..\install.ps1'
+if ([IO.File]::ReadAllBytes($installer).Where({ $_ -gt 127 }, 'First').Count) { throw 'Windows PowerShell 5.1 download requires ASCII without BOM' }
 New-Item -ItemType Directory -Path $dir | Out-Null
 try {
     Add-Type -OutputAssembly (Join-Path $dir 'gh.exe') -OutputType ConsoleApplication -TypeDefinition @'
@@ -38,6 +39,16 @@ public class Fixture {
     & $installer
     & $installer
     if ((& $dest --version) -ne '0.1.7') { throw 'Wrong version' }
+    # Inject failure into a private copy; never call the real user PATH setter.
+    $copy = Join-Path $dir 'path-failure.ps1'
+    $source = [IO.File]::ReadAllText($installer)
+    $mock = $source -replace '(?m)^\s*\[Environment\]::SetEnvironmentVariable\(.*$', "        throw 'mock path failure'"
+    if ($mock -eq $source -or $mock -match '(?m)^\s*\[Environment\]::SetEnvironmentVariable\(') { throw 'PATH mock not installed' }
+    [IO.File]::WriteAllText($copy, $mock, [Text.Encoding]::UTF8)
+    $env:PI_RS_NO_PATH = '0'
+    try { $warnings = (& $copy 3>&1 | Out-String) } finally { $env:PI_RS_NO_PATH = '1' }
+    if (!$warnings.Contains("程序已安装至 $dest，仅 PATH 更新失败") -or !$warnings.Contains('SetEnvironmentVariable') -or !$warnings.Contains('Current shell resolves')) { throw "Missing partial success: $warnings" }
+    if ((& $dest --version) -ne '0.1.7') { throw 'PATH failure lost installed binary' }
     [IO.File]::AppendAllText($zip,'tampered')
     try { & $installer; throw 'Expected digest error' } catch { if ($_ -notmatch 'Archive checksum mismatch') { throw } }
     if ((& $dest --version) -ne '0.1.7') { throw 'Previous install not preserved' }

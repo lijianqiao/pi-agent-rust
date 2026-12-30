@@ -380,7 +380,7 @@ impl State<'_> {
             let input = prompt.saturating_sub(cached);
             let output = g("completion_tokens");
             let total = match g("total_tokens") {
-                0 => input + output + cached,
+                0 => input.saturating_add(output).saturating_add(cached),
                 t => t,
             };
             w.partial.usage = Usage {
@@ -753,6 +753,24 @@ mod tests {
         let req = build_request(&rm, &ctx, &opts()).unwrap();
         assert_eq!(req.body["reasoning_effort"], "none");
         assert!(req.body.get("prompt_mode").is_none());
+    }
+
+    #[test]
+    fn batch_51_mistral_extreme_usage() {
+        let m = model("");
+        let (mut w, _s) = AssistantStream::channel(&m);
+        let mut state = State {
+            model: &m,
+            tools: vec![],
+            stop: None,
+        };
+        state
+            .handle(
+                &mut w,
+                &json!({"usage":{"prompt_tokens":u64::MAX,"completion_tokens":3}}),
+            )
+            .unwrap();
+        assert_eq!(w.partial.usage.total_tokens, u64::MAX);
     }
 
     #[test]

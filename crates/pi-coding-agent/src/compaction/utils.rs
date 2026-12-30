@@ -3,7 +3,7 @@
 use crate::tools::truncate::{slice_head, slice_tail};
 use pi_agent::types::AgentMessage;
 use pi_ai::{content_text, Content, Message, MessageContent};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// Files the conversation read, wrote or edited (from tool call arguments).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -13,14 +13,51 @@ pub struct FileOperations {
     pub edited: BTreeSet<String>,
 }
 
-/// Record file operations from an assistant message's tool calls.
-pub fn extract_file_ops_from_message(message: &AgentMessage, ops: &mut FileOperations) {
-    let AgentMessage::Assistant(a) = message else {
-        return;
-    };
-    for block in &a.content {
-        if let Content::ToolCall(tc) = block {
-            add_file_op(&tc.name, &tc.arguments, ops);
+/// 调用只表明意图。按时间顺序用同 ID、同名的结果确认写入；部分成功的补丁以实际清单为准。
+pub fn extract_file_ops<'a>(
+    messages: impl IntoIterator<Item = &'a AgentMessage>,
+    ops: &mut FileOperations,
+) {
+    let mut pending = HashMap::new();
+    for message in messages {
+        match message {
+            AgentMessage::Assistant(a) => {
+                pending.clear();
+                for tc in a.tool_calls() {
+                    if tc.name == "read" {
+                        add_file_op(&tc.name, &tc.arguments, ops);
+                    } else if !tc.id.is_empty() {
+                        pending.insert(tc.id.as_str(), tc);
+                    }
+                }
+            }
+            AgentMessage::ToolResult(result) => {
+                let Some(call) = pending.remove(result.tool_call_id.as_str()) else {
+                    continue;
+                };
+                if call.name != result.tool_name {
+                    continue;
+                }
+                if call.name == "apply_patch" {
+                    if let Some(applied) = result
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("applied"))
+                        .and_then(|v| v.as_array())
+                    {
+                        ops.edited.extend(
+                            applied
+                                .iter()
+                                .filter_map(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned),
+                        );
+                    }
+                } else if !result.is_error {
+                    add_file_op(&call.name, &call.arguments, ops);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -192,6 +229,59 @@ mod tests {
     }
 
     #[test]
+    fn batch_51_only_confirmed_modifications_in_both_summaries() {
+        use crate::session_manager::SessionManager;
+        let mut sm = SessionManager::in_memory(".", Default::default());
+        let mut messages = vec![AgentMessage::Assistant(AssistantMessage {
+            content: [
+                ("1", "write", "ok"),
+                ("2", "edit", "failed"),
+                ("3", "apply_patch", "not-a-path"),
+                ("4", "write", "unrun"),
+                ("5", "edit", "mismatch"),
+            ]
+            .into_iter()
+            .map(|(id, name, path)| {
+                Content::ToolCall(
+                    serde_json::from_value(json!({"id":id,"name":name,"arguments":{"path":path}}))
+                        .unwrap(),
+                )
+            })
+            .collect(),
+            ..Default::default()
+        })];
+        for (id, name, err) in [
+            ("2", "edit", true),
+            ("3", "apply_patch", true),
+            ("1", "write", false),
+            ("5", "write", false),
+        ] {
+            messages.push(AgentMessage::ToolResult(ToolResultMessage {
+                tool_call_id: id.into(),
+                tool_name: name.into(),
+                is_error: err,
+                details: Some(json!({"applied":["patch-a","patch-b"]})),
+                content: vec![],
+                timestamp: 0,
+                duration_ms: None,
+            }));
+        }
+        let mut ops = FileOperations::default();
+        for m in &messages {
+            sm.append_message(m.clone()).unwrap();
+        }
+        extract_file_ops(&messages, &mut ops);
+        let branch = crate::compaction::prepare_branch_entries(sm.entries(), None);
+        for files in [ops, branch.file_ops] {
+            assert_eq!(compute_file_lists(&files).1, ["ok", "patch-a", "patch-b"]);
+        }
+        assert!(branch
+            .messages
+            .iter()
+            .all(|m| !matches!(m, AgentMessage::ToolResult(_))));
+    }
+
+    #[test]
     fn serializes_and_tracks_files() {
         let call = Content::ToolCall(ToolCall {
             id: "1".into(),
@@ -228,7 +318,16 @@ mod tests {
         let mut ops = FileOperations::default();
         ops.read.insert("a.rs".into());
         ops.read.insert("b.rs".into());
-        extract_file_ops_from_message(&AgentMessage::Assistant(a), &mut ops);
+        let Message::ToolResult(result) = &msgs[2] else {
+            unreachable!()
+        };
+        extract_file_ops(
+            &[
+                AgentMessage::Assistant(a),
+                AgentMessage::ToolResult(result.clone()),
+            ],
+            &mut ops,
+        );
         let (r, m) = compute_file_lists(&ops);
         assert_eq!(
             (r, m.clone()),

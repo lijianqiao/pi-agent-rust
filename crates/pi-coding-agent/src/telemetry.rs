@@ -128,11 +128,15 @@ fn fingerprint_request(
                     sections.insert(k.clone(), sha256_hex(text.as_bytes()));
                 }
             }
-        } else {
-            sections.insert(
-                "content".into(),
-                sha256_hex(current_sys.content.text().as_bytes()),
-            );
+        }
+        let content = current_sys.content.text();
+        if !content.is_empty() {
+            // 正文和名为 content 的段落也必须分别参与比较。
+            let mut key = String::from("content");
+            while sections.contains_key(&key) {
+                key.insert(0, '#');
+            }
+            sections.insert(key, sha256_hex(content.as_bytes()));
         }
     }
     let tools_json: Vec<_> = context.tools.iter().map(|t| t.to_tool()).collect();
@@ -343,7 +347,6 @@ struct StallKey {
 struct StallState {
     last: Option<StallKey>,
     streak: usize,
-    last_read: Option<(String, u64)>,
 }
 
 /// 无进展停滞观测器（由 `experimental.stallHints` 独立控制，不写任何磁盘日志）。
@@ -368,23 +371,7 @@ impl StallTracker {
     ) -> Option<&'static str> {
         let mut st = self.state.lock().unwrap();
 
-        // 豁免 1：正常 `read` 分页（同一路径且 offset 递增）。
-        if tool_name == "read" && !is_error {
-            if let Some(path) = args.get("path").and_then(Value::as_str) {
-                let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(1);
-                if let Some((prev_path, prev_offset)) = &st.last_read {
-                    if prev_path == path && offset > *prev_offset {
-                        st.last_read = Some((path.to_string(), offset));
-                        st.last = None;
-                        st.streak = 0;
-                        return None;
-                    }
-                }
-                st.last_read = Some((path.to_string(), offset));
-            }
-        } else {
-            st.last_read = None;
-        }
+        // 指纹包含完整参数。翻页时 offset 改变，自然中断旧序列并将新页计为第 1 次。
 
         let key = StallKey {
             tool_name: tool_name.to_string(),
@@ -427,6 +414,73 @@ mod tests {
         };
         s.timestamp = 1;
         AgentMessage::System(s)
+    }
+
+    #[test]
+    fn batch_51_page_starts_a_new_streak() {
+        let t = StallTracker::new();
+        let read = |offset| {
+            t.observe(
+                "read",
+                &json!({"path":"a","offset":offset}),
+                "same",
+                false,
+                1,
+            )
+        };
+        for i in 1..=6 {
+            assert!(read(i).is_none());
+        }
+        assert!(read(6).is_none());
+        assert!(read(6).is_some());
+        assert!(read(7).is_none());
+    }
+
+    #[test]
+    fn batch_51_content_and_named_sections_are_both_fingerprinted() {
+        let fingerprint = |body: &str| {
+            let mut msg = sys_msg("rules", "unchanged");
+            if let AgentMessage::System(s) = &mut msg {
+                s.content = MessageContent::Text(body.into());
+            }
+            fingerprint_request(
+                &AgentContext {
+                    messages: vec![msg],
+                    tools: vec![],
+                },
+                &Model::new("m", "faux", "faux", ""),
+                ThinkingLevel::Low,
+                0,
+            )
+            .system_sections
+        };
+        assert_ne!(fingerprint("first"), fingerprint("second"));
+        assert!(fingerprint("first").contains_key("rules"));
+    }
+
+    #[tokio::test]
+    async fn batch_51_fingerprint_includes_extension_override() {
+        use crate::extensions::{
+            tests::{session_with, TestExt},
+            ExtensionRunner,
+        };
+        let runner = ExtensionRunner::new(vec![Arc::new(TestExt::default())]);
+        let (s, faux, _dir) = session_with(
+            runner,
+            vec![pi_ai::providers::faux::FauxResponse::text("ok")],
+        );
+        *s.settings.write() =
+            SettingsManager::in_memory(json!({"experimental":{"cacheTelemetry":true}}));
+        s.prompt("test", vec![]).await.unwrap();
+        assert!(serde_json::to_string(&faux.requests.lock().unwrap()[0])
+            .unwrap()
+            .contains("OVERRIDE"));
+        let state = s.telemetry.state.lock().unwrap();
+        let fp = state.last_request.as_ref().unwrap();
+        assert_eq!(
+            fp.system_sections.get("content"),
+            Some(&sha256_hex(b"OVERRIDE"))
+        );
     }
 
     #[test]

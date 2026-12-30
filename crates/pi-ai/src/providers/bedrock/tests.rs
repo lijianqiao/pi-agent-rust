@@ -7,6 +7,29 @@ use tokio::sync::Mutex;
 /// Tests that touch AWS environment variables run one at a time.
 static ENV: Mutex<()> = Mutex::const_new(());
 
+#[test]
+fn batch_51_bedrock_uses_reported_total_or_saturated_fallback() {
+    let m = model("", "test");
+    let (mut w, _s) = AssistantStream::channel(&m);
+    let mut state = State {
+        model: &m,
+        open: None,
+        redacted: vec![],
+        redacted_bytes: 0,
+        stop: None,
+    };
+    for total in [Some(123), None] {
+        state
+            .handle(
+                &mut w,
+                "metadata",
+                &json!({"usage":{"inputTokens":u64::MAX,"outputTokens":1,"totalTokens":total}}),
+            )
+            .unwrap();
+        assert_eq!(w.partial.usage.total_tokens, total.unwrap_or(u64::MAX));
+    }
+}
+
 fn model(base: &str, id: &str) -> Model {
     let mut m = Model::new(id, BEDROCK_API, "amazon-bedrock", base);
     m.reasoning = true;

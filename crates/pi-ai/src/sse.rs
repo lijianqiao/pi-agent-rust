@@ -19,6 +19,7 @@ pub struct SseParser {
     buf: Vec<u8>,
     current: SseEvent,
     has_data: bool,
+    pending_cr: bool,
     failed: bool,
 }
 
@@ -33,7 +34,15 @@ impl SseParser {
             return out;
         }
         let mut tail = chunk;
-        while let Some(pos) = tail.iter().position(|&b| b == b'\n') {
+        while !tail.is_empty() {
+            // CR 立即结束一行；只吞紧随其后的一个 LF，允许二者分属不同块。
+            if std::mem::take(&mut self.pending_cr) {
+                tail = tail.strip_prefix(b"\n").unwrap_or(tail);
+            }
+            let Some(pos) = tail.iter().position(|&b| matches!(b, b'\r' | b'\n')) else {
+                break;
+            };
+            self.pending_cr = tail[pos] == b'\r';
             if self.buf.len().saturating_add(pos) > MAX_LINE {
                 self.failed = true;
                 return out;
@@ -41,17 +50,11 @@ impl SseParser {
             let line = &tail[..pos];
             tail = &tail[pos + 1..];
             if self.buf.is_empty() {
-                self.line(
-                    &String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line)),
-                    &mut out,
-                );
+                self.line(&String::from_utf8_lossy(line), &mut out);
             } else {
                 let mut buf = std::mem::take(&mut self.buf);
                 buf.extend_from_slice(line);
-                self.line(
-                    &String::from_utf8_lossy(buf.strip_suffix(b"\r").unwrap_or(&buf)),
-                    &mut out,
-                );
+                self.line(&String::from_utf8_lossy(&buf), &mut out);
                 buf.clear();
                 if buf.capacity() > 65536 {
                     buf.shrink_to(65536);
@@ -77,11 +80,10 @@ impl SseParser {
     /// Flush a trailing event without a final blank line.
     pub fn finish(&mut self) -> Vec<SseEvent> {
         let mut out = vec![];
+        self.pending_cr = false;
         if !self.buf.is_empty() {
-            let line = String::from_utf8_lossy(&std::mem::take(&mut self.buf))
-                .trim_end_matches('\r')
-                .to_string();
-            self.line(&line, &mut out);
+            let line = std::mem::take(&mut self.buf);
+            self.line(&String::from_utf8_lossy(&line), &mut out);
         }
         self.line("", &mut out);
         out
@@ -199,6 +201,27 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batch_51_sse_all_line_endings_at_every_chunk_boundary() {
+        let bytes =
+            "event: go\rdata: 一\r\ndata: 二\r\rdata: three\n\ndata: four\r\n\r\n".as_bytes();
+        for i in 0..=bytes.len() {
+            let mut p = SseParser::new();
+            let mut events = p.feed(&bytes[..i]);
+            events.extend(p.feed(&[]));
+            events.extend(p.feed(&bytes[i..]));
+            assert_eq!(
+                events.iter().map(|e| e.data.as_str()).collect::<Vec<_>>(),
+                ["一\n二", "three", "four"],
+                "切点 {i}"
+            );
+            assert_eq!(events[0].event.as_deref(), Some("go"));
+            assert!(p.finish().is_empty());
+        }
+        let mut p = SseParser::new();
+        assert_eq!(p.feed(b"data: a\r\r").len(), 1);
+    }
+
     #[test]
     fn parses_events_across_chunks() {
         let mut p = SseParser::new();

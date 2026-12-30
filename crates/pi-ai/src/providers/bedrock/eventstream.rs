@@ -57,7 +57,7 @@ impl Decoder {
         }
         let total = u32_at(&self.buf, 0) as usize;
         let headers_len = u32_at(&self.buf, 4) as usize;
-        if !(16..=MAX_MESSAGE).contains(&total) || headers_len + 16 > total {
+        if !(16..=MAX_MESSAGE).contains(&total) || headers_len > total - 16 {
             return Err(format!("Invalid event stream frame (length {total})"));
         }
         if crc32fast::hash(&self.buf[..8]) != u32_at(&self.buf, 8) {
@@ -70,8 +70,9 @@ impl Decoder {
         if crc32fast::hash(&frame[..total - 4]) != u32_at(&frame, total - 4) {
             return Err("Event stream message checksum mismatch".into());
         }
-        let headers = parse_headers(&frame[12..12 + headers_len])?;
-        let payload = frame[12 + headers_len..total - 4].to_vec();
+        let end = 12usize.checked_add(headers_len).ok_or("事件流帧头过长")?;
+        let headers = parse_headers(&frame[12..end])?;
+        let payload = frame[end..total - 4].to_vec();
         Ok(Some(Message { headers, payload }))
     }
 }
@@ -152,6 +153,24 @@ pub fn encode_event(event: &str, payload: &serde_json::Value) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_51_invalid_frame_lengths_rejected_before_crc_and_slicing() {
+        for (total, headers) in [
+            (0u32, 0u32),
+            (15, 0),
+            (16, 1),
+            (16, u32::MAX),
+            (MAX_MESSAGE as u32, u32::MAX),
+            (u32::MAX, 0),
+        ] {
+            let mut d = Decoder::default();
+            d.push(&total.to_be_bytes());
+            d.push(&headers.to_be_bytes());
+            d.push(&[0; 4]);
+            assert!(d.next_message().unwrap_err().contains("length"));
+        }
+    }
 
     #[test]
     fn round_trips_and_splits_frames() {

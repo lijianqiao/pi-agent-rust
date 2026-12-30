@@ -623,6 +623,17 @@ impl BatchDiagnosticsRunner {
         output.finish();
         output.close_temp_file(cancel).await;
         let snapshot = output.snapshot(true);
+        // 仅失败退出和超时结果会发布日志路径。其余分支（包括未核实、取消）不保留全文。
+        if matches!(
+            exec,
+            Ok(ExecOutcome::Exited(Some(0)) | ExecOutcome::Aborted) | Err(_)
+        ) {
+            if let Some(OutputFileResult::Saved(path) | OutputFileResult::Partial(path)) =
+                &snapshot.full_output_file
+            {
+                let _ = tokio::fs::remove_file(path).await;
+            }
+        }
         let log_path = match &snapshot.full_output_file {
             Some(OutputFileResult::Saved(p)) => Some(p.clone()),
             _ => None,
@@ -938,6 +949,48 @@ mod tests {
         ] {
             assert!(!command_may_mutate_files(cmd), "{cmd}");
         }
+    }
+
+    #[test]
+    fn batch_51_diagnostic_log_ownership() {
+        // 子进程独占临时目录，不扫描或删除其他会话的日志。
+        if std::env::var_os("PI_TEST_DIAG_CHILD").is_none() {
+            let tmp = tempfile::tempdir().unwrap();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("batch_51_diagnostic_log_ownership")
+                .arg("--nocapture")
+                .env("PI_TEST_DIAG_CHILD", "1")
+                .env("TMP", tmp.path())
+                .env("TEMP", tmp.path())
+                .env("TMPDIR", tmp.path())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            use crate::settings::SettingsManager;
+            let dir=tempfile::tempdir().unwrap();
+            let project=dir.path().join(".pi");
+            std::fs::create_dir_all(&project).unwrap();
+            for (suffix,keep) in [("",false),("; true",false),("; exit 1",true)] {
+                let command=format!("printf '%060000d' 1{suffix}");
+                std::fs::write(project.join("settings.json"),json!({"experimental":{"batchDiagnostics":true},"diagnostics":{"command":command}}).to_string()).unwrap();
+                let settings=Arc::new(SharedSettings::new(SettingsManager::for_project(dir.path(),Some(&dir.path().join("agent")),true)));
+                let tracker=Arc::new(VerificationTracker::new());
+                let runner=BatchDiagnosticsRunner::new(dir.path().to_owned(),true,settings,tracker.clone());
+                tracker.note_mutation();
+                let result=runner.run_once(&CancellationToken::new()).await.unwrap();
+                assert_eq!(result.passed,suffix.is_empty());
+                let logs=std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().filter(|e|e.file_name().to_string_lossy().starts_with("pi-diag-")).collect::<Vec<_>>();
+                assert_eq!(logs.len(),usize::from(keep),"{suffix}");
+                if keep {assert!(result.text.contains(logs[0].path().to_str().unwrap()));}
+            }
+        });
     }
 
     #[tokio::test]

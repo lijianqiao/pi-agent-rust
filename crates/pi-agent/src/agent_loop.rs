@@ -495,8 +495,19 @@ async fn stream_assistant_response(
     let messages = hooks
         .transform_context(context.messages.clone(), cancel)
         .await;
+    // 仅观察临时投影，不把扩展的单次变更写回会话上下文。
+    let transformed = AgentContext {
+        messages,
+        tools: context.tools.clone(),
+    };
+    hooks.observe_request(&PrepareRequestContext {
+        context: &transformed,
+        model: &config.model,
+        thinking_level: config.reasoning.unwrap_or(ThinkingLevel::Off),
+    });
     // (b) 转成 LLM 消息（AgentMessage[] → Message[]）：自定义消息在这里转成 user 消息或丢弃。
-    let llm_messages = hooks.convert_to_llm(&messages).await;
+    let llm_messages = hooks.convert_to_llm(&transformed.messages).await;
+    drop(transformed);
     let llm_context = Context {
         messages: llm_messages,
     };

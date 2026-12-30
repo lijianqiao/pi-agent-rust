@@ -828,6 +828,9 @@ impl AgentHooks for RunHooks {
     ) -> Option<TurnDecision> {
         self.inner.finish_turn(turn, cancel).await
     }
+    fn observe_request(&self, request: &PrepareRequestContext<'_>) {
+        self.inner.observe_request(request);
+    }
     async fn prepare_request(
         &self,
         request: &PrepareRequestContext<'_>,
