@@ -154,7 +154,7 @@ async fn run(
     let deadline = Instant::now() + Duration::from_millis(ms);
     let child = cancel.child_token();
     let _guard = child.clone().drop_guard();
-    let job = tokio::task::spawn_blocking(move || {
+    let mut job = tokio::task::spawn_blocking(move || {
         ensure!(
             !child.is_cancelled() && Instant::now() < deadline,
             "Codemode cancelled or timed out"
@@ -208,27 +208,33 @@ async fn run(
                 handle.block_on(async {
                     let assistant = AssistantMessage::default();
                     let opts = RunToolCallOptions {
-                        tools:&context.tools, context:&context, assistant_message:&assistant, hooks:&hooks, cancel:token, on_update:None,
+                        tools:&context.tools, context:&context, assistant_message:&assistant, hooks:&hooks, cancel:token.clone(), on_update:None,
                     };
-                    tokio::select! {
+                    let execution = run_tool_call(&call, opts);
+                    tokio::pin!(execution);
+                    let reason = tokio::select! {
                         biased;
-                        _ = child.cancelled() => json!({"error":"Cancelled"}),
-                        _ = tokio::time::sleep_until(deadline) => json!({"error":"Timed out"}),
-                        res = run_tool_call(&call, opts) => {
+                        _ = child.cancelled() => "Cancelled",
+                        _ = tokio::time::sleep_until(deadline) => "Timed out",
+                        res = &mut execution => {
                             if let Some((outer_id, tel)) = &telemetry {
                                 counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 tel.record_codemode_inner_call(outer_id, &call.name, res.is_error);
                             }
                             let msg = res.result.content.iter().filter_map(Content::as_text).collect::<Vec<_>>().join("\n");
-                            if let Some(value) = res.result.details.get("structuredContent").filter(|_| !res.is_error || call.name == "bash") {
+                            return if let Some(value) = res.result.details.get("structuredContent").filter(|_| !res.is_error || call.name == "bash") {
                                 json!({"value":value})
                             } else if res.is_error { json!({"error":msg}) }
                             else if let Some(image) = res.result.content.iter().find(|c| matches!(c, Content::Image(_))) {
                                 json!({"value":image})
                             }
-                            else { json!({"value":msg}) }
+                            else { json!({"value":msg}) };
                         }
-                    }
+                    };
+                    // 继续轮询原调用，给进程树和扩展取消协议留出收尾时间。
+                    token.cancel();
+                    let _ = tokio::time::timeout(Duration::from_millis(2250), execution).await;
+                    json!({"error":reason})
                 }).to_string()
             })?;
             ctx.globals().set("__call", bridge)?;
@@ -250,11 +256,14 @@ async fn run(
         let output = result["value"].as_str().unwrap_or("");
         Ok(output.chars().take(50_000).collect())
     });
-    tokio::select! {
-        _ = cancel.cancelled() => bail!("Codemode cancelled"),
-        _ = tokio::time::sleep_until(deadline) => bail!("Codemode timed out"),
-        result = job => result?,
-    }
+    let reason = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => "Codemode cancelled",
+        _ = tokio::time::sleep_until(deadline) => "Codemode timed out",
+        result = &mut job => return result?,
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(2500), job).await;
+    bail!("{reason}")
 }
 
 #[cfg(test)]
@@ -322,6 +331,52 @@ mod tests {
             .unwrap(),
             "7"
         );
+    }
+
+    #[tokio::test]
+    async fn batch_13_cancel_waits_for_nested_cleanup() {
+        struct Probe(CancellationToken, CancellationToken);
+        #[async_trait]
+        impl AgentTool for Probe {
+            fn name(&self) -> &str {
+                "probe"
+            }
+            fn description(&self) -> &str {
+                "取消测试"
+            }
+            fn parameters(&self) -> Value {
+                json!({"type":"object","properties":{}})
+            }
+            async fn execute(
+                &self,
+                _: &str,
+                _: Value,
+                cancel: CancellationToken,
+                _: ToolUpdateFn,
+            ) -> Result<AgentToolResult> {
+                self.0.cancel();
+                cancel.cancelled().await;
+                tokio::task::yield_now().await;
+                self.1.cancel();
+                Ok(AgentToolResult::text("stopped"))
+            }
+        }
+        let started = CancellationToken::new();
+        let cleaned = CancellationToken::new();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run(
+            "await tools.probe()".into(),
+            vec![Arc::new(Probe(started.clone(), cleaned.clone()))],
+            hooks(),
+            None,
+            cancel.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), started.cancelled())
+            .await
+            .unwrap();
+        cancel.cancel();
+        assert!(task.await.unwrap().is_err());
+        assert!(cleaned.is_cancelled());
     }
 
     #[tokio::test]

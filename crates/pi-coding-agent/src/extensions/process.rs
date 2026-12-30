@@ -286,6 +286,13 @@ impl Extension for ProcessExtension {
             .lock()
             .unwrap()
             .insert(tool_call_id.to_string(), on_update);
+        struct UpdateGuard<'a>(&'a Mutex<HashMap<String, ToolUpdateFn>>, &'a str);
+        impl Drop for UpdateGuard<'_> {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().remove(self.1);
+            }
+        }
+        let _update = UpdateGuard(&self.updates, tool_call_id);
         let params =
             json!({"name": name, "toolCallId": tool_call_id, "args": args, "context": ctx});
         let call = self.call("tool/execute", params, None);
@@ -310,7 +317,6 @@ impl Extension for ProcessExtension {
                 }
             }
         };
-        self.updates.lock().unwrap().remove(tool_call_id);
         Ok(serde_json::from_value(r?)?)
     }
     async fn execute_command(&self, name: &str, args: &str, ctx: Value) -> anyhow::Result<()> {

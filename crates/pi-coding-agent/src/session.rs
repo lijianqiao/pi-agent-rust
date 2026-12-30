@@ -552,7 +552,11 @@ impl AgentSession {
     }
 
     /// 解析后只返回本次运行的请求快照，不向共享 Agent 写入凭据。
-    async fn request_snapshot(&self, model: &Model) -> Result<pi_agent::RunRequest, String> {
+    async fn request_snapshot(
+        &self,
+        model: &Model,
+        cancel: &pi_ai::CancellationToken,
+    ) -> Result<pi_agent::RunRequest, String> {
         self.registry.ensure_fresh(&model.provider).await?;
         match self.registry.request_auth_async(model).await {
             RequestAuth::Err(e) => Err(e),
@@ -566,6 +570,7 @@ impl AgentSession {
                     m.base_url = url;
                 }
                 Ok(self.agent.bind_request(m, |o| {
+                    o.cancel = cancel.clone();
                     o.api_key = api_key;
                     o.headers = headers.into_iter().map(|(k, v)| (k, Some(v))).collect();
                 }))
@@ -573,7 +578,16 @@ impl AgentSession {
         }
     }
 
+    pub(crate) fn stop_background_work(&self) {
+        self.run.shutdown.cancel();
+        self.abort();
+        self.abort_bash();
+    }
+
     pub fn abort(&self) {
+        if let Some(cancel) = self.run.dispatch_cancel.lock().unwrap().as_ref() {
+            cancel.cancel();
+        }
         self.abort_retry();
         if let Some(c) = &*self.run.compaction_cancel.lock().unwrap() {
             c.cancel();
@@ -582,6 +596,8 @@ impl AgentSession {
     }
 
     pub async fn wait_for_idle(&self) {
+        // 包括首个 Agent 调用之前的鉴权、压缩和扩展钩子。
+        let _guard = self.run.busy.lock().await;
         self.agent.wait_for_idle().await;
     }
 }

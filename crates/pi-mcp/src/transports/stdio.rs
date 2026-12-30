@@ -7,8 +7,7 @@
 //! leave the real server behind.
 
 use super::{
-    McpTransport, SendOptions, TransportEvent, TransportEventSender, TransportEvents,
-    DEFAULT_MAX_MESSAGE_BYTES,
+    McpTransport, SendOptions, TransportEvent, TransportEvents, DEFAULT_MAX_MESSAGE_BYTES,
 };
 use crate::jsonrpc::{JsonRpcMessage, McpError};
 use async_trait::async_trait;
@@ -20,6 +19,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 const DEFAULT_MAX_STDERR_BYTES: usize = 64 * 1024;
 const DEFAULT_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -107,17 +107,22 @@ impl LineReader {
 }
 
 struct Running {
-    child: Arc<tokio::sync::Mutex<Option<Child>>>,
+    stop: CancellationToken,
     stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
     pid: Option<u32>,
-    /// Resolves when stdout is done (the server exited or closed it).
+    /// 只在监督任务完成子进程回收后唤醒关闭方。
     exited: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
 }
 
 pub struct StdioTransport {
     pub options: StdioTransportOptions,
     running: Mutex<Option<Running>>,
-    events: Mutex<Option<TransportEventSender>>,
     stderr: Arc<Mutex<Vec<u8>>>,
     started: Mutex<bool>,
     closed: Mutex<bool>,
@@ -128,7 +133,6 @@ impl StdioTransport {
         Self {
             options,
             running: Mutex::new(None),
-            events: Mutex::new(None),
             stderr: Arc::new(Mutex::new(Vec::new())),
             started: Mutex::new(false),
             closed: Mutex::new(false),
@@ -138,24 +142,85 @@ impl StdioTransport {
     pub fn pid(&self) -> Option<u32> {
         self.running.lock().unwrap().as_ref().and_then(|r| r.pid)
     }
-
-    fn emit(&self, event: TransportEvent) {
-        if let Some(tx) = self.events.lock().unwrap().as_ref() {
-            let _ = tx.send(event);
-        }
-    }
 }
 
 #[cfg(unix)]
 fn signal_group(pid: Option<u32>, signal: i32) {
     if let Some(pid) = pid {
-        // Negative pid: the whole process group the server leads.
+        // SAFETY: 只向本次创建的独立进程组发信号，不能回退到已被复用的单个 PID。
         unsafe {
-            if libc::kill(-(pid as i32), signal) != 0 {
-                libc::kill(pid as i32, signal);
-            }
+            libc::kill(-(pid as i32), signal);
         }
     }
+}
+
+#[cfg(windows)]
+fn server_job(child: &Child) -> std::io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::*;
+    let process = child
+        .raw_handle()
+        .ok_or_else(|| std::io::Error::other("MCP 子进程句柄无效"))?;
+    // SAFETY: 创建匿名作业；返回值非空后交给 OwnedHandle 独占。
+    let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if raw.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: 已确认返回的是有效的、由调用方负责关闭的句柄。
+    let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: 结构体类型与大小一致，进程和作业句柄在调用期间有效。
+    if unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        )
+    } == 0
+        || unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(job)
+}
+
+// 只有这个任务持有 Child。stdout 提前关闭只请求关停，不接管进程句柄。
+async fn supervise(
+    mut child: Child,
+    stdin: Arc<tokio::sync::Mutex<Option<ChildStdin>>>,
+    stop: CancellationToken,
+    budget: Duration,
+    #[cfg(windows)] job: std::os::windows::io::OwnedHandle,
+) {
+    #[cfg(unix)]
+    let pid = child.id();
+    let exited = tokio::select! {
+        result = child.wait() => result.is_ok(),
+        _ = stop.cancelled() => false,
+    };
+    stop.cancel();
+    if !exited {
+        if let Ok(mut pipe) = stdin.try_lock() {
+            pipe.take();
+        }
+        let grace = STDIN_CLOSE_GRACE.min(budget / 3);
+        if !matches!(tokio::time::timeout(grace, child.wait()).await, Ok(Ok(_))) {
+            #[cfg(unix)]
+            signal_group(pid, libc::SIGTERM);
+            #[cfg(unix)]
+            let _ = tokio::time::timeout(budget / 3, child.wait()).await;
+            #[cfg(unix)]
+            signal_group(pid, libc::SIGKILL);
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+    }
+    #[cfg(unix)]
+    signal_group(pid, libc::SIGKILL);
+    #[cfg(windows)]
+    drop(job);
 }
 
 #[async_trait]
@@ -194,12 +259,14 @@ impl McpTransport for StdioTransport {
             McpError::Io(format!("Failed to start MCP server `{}`: {e}", o.command))
         })?;
         let pid = child.id();
-        let stdin = child.stdin.take();
-        let mut stdout = child.stdout.take().expect("piped stdout");
-        let mut stderr = child.stderr.take().expect("piped stderr");
+        #[cfg(windows)]
+        let job =
+            server_job(&child).map_err(|e| McpError::Io(format!("无法创建 MCP 作业：{e}")))?;
+        let stdin = Arc::new(tokio::sync::Mutex::new(child.stdin.take()));
+        let mut stdout = child.stdout.take().ok_or_else(McpError::closed)?;
+        let mut stderr = child.stderr.take().ok_or_else(McpError::closed)?;
 
         let (tx, rx) = mpsc::unbounded_channel();
-        *self.events.lock().unwrap() = Some(tx.clone());
 
         // stderr: a bounded tail.
         let tail = self.stderr.clone();
@@ -222,8 +289,8 @@ impl McpTransport for StdioTransport {
         // stdout: messages, then Closed once the server is gone.
         let (exit_tx, exit_rx) = tokio::sync::watch::channel(false);
         let max = o.max_message_bytes.unwrap_or(DEFAULT_MAX_MESSAGE_BYTES);
-        let child = Arc::new(tokio::sync::Mutex::new(Some(child)));
-        let child_for_reader = child.clone();
+        let stop = CancellationToken::new();
+        let reader_stop = stop.clone();
         tokio::spawn(async move {
             let mut reader = LineReader::new(max);
             let mut buf = vec![0u8; 64 * 1024];
@@ -243,85 +310,82 @@ impl McpTransport for StdioTransport {
             if let Some(e) = reader.end() {
                 let _ = tx.send(TransportEvent::Error(e));
             }
-            if let Some(mut c) = child_for_reader.lock().await.take() {
-                let _ = c.wait().await;
-            }
-            let _ = exit_tx.send(true);
+            reader_stop.cancel();
             let _ = tx.send(TransportEvent::Closed);
         });
-
-        *self.running.lock().unwrap() = Some(Running {
+        let timeout = o.close_timeout.unwrap_or(DEFAULT_CLOSE_TIMEOUT);
+        let supervisor = supervise(
             child,
-            stdin: Arc::new(tokio::sync::Mutex::new(stdin)),
+            stdin.clone(),
+            stop.clone(),
+            timeout,
+            #[cfg(windows)]
+            job,
+        );
+        tokio::spawn(async move {
+            supervisor.await;
+            exit_tx.send_replace(true);
+        });
+        let running = Running {
+            stop,
+            stdin,
             pid,
             exited: exit_rx,
-        });
+        };
+        let closed = self.closed.lock().unwrap();
+        if *closed {
+            return Err(McpError::closed());
+        }
+        *self.running.lock().unwrap() = Some(running);
         Ok(rx)
     }
 
-    async fn send(&self, message: JsonRpcMessage, _options: SendOptions) -> Result<(), McpError> {
-        if *self.closed.lock().unwrap() {
-            return Err(McpError::closed());
-        }
-        let stdin = match self.running.lock().unwrap().as_ref() {
-            Some(r) => r.stdin.clone(),
+    async fn send(&self, message: JsonRpcMessage, options: SendOptions) -> Result<(), McpError> {
+        let (stdin, stop) = match self.running.lock().unwrap().as_ref() {
+            Some(r) => (r.stdin.clone(), r.stop.clone()),
             None => return Err(McpError::closed()),
         };
-        let mut guard = stdin.lock().await;
-        let Some(stdin) = guard.as_mut() else {
-            return Err(McpError::closed());
+        let cancel = options.cancel.unwrap_or_default();
+        let mut guard = tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Err(McpError::closed()),
+            _ = cancel.cancelled() => return Err(McpError::aborted()),
+            guard = stdin.lock() => guard,
         };
+        let pipe = guard.as_mut().ok_or_else(McpError::closed)?;
         let mut line = message.to_json();
         line.push('\n');
-        // A write to a server that is gone (EPIPE) means the connection is lost.
-        stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|_| McpError::closed())?;
-        stdin.flush().await.map_err(|_| McpError::closed())
+        if cancel.is_cancelled() {
+            return Err(McpError::aborted());
+        }
+        // 写入一旦启动，失败、取消或外层超时丢弃 future 时都不能再复用可能残缺的帧。
+        let incomplete = stop.clone().drop_guard();
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Err(McpError::closed()),
+            _ = cancel.cancelled() => return Err(McpError::aborted()),
+            result = async { pipe.write_all(line.as_bytes()).await?; pipe.flush().await } => {
+                result.map_err(|_| McpError::closed())?;
+            }
+        }
+        incomplete.disarm();
+        Ok(())
     }
 
     async fn close(&self) {
-        {
-            let mut closed = self.closed.lock().unwrap();
-            if *closed {
-                return;
-            }
-            *closed = true;
-        }
-        let running = self.running.lock().unwrap().take();
-        let Some(running) = running else {
-            self.emit(TransportEvent::Closed);
-            return;
-        };
-        // 1. Close stdin and let the server exit on its own.
-        running.stdin.lock().await.take();
-        let mut exited = running.exited.clone();
-        let wait = |d: Duration| {
-            let mut exited = exited.clone();
-            async move {
-                let _ = tokio::time::timeout(d, exited.wait_for(|e| *e)).await;
-                *exited.borrow()
-            }
-        };
         let timeout = self.options.close_timeout.unwrap_or(DEFAULT_CLOSE_TIMEOUT);
-        let grace = STDIN_CLOSE_GRACE.min(timeout);
-        if !wait(grace).await {
-            // 2. SIGTERM, then 3. SIGKILL.
-            #[cfg(unix)]
-            signal_group(running.pid, libc::SIGTERM);
-            if !wait(timeout).await {
-                #[cfg(unix)]
-                signal_group(running.pid, libc::SIGKILL);
-                if let Some(c) = running.child.lock().await.as_mut() {
-                    let _ = c.start_kill();
-                }
-                let _ = tokio::time::timeout(Duration::from_secs(1), exited.wait_for(|e| *e)).await;
-            }
-        }
-        // Children of the server that ignored stdin closing would otherwise outlive it.
-        #[cfg(unix)]
-        signal_group(running.pid, libc::SIGTERM);
+        let mut exited = {
+            let mut closed = self.closed.lock().unwrap();
+            *closed = true;
+            let running = self.running.lock().unwrap();
+            let Some(running) = running.as_ref() else {
+                return;
+            };
+            running.stop.cancel();
+            running.exited.clone()
+        };
+        let _ = tokio::time::timeout(timeout, exited.wait_for(|e| *e)).await;
+        self.running.lock().unwrap().take();
     }
 
     fn stderr_tail(&self) -> Option<String> {
@@ -333,6 +397,107 @@ impl McpTransport for StdioTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn bash_transport(script: &str) -> (StdioTransport, TransportEvents) {
+        let t = StdioTransport::new(StdioTransportOptions {
+            command: "bash".into(),
+            args: vec!["-c".into(), script.into()],
+            close_timeout: Some(Duration::from_millis(400)),
+            ..Default::default()
+        });
+        let events = t.start().await.unwrap();
+        (t, events)
+    }
+
+    #[tokio::test]
+    async fn batch_13_stdio_send_cancelled_while_waiting_for_lock() {
+        let (t, _events) = bash_transport("read -r line").await;
+        let stdin = t.running.lock().unwrap().as_ref().unwrap().stdin.clone();
+        let held = stdin.lock().await;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let send = t.send(
+            JsonRpcMessage::notification("noop", None),
+            SendOptions {
+                cancel: Some(cancel.clone()),
+                ..Default::default()
+            },
+        );
+        tokio::pin!(send);
+        assert!(tokio::time::timeout(Duration::from_millis(10), &mut send)
+            .await
+            .is_err());
+        cancel.cancel();
+        let result = tokio::time::timeout(Duration::from_millis(100), &mut send).await;
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(1), t.close())
+            .await
+            .unwrap();
+        assert!(matches!(result, Ok(Err(_))));
+    }
+
+    // Windows 的 Node 与 MSYS 可能另存 stdout 句柄，使用独立原生子进程制造真实 EOF。
+    #[cfg(windows)]
+    #[test]
+    fn stdout_eof_helper() {
+        use std::os::windows::io::AsRawHandle;
+        if std::env::var_os("PI_TEST_MCP_EOF_HELPER").is_none() {
+            return;
+        }
+        // SAFETY: 仅在专用测试子进程内关闭继承的输出管道，之后不再访问 stdout。
+        let closed = unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(std::io::stdout().as_raw_handle())
+        };
+        if closed == 0 {
+            std::process::exit(2);
+        }
+        eprintln!("stdout 已关闭");
+        std::thread::sleep(Duration::from_secs(4));
+        std::process::exit(0);
+    }
+
+    #[tokio::test]
+    async fn batch_13_stdio_stdout_eof_does_not_wait_for_live_server() {
+        #[cfg(not(windows))]
+        let (t, mut events) = bash_transport("exec 1>&-; exec sleep 4").await;
+        #[cfg(windows)]
+        let (t, mut events) = {
+            let t = StdioTransport::new(StdioTransportOptions {
+                command: std::env::current_exe()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                args: vec!["stdout_eof_helper".into(), "--nocapture".into()],
+                env: HashMap::from([("PI_TEST_MCP_EOF_HELPER".into(), "1".into())]),
+                close_timeout: Some(Duration::from_millis(500)),
+                ..Default::default()
+            });
+            let events = t.start().await.unwrap();
+            (t, events)
+        };
+        let exited = t.running.lock().unwrap().as_ref().unwrap().exited.clone();
+        let event = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match events.recv().await {
+                    Some(TransportEvent::Error(_)) => continue,
+                    event => break event,
+                }
+            }
+        })
+        .await;
+        let closed = tokio::time::timeout(Duration::from_secs(1), t.close()).await;
+        assert!(
+            matches!(event, Ok(Some(TransportEvent::Closed))),
+            "{event:?}, stderr: {:?}",
+            t.stderr_tail()
+        );
+        assert!(closed.is_ok());
+        assert!(*exited.borrow(), "关闭返回时子进程仍未回收");
+        #[cfg(windows)]
+        assert!(t
+            .stderr_tail()
+            .unwrap_or_default()
+            .contains("stdout 已关闭"));
+    }
 
     #[test]
     fn line_reader_frames_messages() {

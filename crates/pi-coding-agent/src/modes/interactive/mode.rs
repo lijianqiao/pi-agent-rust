@@ -166,11 +166,18 @@ pub struct InteractiveOptions {
     pub check_for_updates: bool,
 }
 
+struct QueuedPrompt {
+    id: u64,
+    text: String,
+    kind: &'static str,
+}
+
 /// The whole interactive UI. Driven by [`InteractiveUi::step`].
 pub struct InteractiveUi {
     tui: Tui,
     rt: Arc<SessionRuntime>,
     handle: tokio::runtime::Handle,
+    tasks: crate::modes::BackgroundTasks,
     tx: Sender<UiMsg>,
     rx: Receiver<UiMsg>,
     theme: Arc<Theme>,
@@ -199,9 +206,10 @@ pub struct InteractiveUi {
     loader: Option<Rc<RefCell<Loader>>>,
     last_status: Option<ComponentRef>,
     /// Steering/follow-up texts not yet delivered (shown above the editor).
-    queued: Vec<(String, &'static str)>,
-    /// Prompts typed while compacting; sent when it ends.
-    compaction_queue: Vec<String>,
+    queued: Vec<QueuedPrompt>,
+    next_prompt_id: u64,
+    /// 只存 ID，避免同文消息互相误删。
+    compaction_queue: Vec<u64>,
 
     tool_expanded: bool,
     hide_thinking: bool,
@@ -277,6 +285,7 @@ impl InteractiveUi {
             tui,
             rt,
             handle,
+            tasks: Default::default(),
             tx,
             rx,
             theme,
@@ -306,6 +315,7 @@ impl InteractiveUi {
             loader: None,
             last_status: None,
             queued: Vec::new(),
+            next_prompt_id: 0,
             compaction_queue: Vec::new(),
             tool_expanded: false,
             hide_thinking,
@@ -445,6 +455,7 @@ impl InteractiveUi {
         self.start(opts)?;
         while self.step(Duration::from_millis(16)) {}
         self.shutdown();
+        self.handle.block_on(self.tasks.drain());
         Ok(())
     }
 
@@ -473,7 +484,7 @@ impl InteractiveUi {
             let s = self.session();
             let tx = self.tx.clone();
             let msgs = opts.messages;
-            self.handle.spawn(async move {
+            self.tasks.spawn(&self.handle, async move {
                 s.wait_for_idle().await;
                 for m in msgs {
                     if let Err(e) = s.prompt(&m, vec![]).await {
@@ -555,8 +566,7 @@ impl InteractiveUi {
     }
 
     pub fn shutdown(&mut self) {
-        let s = self.session();
-        s.abort();
+        self.tasks.stop(&self.session());
         self.tui.stop();
     }
 
@@ -640,10 +650,63 @@ impl InteractiveUi {
         self.loader = None;
     }
 
+    fn enqueue(&mut self, text: String, kind: &'static str) {
+        self.next_prompt_id += 1;
+        let id = self.next_prompt_id;
+        if kind == "Queued" {
+            self.compaction_queue.push(id);
+        }
+        self.queued.push(QueuedPrompt { id, text, kind });
+    }
+
+    fn take_compaction_queue(&mut self) -> Vec<String> {
+        let ids = std::mem::take(&mut self.compaction_queue);
+        let mut texts = Vec::new();
+        self.queued.retain_mut(|q| {
+            if ids.binary_search(&q.id).is_err() {
+                return true;
+            }
+            texts.push(std::mem::take(&mut q.text));
+            false
+        });
+        texts
+    }
+
+    fn restore_draft(&mut self, mut texts: Vec<String>) {
+        if !texts.is_empty() {
+            let draft = self.editor.borrow().expanded_text();
+            if !draft.is_empty() {
+                texts.push(draft);
+            }
+            self.editor.borrow_mut().set_text(&texts.join("\n\n"));
+        }
+        self.refresh_pending();
+    }
+
+    fn dequeue(&mut self) -> bool {
+        let (steer, follow) = self.session().clear_queue();
+        let mut steer = steer.into_iter();
+        let mut follow = follow.into_iter();
+        let mut texts = Vec::new();
+        for q in self.queued.drain(..) {
+            let text = match q.kind {
+                "Queued" => Some(q.text),
+                "Steering" => steer.next(),
+                _ => follow.next(),
+            };
+            texts.extend(text);
+        }
+        self.compaction_queue.clear();
+        texts.extend(steer.chain(follow));
+        let restored = !texts.is_empty();
+        self.restore_draft(texts);
+        restored
+    }
+
     fn refresh_pending(&mut self) {
         let mut p = self.pending.borrow_mut();
         p.clear();
-        for (text, kind) in &self.queued {
+        for QueuedPrompt { text, kind, .. } in &self.queued {
             let line = format!(
                 "{} {}",
                 self.theme.fg("dim", &format!("{kind}:")),
@@ -887,7 +950,11 @@ impl InteractiveUi {
                 AgentMessage::User(u) => {
                     // A queued steering/follow-up message was delivered.
                     let text = u.content.text();
-                    if let Some(i) = self.queued.iter().position(|(q, _)| *q == text) {
+                    if let Some(i) = self
+                        .queued
+                        .iter()
+                        .position(|q| q.kind != "Queued" && q.text == text)
+                    {
                         self.queued.remove(i);
                         self.refresh_pending();
                     }
@@ -1011,7 +1078,8 @@ impl InteractiveUi {
                 error_message,
                 ..
             } => {
-                let continuing = !aborted && (self.session().is_streaming() || will_retry);
+                let failed = aborted || error_message.is_some() || result.is_none();
+                let continuing = !failed && (self.session().is_streaming() || will_retry);
                 if continuing {
                     self.set_loader("Working... (escape to interrupt)");
                 } else {
@@ -1025,12 +1093,15 @@ impl InteractiveUi {
                     self.live_compaction_notice_tokens = Some(result.tokens_before);
                     self.render_session(false);
                 }
-                // Prompts typed while compacting go out now (steer if a run continues).
-                for text in std::mem::take(&mut self.compaction_queue) {
-                    self.queued.retain(|(q, _)| *q != text);
+                let queued = self.take_compaction_queue();
+                if failed {
+                    self.restore_draft(queued);
+                    return;
+                }
+                for text in queued {
                     if continuing {
                         self.session().steer(&text, vec![]);
-                        self.queued.push((text, "Steering"));
+                        self.enqueue(text, "Steering");
                     } else {
                         self.send_prompt(text, vec![]);
                     }
@@ -1084,22 +1155,16 @@ impl InteractiveUi {
             Action::Interrupt => {
                 if self.running_bash.is_some() {
                     s.abort_bash();
-                } else if s.is_streaming() || s.is_compacting() || self.loader.is_some() {
-                    // Abort and put undelivered queued messages back into the editor.
-                    let (steer, follow) = s.clear_queue();
+                }
+                if s.run_busy()
+                    || s.is_streaming()
+                    || s.is_compacting()
+                    || self.loader.is_some()
+                    || !self.compaction_queue.is_empty()
+                {
                     s.abort();
-                    let restored: Vec<String> = steer.into_iter().chain(follow).collect();
-                    self.queued.clear();
-                    self.refresh_pending();
-                    if !restored.is_empty() {
-                        let cur = self.editor.borrow().text();
-                        let mut all = restored;
-                        if !cur.is_empty() {
-                            all.push(cur);
-                        }
-                        self.editor.borrow_mut().set_text(&all.join("\n\n"));
-                    }
-                } else if self.editor.borrow().text().is_empty() {
+                    self.dequeue();
+                } else if self.running_bash.is_none() && self.editor.borrow().text().is_empty() {
                     let now = Instant::now();
                     let double = self
                         .last_escape
@@ -1191,7 +1256,7 @@ impl InteractiveUi {
                 if s.is_streaming() && text.split_whitespace().next() != Some("/login") {
                     self.editor.borrow_mut().add_to_history(&text);
                     s.follow_up(&text, vec![]);
-                    self.queued.push((text, "Follow-up"));
+                    self.enqueue(text, "Follow-up");
                     self.refresh_pending();
                 } else {
                     self.handle_submit(text);
@@ -1199,14 +1264,8 @@ impl InteractiveUi {
             }
             Action::SelectModel => self.open_model_picker(""),
             Action::Dequeue => {
-                let (steer, follow) = s.clear_queue();
-                let restored: Vec<String> = steer.into_iter().chain(follow).collect();
-                self.queued.clear();
-                self.refresh_pending();
-                if restored.is_empty() {
+                if !self.dequeue() {
                     self.show_status("No queued messages");
-                } else {
-                    self.editor.borrow_mut().set_text(&restored.join("\n\n"));
                 }
             }
         }
@@ -1250,14 +1309,13 @@ impl InteractiveUi {
         let s = self.session();
         self.editor.borrow_mut().add_to_history(&text);
         if s.is_compacting() {
-            self.compaction_queue.push(text.clone());
-            self.queued.push((text, "Queued"));
+            self.enqueue(text, "Queued");
             self.refresh_pending();
             return;
         }
         if s.is_streaming() {
             s.steer(&text, vec![]);
-            self.queued.push((text, "Steering"));
+            self.enqueue(text, "Steering");
             self.refresh_pending();
             return;
         }
@@ -1269,7 +1327,7 @@ impl InteractiveUi {
         self.pending_prompts += 1;
         let s = self.session();
         let tx = self.tx.clone();
-        self.handle.spawn(async move {
+        self.tasks.spawn(&self.handle, async move {
             if let Err(e) = s.prompt(&text, images).await {
                 let _ = tx.send(UiMsg::Error(e));
             }
@@ -1291,7 +1349,7 @@ impl InteractiveUi {
         self.running_bash = Some(v);
         let s = self.session();
         let tx = self.tx.clone();
-        self.handle.spawn(async move {
+        self.tasks.spawn(&self.handle, async move {
             let chunk_tx = tx.clone();
             let r = s
                 .execute_bash(&command, exclude, move |c| {
@@ -1364,7 +1422,7 @@ impl InteractiveUi {
             "compact" => {
                 let instructions = (!arg.is_empty()).then(|| arg.to_string());
                 let tx = self.tx.clone();
-                self.handle.spawn(async move {
+                self.tasks.spawn(&self.handle, async move {
                     // Errors also arrive as a compaction_end event.
                     let _ = s.compact(instructions.as_deref()).await;
                     let _ = tx;
@@ -1506,10 +1564,11 @@ impl InteractiveUi {
         }
         self.hide_thinking = settings.hide_thinking_block();
         drop(settings);
+        let restored = self.take_compaction_queue();
         self.queued.clear();
-        self.compaction_queue.clear();
         self.clear_loader();
         self.editor.borrow_mut().set_text("");
+        self.restore_draft(restored);
         self.setup_autocomplete();
         self.apply_theme(theme(), true);
         for warning in warnings {
@@ -2710,6 +2769,38 @@ mod tests {
         assert!(!screen(&term).contains("[earlier messages compacted]"));
         assert_eq!(s.session_manager.lock().unwrap().entries().len(), count);
         ui.shutdown();
+    }
+
+    #[tokio::test]
+    async fn batch_13_compaction_cancel_restores_drafts_without_resending() {
+        for action in [Some(Action::Interrupt), Some(Action::Dequeue), None] {
+            let term = VirtualTerminal::new(100, 40);
+            let (mut ui, _dir) = make_ui(&term);
+            ui.handle_session_event(SessionEvent::CompactionStart {
+                reason: CompactionReason::Manual,
+            });
+            for text in ["first", "first", "last"] {
+                ui.enqueue(text.into(), "Queued");
+            }
+            ui.editor.borrow_mut().set_text("draft");
+            if let Some(a) = action {
+                ui.handle_action(a);
+            }
+            ui.handle_session_event(compaction_end(1, true, None));
+            assert_eq!(ui.pending_prompts, 0);
+            assert_eq!(ui.editor.borrow().text(), "first\n\nfirst\n\nlast\n\ndraft");
+            assert!(ui.queued.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_13_shutdown_prevents_not_yet_polled_commands() {
+        let term = VirtualTerminal::new(100, 40);
+        let (mut ui, dir) = make_ui(&term);
+        ui.run_bash("echo ran > late-marker".into(), false);
+        ui.shutdown();
+        ui.tasks.drain().await;
+        assert!(!dir.path().join("late-marker").exists());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

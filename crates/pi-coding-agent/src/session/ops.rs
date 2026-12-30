@@ -8,9 +8,7 @@ use crate::compaction::{calculate_context_tokens, estimate_projected_context_tok
 use crate::frontmatter::strip_frontmatter;
 use crate::session_manager::EntryKind;
 use pi_agent::types::{AgentMessage, BashExecutionMessage, QueueMode};
-use pi_ai::{
-    content_text, CancellationToken, Content, ImageContent, Model, StopReason, ThinkingLevel,
-};
+use pi_ai::{content_text, Content, ImageContent, Model, StopReason, ThinkingLevel};
 use serde::Serialize;
 
 /// How a prompt sent during a run is queued.
@@ -292,7 +290,10 @@ impl AgentSession {
         exclude_from_context: bool,
         on_chunk: impl FnMut(&str),
     ) -> Result<BashResult, String> {
-        let cancel = CancellationToken::new();
+        let cancel = self.run.shutdown.child_token();
+        if cancel.is_cancelled() {
+            return Err("Aborted".into());
+        }
         self.run.bash_cancels.lock().unwrap().push(cancel.clone());
         let cwd = std::path::PathBuf::from(self.session_manager.lock().unwrap().cwd());
         let shell = self.settings.read().shell_path();

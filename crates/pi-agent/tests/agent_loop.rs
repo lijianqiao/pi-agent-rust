@@ -664,6 +664,31 @@ async fn agent_one_at_a_time_queue() {
 }
 
 #[tokio::test]
+async fn batch_13_idle_subscriber_joins_after_start() {
+    let faux = FauxProvider::new();
+    let mut slow = FauxResponse::text("waiting for abort");
+    slow.chunk_delay_ms = Some(200);
+    faux.push(slow);
+    let agent = agent_with(&faux, vec![]);
+    let other = agent.clone();
+    let task = tokio::spawn(async move { other.prompt_text("go", vec![]).await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !agent.is_streaming() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let early = tokio::time::timeout(Duration::from_millis(10), agent.wait_for_idle()).await;
+    agent.abort();
+    task.await.unwrap().unwrap();
+    assert!(early.is_err());
+    tokio::time::timeout(Duration::from_secs(1), agent.wait_for_idle())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn agent_abort_ends_with_aborted_message() {
     let faux = FauxProvider::new();
     let mut slow = FauxResponse::text("this is a long reply that streams slowly");

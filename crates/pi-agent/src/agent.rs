@@ -516,17 +516,22 @@ impl Agent {
         )
     }
 
-    fn begin_run(&self) -> Result<CancellationToken, String> {
+    fn begin_run(&self, request: Option<&RunRequest>) -> Result<CancellationToken, String> {
         let mut active = self.inner.active.lock().unwrap();
         if active.is_some() {
             return Err("Agent is already processing.".into());
         }
-        let cancel = CancellationToken::new();
+        let cancel = request.map_or_else(CancellationToken::new, |req| {
+            req.options.cancel.child_token()
+        });
+        if cancel.is_cancelled() {
+            return Err("Aborted".into());
+        }
         *active = Some(ActiveRun {
             cancel: cancel.clone(),
         });
+        self.inner.idle.send_replace(false);
         drop(active);
-        let _ = self.inner.idle.send(false);
         let mut s = self.inner.state.lock().unwrap();
         s.is_streaming = true;
         s.streaming_message = None;
@@ -541,8 +546,9 @@ impl Agent {
             s.streaming_message = None;
             s.pending_tool_calls.clear();
         }
-        *self.inner.active.lock().unwrap() = None;
-        let _ = self.inner.idle.send(true);
+        let mut active = self.inner.active.lock().unwrap();
+        *active = None;
+        self.inner.idle.send_replace(true);
     }
 
     fn sink(&self) -> EventSink {
@@ -560,7 +566,7 @@ impl Agent {
         skip_initial_steering_poll: bool,
         request: Option<&RunRequest>,
     ) -> Result<(), String> {
-        let cancel = self.begin_run()?;
+        let cancel = self.begin_run(request)?;
         let (config, stream_fn) = self.loop_config(skip_initial_steering_poll, request);
         let context = self.snapshot();
         run_agent_loop(messages, context, config, self.sink(), cancel, stream_fn).await;
@@ -569,7 +575,7 @@ impl Agent {
     }
 
     async fn run_continuation(&self, request: Option<&RunRequest>) -> Result<(), String> {
-        let cancel = self.begin_run()?;
+        let cancel = self.begin_run(request)?;
         let (config, stream_fn) = self.loop_config(false, request);
         let context = self.snapshot();
         let result =

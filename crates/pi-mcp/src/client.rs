@@ -1019,7 +1019,13 @@ impl Inner {
                 "notifications/cancelled",
                 Some(json!({ "requestId": id.to_value(), "reason": reason })),
             );
-            if let Err(e) = t.send(msg, SendOptions::default()).await {
+            // 取消通知仅尽力投递，不能让已到期的请求继续排队等写锁。
+            if let Ok(Err(e)) = tokio::time::timeout(
+                Duration::from_millis(100),
+                t.send(msg, SendOptions::default()),
+            )
+            .await
+            {
                 self.emit_error(&e);
             }
         }

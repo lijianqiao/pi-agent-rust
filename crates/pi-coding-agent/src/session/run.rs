@@ -18,9 +18,29 @@ pub(super) struct RunState {
     pub pending_bash: Mutex<Vec<BashExecutionMessage>>,
     pub bash_cancels: Mutex<Vec<CancellationToken>>,
     retry_cancel: Mutex<Option<CancellationToken>>,
-    busy: tokio::sync::Mutex<()>,
+    pub(super) dispatch_cancel: Mutex<Option<CancellationToken>>,
+    pub(super) shutdown: CancellationToken,
+    pub(super) busy: tokio::sync::Mutex<()>,
     pub(super) extension_events:
         std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<serde_json::Value>>,
+}
+
+// 持有 busy 期间只有一个运行可以登记；先撤销令牌，再释放 busy。
+struct DispatchGuard<'a>(&'a RunState);
+
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(token) = self.0.dispatch_cancel.lock().unwrap().take() {
+            token.cancel();
+        }
+    }
+}
+
+impl RunState {
+    fn register_dispatch(&self, token: &CancellationToken) -> DispatchGuard<'_> {
+        *self.dispatch_cancel.lock().unwrap() = Some(token.clone());
+        DispatchGuard(self)
+    }
 }
 
 #[derive(Clone)]
@@ -206,7 +226,13 @@ impl AutoCompactor {
         parent_cancel: Option<CancellationToken>,
     ) -> Result<CompactionResult, String> {
         self.session_manager.lock().unwrap().check_saved()?;
-        let cancel = parent_cancel.map_or_else(CancellationToken::new, |p| p.child_token());
+        let cancel = parent_cancel
+            .as_ref()
+            .unwrap_or(&self.run.shutdown)
+            .child_token();
+        if cancel.is_cancelled() {
+            return Err("Aborted".into());
+        }
         let req = self
             .summarization_request(&self.validate_model_and_auth().await?, cancel.clone())
             .await?;
@@ -380,17 +406,26 @@ impl AgentSession {
         let Ok(_guard) = self.run.busy.try_lock() else {
             return self.queue_prompt(&text, images, behavior, accepted);
         };
+        let cancel = self.run.shutdown.child_token();
+        let _dispatch = self.run.register_dispatch(&cancel);
         self.retry_save()?;
         let model = self.validate_model_and_auth().await?;
-        let request = self.request_snapshot(&model).await?;
+        let request = self.request_snapshot(&model, &cancel).await?;
+        if cancel.is_cancelled() {
+            return Err("Aborted".into());
+        }
         accepted(PromptDisposition::Started);
-        self.compact_before_prompt(&model).await;
-        let mut messages = self
-            .extensions
-            .emit_before_agent_start(&text, &images, &self.agent.system_prompt())
-            .await;
-        messages.push(ops::user_message(&text, images));
-        let result = self.run_turn(messages, &request).await;
+        let result = async {
+            self.compact_before_prompt(&model, &cancel).await;
+            let system = self.agent.system_prompt();
+            let mut messages = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("Aborted".into()),
+                messages = self.extensions.emit_before_agent_start(&text, &images, &system) => messages,
+            };
+            messages.push(ops::user_message(&text, images));
+            self.run_turn(messages, &request, &cancel).await
+        }.await;
         self.extensions.end_run();
         self.flush_pending_bash();
         self.check_saved()?;
@@ -403,14 +438,19 @@ impl AgentSession {
             .busy
             .try_lock()
             .map_err(|_| "Agent is already processing")?;
+        let cancel = self.run.shutdown.child_token();
+        let _dispatch = self.run.register_dispatch(&cancel);
         self.retry_save()?;
         let model = self.validate_model_and_auth().await?;
-        let request = self.request_snapshot(&model).await?;
-        self.compact_before_prompt(&model).await;
-        self.run_turn(messages, &request).await
+        let request = self.request_snapshot(&model, &cancel).await?;
+        self.compact_before_prompt(&model, &cancel).await;
+        self.run_turn(messages, &request, &cancel).await
     }
 
-    async fn compact_before_prompt(&self, model: &Model) {
+    async fn compact_before_prompt(&self, model: &Model, cancel: &CancellationToken) {
+        if cancel.is_cancelled() {
+            return;
+        }
         let settings = self.compaction_settings();
         if !settings.enabled || model.context_window == 0 {
             return;
@@ -421,7 +461,12 @@ impl AgentSession {
         if compaction::should_compact(tokens, model.context_window, &settings) {
             let _ = self
                 .compactor()
-                .compact_for(CompactionReason::Threshold, None, false, None)
+                .compact_for(
+                    CompactionReason::Threshold,
+                    None,
+                    false,
+                    Some(cancel.clone()),
+                )
                 .await;
         }
     }
@@ -459,7 +504,11 @@ impl AgentSession {
         &self,
         messages: Vec<AgentMessage>,
         request: &pi_agent::RunRequest,
+        cancel: &CancellationToken,
     ) -> Result<(), String> {
+        if cancel.is_cancelled() {
+            return Err("Aborted".into());
+        }
         let model = request.model();
         let policy = self.retry_policy();
         let mut attempt = 0;
@@ -483,7 +532,7 @@ impl AgentSession {
             if retry {
                 attempt += 1;
                 let delay_ms = retry_delay_ms(&policy, attempt);
-                let cancel = CancellationToken::new();
+                let cancel = cancel.child_token();
                 *self.run.retry_cancel.lock().unwrap() = Some(cancel.clone());
                 self.events.emit(SessionEvent::AutoRetryStart {
                     attempt,
@@ -528,7 +577,12 @@ impl AgentSession {
                 if last.stop_reason == StopReason::Stop {
                     let _ = self
                         .compactor()
-                        .compact_for(CompactionReason::Overflow, None, false, None)
+                        .compact_for(
+                            CompactionReason::Overflow,
+                            None,
+                            false,
+                            Some(cancel.clone()),
+                        )
                         .await;
                     break;
                 }
@@ -559,7 +613,7 @@ impl AgentSession {
                 }
                 self.refresh_context();
                 self.compactor()
-                    .compact_for(CompactionReason::Overflow, None, true, None)
+                    .compact_for(CompactionReason::Overflow, None, true, Some(cancel.clone()))
                     .await?;
                 self.agent.continue_with_request(Some(request)).await?;
                 self.check_saved()?;
@@ -571,7 +625,12 @@ impl AgentSession {
             if compaction::should_compact(tokens, model.context_window, &settings) {
                 let _ = self
                     .compactor()
-                    .compact_for(CompactionReason::Threshold, None, false, None)
+                    .compact_for(
+                        CompactionReason::Threshold,
+                        None,
+                        false,
+                        Some(cancel.clone()),
+                    )
                     .await;
             }
             break;
@@ -853,6 +912,18 @@ mod tests {
             )),
             "expected post-turn threshold compaction after StopReason::Length, got: {recorded:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn batch_13_abort_at_acceptance_prevents_first_request() {
+        let (s, faux, _, _dir) = test_session(25_000, 4_096, 1_000);
+        faux.push(FauxResponse::text("not sent"));
+        let result = s.prompt_with("stop", vec![], None, |_| s.abort()).await;
+        assert_eq!(faux.pending(), 1);
+        assert_eq!(result.unwrap_err(), "Aborted");
+        assert!(!s.run_busy());
+        s.prompt("next", vec![]).await.unwrap();
+        assert_eq!(faux.pending(), 0);
     }
 
     #[tokio::test]

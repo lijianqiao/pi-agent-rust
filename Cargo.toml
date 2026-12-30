@@ -11,6 +11,7 @@ rust-version = "1.89"
 [workspace.dependencies]
 same-file = "1.0.6"
 winapi-util = "0.1.11"
+windows-sys = { version = "0.61.2", features = ["Win32_System_JobObjects", "Win32_Foundation", "Win32_Security"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
 futures = "0.3"

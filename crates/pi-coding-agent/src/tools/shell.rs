@@ -94,12 +94,8 @@ pub(crate) struct ShellJob(std::os::windows::io::OwnedHandle);
 #[cfg(windows)]
 impl ShellJob {
     pub fn attach(child: &tokio::process::Child) -> std::io::Result<Self> {
-        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn CreateJobObjectW(attrs: *const std::ffi::c_void, name: *const u16) -> RawHandle;
-            fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
-        }
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::JobObjects::*;
         let process = child
             .raw_handle()
             .ok_or_else(|| std::io::Error::other("子进程没有有效句柄"))?;
@@ -110,17 +106,29 @@ impl ShellJob {
         }
         // SAFETY: raw 已验证非空，child 和作业句柄在登记期间均存活。
         let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: 使用扩展限制对应的结构体与长度，句柄和参数在调用期间有效。
+        if unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of_val(&limits) as u32,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: 仅将本次启动的进程加入仍存活的匿名作业。
         if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process) } == 0 {
             return Err(std::io::Error::last_os_error());
         }
         Ok(Self(job))
     }
     pub fn terminate(&self) -> std::io::Result<()> {
-        use std::os::windows::io::{AsRawHandle, RawHandle};
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn TerminateJobObject(job: RawHandle, code: u32) -> i32;
-        }
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
         // SAFETY: 仅终止本次启动创建并持有的作业，句柄在调用期间不释放。
         if unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) } == 0 {
             return Err(std::io::Error::last_os_error());

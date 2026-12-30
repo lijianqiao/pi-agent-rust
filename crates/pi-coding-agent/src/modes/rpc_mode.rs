@@ -15,8 +15,8 @@ use crate::session::{AgentSession, SessionOptions, StreamingBehavior};
 use pi_ai::{ImageContent, ThinkingLevel};
 use serde_json::{json, Value};
 use std::io::Write;
-use std::sync::{Arc, Mutex};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use std::sync::Arc;
+use tokio::sync::Semaphore;
 
 /// Write one JSON line to stdout.
 fn output(v: &Value) {
@@ -133,12 +133,11 @@ fn str_field<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
 async fn handle_command(
     rt: &Arc<RpcRuntime>,
     cmd: &Value,
-    permit: Option<OwnedSemaphorePermit>,
+    s: Arc<AgentSession>,
 ) -> Result<Option<Value>, String> {
     let imgs = validate(cmd)?;
     let id = cmd.get("id").cloned();
     let ty = str_field(cmd, "type").unwrap_or("");
-    let s = rt.session();
     let ok = |data: Option<Value>| Ok(Some(success(&id, ty, data)));
     match ty {
         "prompt" => {
@@ -148,25 +147,17 @@ async fn handle_command(
                 Some("followUp") => Some(StreamingBehavior::FollowUp),
                 _ => None,
             };
-            // The run continues in the background; the response goes out once the prompt
-            // is accepted, and errors before that become the response.
-            tokio::spawn(async move {
-                let _permit = permit;
-                let accepted = Arc::new(Mutex::new(false));
-                let acc = accepted.clone();
-                let id2 = id.clone();
-                let r = s
-                    .prompt_with(&message, imgs, behavior, move |d| {
-                        *acc.lock().unwrap() = true;
-                        output(&success(&id2, "prompt", Some(json!({ "disposition": d }))));
-                    })
-                    .await;
-                if let Err(e) = r {
-                    if !*accepted.lock().unwrap() {
-                        output(&error(&id, "prompt", &e));
-                    }
-                }
-            });
+            // 外层任务持有许可和会话，不在这里再启动脱离监管的任务。
+            let mut accepted = false;
+            let result = s
+                .prompt_with(&message, imgs, behavior, |d| {
+                    accepted = true;
+                    output(&success(&id, "prompt", Some(json!({ "disposition": d }))));
+                })
+                .await;
+            if !accepted {
+                result?;
+            }
             Ok(None)
         }
         "steer" => {
@@ -416,6 +407,7 @@ pub async fn run_rpc_mode(template: SessionOptions, session: AgentSession) -> i3
     rt.session().start_extensions("startup").await;
     let mut input = tokio::io::BufReader::new(tokio::io::stdin());
     let tasks = Arc::new(Semaphore::new(8));
+    let mut background = super::BackgroundTasks::default();
     let mut code = 0;
     loop {
         let line = match read_line(&mut input, PROTOCOL_BYTES).await {
@@ -457,8 +449,8 @@ pub async fn run_rpc_mode(template: SessionOptions, session: AgentSession) -> i3
         let id = cmd.get("id").cloned();
         let rt2 = rt.clone();
         // Long commands (compact, bash) run concurrently so `abort` and queries still work.
-        let concurrent = matches!(ty.as_str(), "compact" | "bash");
-        let permit = if concurrent || ty == "prompt" {
+        let concurrent = matches!(ty.as_str(), "compact" | "bash" | "prompt");
+        let permit = if concurrent {
             let Ok(guard) = tasks.clone().try_acquire_owned() else {
                 output(&error(&id, &ty, "并发任务已达上限"));
                 continue;
@@ -467,23 +459,25 @@ pub async fn run_rpc_mode(template: SessionOptions, session: AgentSession) -> i3
         } else {
             None
         };
+        let session = rt.session();
         let fut = async move {
-            match handle_command(&rt2, &cmd, permit).await {
+            let _permit = permit;
+            match handle_command(&rt2, &cmd, session).await {
                 Ok(Some(resp)) => output(&resp),
                 Ok(None) => {}
                 Err(e) => output(&error(&id, &ty, &e)),
             }
         };
         if concurrent {
-            tokio::spawn(fut);
+            background.spawn(&tokio::runtime::Handle::current(), fut);
         } else {
             fut.await;
         }
     }
     // stdin closed: stop work in progress and exit.
     let s = rt.session();
-    s.abort();
-    s.abort_bash();
+    background.stop(&s);
+    background.drain().await;
     s.extensions.shutdown().await;
     code
 }

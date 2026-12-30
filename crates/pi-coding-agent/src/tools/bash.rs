@@ -128,13 +128,31 @@ pub async fn exec_shell(
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     cmd.kill_on_drop(true);
+    if cancel.is_cancelled() {
+        return Ok(ExecOutcome::Aborted);
+    }
     let mut child = cmd.spawn()?;
     let started = tokio::time::Instant::now();
     let deadline = timeout_ms.map(|ms| started + Duration::from_millis(ms as u64));
     #[cfg(windows)]
     let job = super::shell::ShellJob::attach(&child)?;
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    struct ProcessGroup(Option<u32>);
+    #[cfg(unix)]
+    impl Drop for ProcessGroup {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                // SAFETY: 仅清理本次以 process_group(0) 创建的独立进程组。
+                unsafe {
+                    libc::kill(-(pid as i32), libc::SIGKILL);
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
     let pid = child.id();
+    #[cfg(unix)]
+    let mut group = ProcessGroup(pid);
     let terminate = || -> anyhow::Result<()> {
         #[cfg(windows)]
         job.terminate()
@@ -206,6 +224,8 @@ pub async fn exec_shell(
                 terminate()?;
                 for r in &readers {r.abort();}
                 tokio::time::timeout(Duration::from_secs(2),child.wait()).await.map_err(|_|anyhow::anyhow!("取消后等待 Shell 退出超时"))??;
+                #[cfg(unix)]
+                { group.0 = None; }
                 return Ok(ExecOutcome::Aborted);
             },
             _ = sleep => {
@@ -229,6 +249,10 @@ pub async fn exec_shell(
             }
             streams_open = false;
         }
+    }
+    #[cfg(unix)]
+    {
+        group.0 = None;
     }
     let status = status.unwrap();
     let code = status.code().or({
