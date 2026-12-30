@@ -469,7 +469,12 @@ impl Inner {
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| parse_retry_after(v, (self.clock)()));
-        let body = self.read_text(resp, MAX_ERROR_BODY_BYTES, cancel).await?;
+        // 错误体仅补充诊断；中断或超时不能覆盖已收到的状态、认证挑战和退避提示。
+        let body = match self.read_text(resp, MAX_ERROR_BODY_BYTES, cancel).await {
+            Ok(body) => body,
+            Err(McpError::Network(_) | McpError::Timeout(_)) => String::new(),
+            Err(err) => return Err(err.into()),
+        };
         if auth {
             return Err(McpError::AuthRequired {
                 www_authenticate: www,
@@ -1115,6 +1120,43 @@ mod tests {
                 jitter_bps,
             }),
         })
+    }
+
+    #[tokio::test]
+    async fn review_truncated_error_body_preserves_status_and_retry_after() {
+        for status in [429, 503, 401] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 1024];
+                assert!(socket.read(&mut request).await.unwrap() > 0);
+                let response = format!("HTTP/1.1 {status} Error\r\nRetry-After: 120\r\nContent-Length: 16\r\nConnection: close\r\n\r\nshort");
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+            });
+            let transport = test_transport(
+                StreamableHttpOptions::new(url),
+                MIN_STABLE_CONNECTION,
+                default_clock(),
+                Arc::new(|| 0),
+            );
+            let failure = transport
+                .inner
+                .open_get(None, &CancellationToken::new())
+                .await
+                .unwrap_err();
+            server.await.unwrap();
+            if status == 401 {
+                assert!(matches!(failure.error, McpError::AuthRequired { .. }));
+                assert_eq!(failure.retry_after, None);
+            } else {
+                assert_eq!(failure.retry_after, Some(Duration::from_secs(120)));
+                assert!(
+                    matches!(failure.error, McpError::Http { status: code, .. } if code == status)
+                );
+            }
+        }
     }
 
     #[test]
