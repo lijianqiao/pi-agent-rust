@@ -416,6 +416,14 @@ fn build_ws_create_frame(full_body: &Value, prev: Option<&WsIncrementalState>) -
     (Value::Object(frame), false)
 }
 
+/// 会话释放时回收无人使用的连接；进行中的调用仍持有自己的槽。
+pub fn cleanup_codex_ws_session(session_id: &str) {
+    #[cfg(feature = "codex-ws")]
+    ws_transport::cleanup(session_id);
+    #[cfg(not(feature = "codex-ws"))]
+    let _ = session_id;
+}
+
 #[cfg(feature = "codex-ws")]
 mod ws_transport {
     use super::*;
@@ -431,6 +439,56 @@ mod ws_transport {
     use tokio_tungstenite::tungstenite::Message as WsMessage;
     use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+    fn output_matches(actual: &Value, replay: &Value) -> bool {
+        if actual["type"] != replay["type"]
+            || actual["id"] != replay["id"]
+            || actual["id"].as_str().is_none_or(str::is_empty)
+            || actual.get("status").is_some_and(|s| s != "completed")
+        {
+            return false;
+        }
+        match actual["type"].as_str() {
+            Some("message") => {
+                let text = |v: &Value| -> Option<String> {
+                    let mut text = String::new();
+                    for part in v["content"].as_array()? {
+                        if part["type"] != "output_text" {
+                            return None;
+                        }
+                        text.push_str(part["text"].as_str()?);
+                    }
+                    Some(text)
+                };
+                actual.get("role").is_none_or(|s| s == "assistant")
+                    && actual["phase"] == replay["phase"]
+                    && text(actual).is_some_and(|t| Some(t) == text(replay))
+            }
+            Some("function_call" | "custom_tool_call") => {
+                if ["name", "call_id", "namespace"]
+                    .iter()
+                    .any(|k| actual[*k] != replay[*k])
+                {
+                    return false;
+                }
+                if actual["type"] == "custom_tool_call" {
+                    return actual["input"] == replay["input"];
+                }
+                let args = |v: &Value| -> Option<Value> {
+                    let value = match &v["arguments"] {
+                        Value::String(s) => serde_json::from_str(s).ok()?,
+                        v => v.clone(),
+                    };
+                    value.is_object().then_some(value)
+                };
+                args(actual).is_some_and(|a| Some(a) == args(replay))
+            }
+            Some("reasoning") => ["summary", "content", "encrypted_content"]
+                .iter()
+                .all(|k| actual[*k] == replay[*k]),
+            _ => false,
+        }
+    }
+
     // 终帧可能仅有 id。沿用历史回放的转换器，无法证明输出完整时放弃续传。
     fn continuation(
         model: &Model,
@@ -443,7 +501,15 @@ mod ws_transport {
         if terminal["status"] != "completed" || reply.content.is_empty() {
             return None;
         }
-        let (items, _) = convert_input_with(
+        let output = terminal.get("output")?.as_array()?;
+        if reply
+            .tool_calls()
+            .iter()
+            .any(|call| call.arguments_error.is_some())
+        {
+            return None;
+        }
+        let (mut items, _) = convert_input_with(
             model,
             "",
             &[Message::Assistant(reply.clone())],
@@ -455,15 +521,16 @@ mod ws_transport {
                 grammar_inputs: &req.grammar_inputs,
             },
         );
+        // 单独转换助手消息会补出孤立调用的占位结果；它不是服务端确认的输出。
+        items.retain(|v| {
+            !matches!(
+                v["type"].as_str(),
+                Some("function_call_output" | "custom_tool_call_output")
+            )
+        });
         if items.len() != reply.content.len()
-            || terminal.get("output").is_some_and(|out| {
-                out.as_array().is_none_or(|o| {
-                    o.len() != items.len()
-                        || o.iter()
-                            .zip(&items)
-                            .any(|(a, b)| a["type"] != b["type"] || a["id"] != b["id"])
-                })
-            })
+            || output.len() != items.len()
+            || !output.iter().zip(&items).all(|(a, b)| output_matches(a, b))
         {
             return None;
         }
@@ -477,6 +544,7 @@ mod ws_transport {
     }
 
     const WS_IDLE_TTL: Duration = Duration::from_secs(300);
+    const MAX_SLOTS: usize = 32;
 
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     struct PoolKey {
@@ -496,11 +564,169 @@ mod ws_transport {
     static WS_POOL: Lazy<StdMutex<HashMap<PoolKey, Slot>>> =
         Lazy::new(|| StdMutex::new(HashMap::new()));
 
+    // 唯一强引用属于池才算空闲：即使等待者尚未拿到异步锁，也不能替换同键锁。
+    fn idle(slot: &Slot) -> bool {
+        Arc::strong_count(slot) == 1
+    }
+
+    pub(super) fn cleanup(session_id: &str) {
+        WS_POOL
+            .lock()
+            .unwrap()
+            .retain(|key, slot| key.session_id != session_id || !idle(slot));
+    }
+
     fn pool_slot(key: &PoolKey) -> Slot {
         let mut map = WS_POOL.lock().unwrap();
-        map.entry(key.clone())
-            .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
-            .clone()
+        map.retain(|_, slot| {
+            !idle(slot)
+                || slot.try_lock().map_or(true, |conn| {
+                    conn.as_ref()
+                        .is_some_and(|c| c.last_used.elapsed() < WS_IDLE_TTL)
+                })
+        });
+        if let Some(slot) = map.get(key) {
+            return slot.clone();
+        }
+        if map.len() >= MAX_SLOTS {
+            let victim = map
+                .iter()
+                .filter(|(_, slot)| idle(slot))
+                .filter_map(|(key, slot)| {
+                    let guard = slot.try_lock().ok()?;
+                    Some((guard.as_ref()?.last_used, key.clone()))
+                })
+                .min_by_key(|(instant, _)| *instant);
+            if let Some((_, victim)) = victim {
+                map.remove(&victim);
+            }
+        }
+        let slot = Arc::new(AsyncMutex::new(None));
+        // 全部借出时使用一次性连接，不能驱逐活动槽，也不能扩大池。
+        if map.len() < MAX_SLOTS {
+            map.insert(key.clone(), slot.clone());
+        }
+        slot
+    }
+
+    #[test]
+    fn batch_32_ws_pool_bounds_unused_slots_without_replacing_active_lock() {
+        let prefix = uuid::Uuid::new_v4().to_string();
+        let key = |n: usize| PoolKey {
+            url: "ws://localhost".into(),
+            account_id: prefix.clone(),
+            session_id: format!("{prefix}-{n}"),
+        };
+        let active = pool_slot(&key(0));
+        for n in 1..100 {
+            drop(pool_slot(&key(n)));
+        }
+        assert!(Arc::ptr_eq(&active, &pool_slot(&key(0))));
+        let count = WS_POOL
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|k| k.account_id == prefix)
+            .count();
+        assert!(count <= MAX_SLOTS, "剩余 {count} 个池槽");
+        cleanup_codex_ws_session(&key(0).session_id);
+        assert!(Arc::ptr_eq(&active, &pool_slot(&key(0))));
+        drop(active);
+        cleanup_codex_ws_session(&key(0).session_id);
+        assert!(!WS_POOL.lock().unwrap().contains_key(&key(0)));
+    }
+
+    #[tokio::test]
+    async fn batch_32_ws_next_borrow_cleans_expired_other_session() {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (_peer, _) = listener.accept().await.unwrap();
+        let stream =
+            WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(client), Role::Client, None)
+                .await;
+        let key = PoolKey {
+            url: "ws://localhost".into(),
+            account_id: "test".into(),
+            session_id: uuid::Uuid::new_v4().to_string(),
+        };
+        let slot = pool_slot(&key);
+        *slot.lock().await = Some(PooledConn {
+            stream,
+            last_used: Instant::now() - WS_IDLE_TTL,
+            incremental: None,
+        });
+        let expired = Arc::downgrade(&slot);
+        drop(slot);
+        let other = PoolKey {
+            session_id: uuid::Uuid::new_v4().to_string(),
+            ..key
+        };
+        drop(pool_slot(&other));
+        assert!(expired.upgrade().is_none());
+        cleanup_codex_ws_session(&other.session_id);
+    }
+
+    #[test]
+    fn batch_32_ws_terminal_must_agree_with_replayed_items() {
+        let m = Model::new("m", OPENAI_CODEX_RESPONSES_API, "openai-codex", "");
+        let ctx = crate::transcript::normalize_context(
+            "",
+            &[],
+            vec![Message::User(UserMessage::new("request"))],
+        );
+        let options = StreamOptions {
+            api_key: Some(super::tests::fake_token("test")),
+            ..Default::default()
+        };
+        let req = build_request(&m, &ctx, &options).unwrap();
+        let (mut w, _s) = AssistantStream::channel(&m);
+        let mut state = StreamState::with_grammar(&m, Default::default());
+        let text = json!({"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"hello"}]});
+        state
+            .handle(
+                &mut w,
+                &json!({"type":"response.output_item.done","output_index":0,"item":text}),
+            )
+            .unwrap();
+        let mismatch = json!({"id":"r","status":"completed","output":[{"type":"message","id":"msg_1","role":"assistant","content":[{"type":"output_text","text":"other"}]}]});
+        assert!(continuation(&m, &req, &req.body, &w.partial, &mismatch).is_none());
+        let (mut w, _s) = AssistantStream::channel(&m);
+        let call = json!({"type":"function_call","id":"fc_1","name":"read","call_id":"c","arguments":"{\"a\":1,\"b\":2}"});
+        for (index, item) in [&text, &call].into_iter().enumerate() {
+            state
+                .handle(
+                    &mut w,
+                    &json!({"type":"response.output_item.done","output_index":index,"item":item}),
+                )
+                .unwrap();
+        }
+        let check = |out: Value| {
+            continuation(
+                &m,
+                &req,
+                &req.body,
+                &w.partial,
+                &json!({"id":"r","status":"completed","output":out}),
+            )
+            .is_some()
+        };
+        let mut same = json!([text, call]);
+        same[1]["arguments"] = json!("{ \"b\": 2, \"a\": 1 }");
+        same[0]["content"][0]["annotations"] = json!([]);
+        assert!(check(same.clone()));
+        for (pointer, changed) in [
+            ("/0/content/0/text", "other"),
+            ("/1/arguments", "{}"),
+            ("/1/name", "write"),
+            ("/1/call_id", "different"),
+        ] {
+            let mut output = same.clone();
+            *output.pointer_mut(pointer).unwrap() = json!(changed);
+            assert!(!check(output), "{pointer}");
+        }
     }
 
     fn to_ws_url(http_url: &str) -> Result<String, String> {

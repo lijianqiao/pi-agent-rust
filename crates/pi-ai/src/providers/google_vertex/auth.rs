@@ -19,7 +19,9 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::provider::http_client;
+use crate::provider::{http_client, ABORTED};
+use crate::CancellationToken;
+use std::io::Read;
 
 const SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 const DEFAULT_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
@@ -67,31 +69,83 @@ fn now_secs() -> u64 {
 
 /// Return a cached or fresh OAuth access token for the cloud-platform scope.
 pub async fn access_token() -> Result<String, String> {
-    let path = credentials_path();
+    access_token_with(&CancellationToken::new(), None).await
+}
+
+pub(super) async fn access_token_with(
+    cancel: &CancellationToken,
+    timeout: Option<Duration>,
+) -> Result<String, String> {
+    // 限期覆盖定位凭据、读盘、令牌交换和读响应，不在各阶段重新计时。
+    let deadline = timeout.unwrap_or(Duration::from_secs(120));
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(ABORTED.into()),
+        result = tokio::time::timeout(deadline, load_token(cancel)) => {
+            result.map_err(|_| "Vertex ADC 获取令牌超时".to_owned())?
+        }
+    }
+}
+
+fn read_credentials(path: PathBuf) -> Result<Value, String> {
+    const MAX: u64 = 1024 * 1024;
+    let error = |_| "无法读取 Google 凭据文件".to_string();
+    let meta = std::fs::metadata(&path).map_err(error)?;
+    if !meta.is_file() {
+        return Err("Google 凭据必须是普通文件".into());
+    }
+    if meta.len() > MAX {
+        return Err("Google 凭据文件过大".into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .map_err(error)?
+        .take(MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(error)?;
+    if bytes.len() as u64 > MAX {
+        return Err("Google 凭据文件过大".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "Google 凭据文件格式无效".into())
+}
+
+async fn load_token(cancel: &CancellationToken) -> Result<String, String> {
+    let path = tokio::task::spawn_blocking(credentials_path)
+        .await
+        .map_err(|_| "无法定位 Google 凭据文件")?;
     let key = path
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "metadata".into());
     if let Some(c) = CACHE.lock().unwrap().get(&key) {
-        if c.expires_at > SystemTime::now() + EXPIRY_MARGIN {
+        if c.expires_at
+            .duration_since(SystemTime::now())
+            .is_ok_and(|left| left > EXPIRY_MARGIN)
+        {
             return Ok(c.token.clone());
         }
     }
-    let (token, expires_in) = match &path {
+    let (token, expires_in) = match path {
         Some(p) => {
-            let text =
-                std::fs::read_to_string(p).map_err(|_| "Could not read Google credentials file")?;
-            let creds: Value =
-                serde_json::from_str(&text).map_err(|_| "Invalid Google credentials file")?;
-            from_credentials(&creds).await?
+            let creds = tokio::task::spawn_blocking(move || read_credentials(p))
+                .await
+                .map_err(|_| "无法读取 Google 凭据文件")??;
+            from_credentials(&creds, cancel).await?
         }
-        None => from_metadata_server().await?,
+        None => from_metadata_server(cancel).await?,
     };
+    if cancel.is_cancelled() {
+        return Err(ABORTED.into());
+    }
+    // 最长只缓存一小时；不可信寿命的计算必须在获取全局锁之前完成。
+    let expires_at = SystemTime::now()
+        .checked_add(Duration::from_secs(expires_in.min(3600)))
+        .ok_or("Google 令牌有效期无效")?;
     CACHE.lock().unwrap().insert(
         key,
         CachedToken {
             token: token.clone(),
-            expires_at: SystemTime::now() + Duration::from_secs(expires_in),
+            expires_at,
         },
     );
     Ok(token)
@@ -108,7 +162,10 @@ fn str_field<'a>(v: &'a Value, k: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("Google credentials are missing \"{k}\""))
 }
 
-async fn from_credentials(creds: &Value) -> Result<(String, u64), String> {
+async fn from_credentials(
+    creds: &Value,
+    cancel: &CancellationToken,
+) -> Result<(String, u64), String> {
     match creds.get("type").and_then(Value::as_str) {
         Some("authorized_user") => {
             let uri = creds.get("token_uri").and_then(Value::as_str).unwrap_or(DEFAULT_TOKEN_URI);
@@ -118,7 +175,7 @@ async fn from_credentials(creds: &Value) -> Result<(String, u64), String> {
                 ("client_secret", str_field(creds, "client_secret")?),
                 ("refresh_token", str_field(creds, "refresh_token")?),
             ];
-            token_request(uri, &form).await
+            token_request(uri, &form,cancel).await
         }
         Some("service_account") => {
             let uri = creds.get("token_uri").and_then(Value::as_str).unwrap_or(DEFAULT_TOKEN_URI);
@@ -133,7 +190,7 @@ async fn from_credentials(creds: &Value) -> Result<(String, u64), String> {
                 ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
                 ("assertion", assertion.as_str()),
             ];
-            token_request(uri, &form).await
+            token_request(uri, &form,cancel).await
         }
         Some(_) => Err("Google credential type not supported; use `gcloud auth application-default login` or a service account key".into()),
         None => Err("Google credentials file has no \"type\"".into()),
@@ -190,7 +247,11 @@ fn pem_to_der(pem: &str) -> Result<Vec<u8>, String> {
         .map_err(|_| "Invalid service account private key".to_string())
 }
 
-async fn token_request(uri: &str, form: &[(&str, &str)]) -> Result<(String, u64), String> {
+async fn token_request(
+    uri: &str,
+    form: &[(&str, &str)],
+    cancel: &CancellationToken,
+) -> Result<(String, u64), String> {
     let body = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(form)
         .finish();
@@ -201,13 +262,15 @@ async fn token_request(uri: &str, form: &[(&str, &str)]) -> Result<(String, u64)
         .send()
         .await
         .map_err(crate::provider::transport_error)?;
-    parse_token_response(resp).await
+    parse_token_response(resp, cancel).await
 }
 
-async fn parse_token_response(resp: reqwest::Response) -> Result<(String, u64), String> {
+async fn parse_token_response(
+    resp: reqwest::Response,
+    cancel: &CancellationToken,
+) -> Result<(String, u64), String> {
     let status = resp.status();
-    let text =
-        crate::provider::bounded_body(resp, &tokio_util::sync::CancellationToken::new()).await?;
+    let text = crate::provider::bounded_body(resp, cancel).await?;
     if !status.is_success() {
         return Err(format!(
             "Google token request failed (HTTP {})",
@@ -224,15 +287,17 @@ async fn parse_token_response(resp: reqwest::Response) -> Result<(String, u64), 
 async fn batch_21_vertex_token_failure_is_safe() {
     use crate::providers::test_server::{serve, Canned};
     let server = serve(Canned::json(400, "remote-marker")).await;
-    let error = token_request(&server.base_url, &[]).await.unwrap_err();
+    let error = token_request(&server.base_url, &[], &CancellationToken::new())
+        .await
+        .unwrap_err();
     assert_eq!(error, "Google token request failed (HTTP 400)");
-    let error = token_request("not-a-url?query-marker", &[])
+    let error = token_request("not-a-url?query-marker", &[], &CancellationToken::new())
         .await
         .unwrap_err();
     assert!(!error.contains("query-marker"));
 }
 
-async fn from_metadata_server() -> Result<(String, u64), String> {
+async fn from_metadata_server(cancel: &CancellationToken) -> Result<(String, u64), String> {
     let host = env("GCE_METADATA_HOST").unwrap_or_else(|| DEFAULT_METADATA_HOST.into());
     let base = if host.starts_with("http://") || host.starts_with("https://") {
         host
@@ -249,5 +314,5 @@ async fn from_metadata_server() -> Result<(String, u64), String> {
         .map_err(|_| {
             "Could not load Google Application Default Credentials. Run `gcloud auth application-default login`, set GOOGLE_APPLICATION_CREDENTIALS, or use a Vertex API key.".to_string()
         })?;
-    parse_token_response(resp).await
+    parse_token_response(resp, cancel).await
 }

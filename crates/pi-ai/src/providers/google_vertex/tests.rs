@@ -325,6 +325,102 @@ async fn service_account_and_user_credentials_get_bearer_tokens() {
 }
 
 #[tokio::test]
+async fn batch_32_vertex_adc_cancellation_and_deadline() {
+    let _g = ENV.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("adc.json");
+    let adc = serve(Canned::json(200, "{}").hanging()).await;
+    let endpoint = serve(Canned::sse(reply())).await;
+    std::fs::write(&path,json!({"type":"authorized_user","client_id":"","client_secret":"","refresh_token":"","token_uri":adc.base_url}).to_string()).unwrap();
+    let _e = EnvGuard::new(&[
+        ("GOOGLE_APPLICATION_CREDENTIALS", path.to_str().unwrap()),
+        ("GOOGLE_CLOUD_PROJECT", "proj"),
+        ("GOOGLE_CLOUD_LOCATION", "global"),
+    ]);
+    let m = model(&endpoint.base_url);
+    for cancel in [true, false] {
+        let opts = StreamOptions {
+            timeout: Some(std::time::Duration::from_millis(if cancel {
+                5000
+            } else {
+                200
+            })),
+            ..Default::default()
+        };
+        let stream = GoogleVertexProvider::new().stream(&m, &context(), &opts);
+        if cancel {
+            tokio::time::timeout(std::time::Duration::from_secs(1), async {
+                while adc.requests.lock().unwrap().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            opts.cancel.cancel();
+        }
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(2), stream.result())
+            .await
+            .unwrap();
+        assert_eq!(
+            msg.stop_reason,
+            if cancel {
+                StopReason::Aborted
+            } else {
+                StopReason::Error
+            }
+        );
+        if !cancel {
+            assert!(msg.error_message.unwrap().contains("超时"));
+        }
+    }
+    assert!(endpoint.requests.lock().unwrap().is_empty());
+    std::fs::write(path, vec![b' '; 2 * 1024 * 1024]).unwrap();
+    let msg = GoogleVertexProvider::new()
+        .stream(&m, &context(), &Default::default())
+        .result()
+        .await;
+    assert!(msg.error_message.unwrap().contains("过大"));
+}
+
+#[tokio::test]
+async fn batch_32_vertex_extreme_expiry_keeps_cache_usable() {
+    let _g = ENV.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("adc.json");
+    let adc = serve(Canned::json(
+        200,
+        json!({"access_token":"","expires_in":u64::MAX}).to_string(),
+    ))
+    .await;
+    let endpoint = serve(Canned::sse(reply())).await;
+    std::fs::write(&path,json!({"type":"authorized_user","client_id":"","client_secret":"","refresh_token":"","token_uri":adc.base_url}).to_string()).unwrap();
+    let env = EnvGuard::new(&[
+        ("GOOGLE_APPLICATION_CREDENTIALS", path.to_str().unwrap()),
+        ("GOOGLE_CLOUD_PROJECT", "proj"),
+        ("GOOGLE_CLOUD_LOCATION", "global"),
+    ]);
+    let mut results = vec![];
+    for _ in 0..2 {
+        results.push(
+            GoogleVertexProvider::new()
+                .stream(&model(&endpoint.base_url), &context(), &Default::default())
+                .result()
+                .await
+                .stop_reason,
+        );
+    }
+    let cancel = crate::CancellationToken::new();
+    cancel.cancel();
+    assert_eq!(
+        auth::access_token_with(&cancel, None).await.unwrap_err(),
+        crate::provider::ABORTED
+    );
+    drop(env);
+    assert_eq!(results, [StopReason::Stop, StopReason::Stop]);
+    assert_eq!(adc.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn metadata_server_is_the_last_resort() {
     let _g = ENV.lock().await;
     let md = serve(Canned::json(

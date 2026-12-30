@@ -252,6 +252,25 @@ fn convert_messages(
         Some(&|id: &str, _: &AssistantMessage| normalize_tool_call_id(id)),
     );
     let claude = is_anthropic_claude(model);
+    let limit = model
+        .input_limits
+        .as_ref()
+        .and_then(|v| v.pointer("/images/maxPerMessage"))
+        .and_then(Value::as_u64);
+    let count_images = |blocks: &[Content], previous: u64| -> Result<u64, String> {
+        let count = previous.saturating_add(
+            blocks
+                .iter()
+                .filter(|c| matches!(c, Content::Image(_)))
+                .count() as u64,
+        );
+        if let Some(max) = limit.filter(|max| count > *max) {
+            return Err(format!(
+                "Bedrock 单条消息最多允许 {max} 张图片，本条至少包含 {count} 张"
+            ));
+        }
+        Ok(count)
+    };
     let mut result: Vec<Value> = vec![];
     let mut i = 0;
     while i < transformed.len() {
@@ -261,6 +280,7 @@ fn convert_messages(
                 let content = match &u.content {
                     MessageContent::Text(s) => vec![required_text(s)],
                     MessageContent::Blocks(blocks) => {
+                        count_images(blocks, 0)?;
                         let mut out = vec![];
                         for b in blocks {
                             match b {
@@ -326,7 +346,10 @@ fn convert_messages(
                 // images in error results, so for Claude those follow all the results.
                 let mut results = vec![];
                 let mut error_images = vec![];
+                let mut images = 0;
                 while let Some(Message::ToolResult(r)) = transformed.get(i) {
+                    // Claude 错误图片虽移到结果之后，仍属于同一条 user 消息。
+                    images = count_images(&r.content, images)?;
                     let split = if claude {
                         split_error_tool_result_images(r)
                     } else {

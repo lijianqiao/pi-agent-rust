@@ -136,6 +136,10 @@ async fn build_request(
     context: &Context,
     options: &StreamOptions,
 ) -> Result<GoogleRequest, String> {
+    if options.cancel.is_cancelled() {
+        return Err(crate::provider::ABORTED.into());
+    }
+    let started = std::time::Instant::now();
     let auth = resolve_auth(options)?;
     let body = build_body(model, context, options)?;
     let url = endpoint(model, &auth);
@@ -143,7 +147,14 @@ async fn build_request(
         VertexAuth::ApiKey(key) => ("x-goog-api-key".to_string(), key.clone()),
         VertexAuth::Adc { .. } => (
             "authorization".to_string(),
-            format!("Bearer {}", auth::access_token().await?),
+            format!(
+                "Bearer {}",
+                auth::access_token_with(
+                    &options.cancel,
+                    options.timeout.map(|t| t.saturating_sub(started.elapsed()))
+                )
+                .await?
+            ),
         ),
     };
     Ok(GoogleRequest {
@@ -174,8 +185,14 @@ impl ApiProvider for GoogleVertexProvider {
         let model = model.clone();
         let context = context.clone();
         tokio::spawn(async move {
+            let mut options = options;
+            let start = std::time::Instant::now();
             let result = match build_request(&model, &context, &options).await {
-                Ok(req) => run(&model, req, &options, &mut w).await,
+                Ok(_) if options.cancel.is_cancelled() => Err(crate::provider::ABORTED.into()),
+                Ok(req) => {
+                    options.timeout = options.timeout.map(|t| t.saturating_sub(start.elapsed()));
+                    run(&model, req, &options, &mut w).await
+                }
                 Err(e) => Err(e),
             };
             finish(&mut w, &options.cancel, result);

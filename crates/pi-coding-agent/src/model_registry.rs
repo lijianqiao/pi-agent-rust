@@ -181,6 +181,38 @@ fn merge_json(base: &mut Value, over: &Value) {
     }
 }
 
+// 不输出 serde 的错误文本：类型错误可能携带完整配置值。只在失败路径上
+// 用最小有效模型逐字段探测，保留字段路径以及其他配置正确的模型。
+fn decode_model(
+    value: &Value,
+    provider: &str,
+    id: &str,
+    source: &str,
+    errors: &mut Vec<String>,
+) -> Option<Model> {
+    if let Ok(model) = <Model as serde::Deserialize>::deserialize(value) {
+        return Some(model);
+    }
+    let mut fields = Vec::new();
+    if let Some(obj) = value.as_object() {
+        for (key, field) in obj {
+            let mut probe = serde_json::json!({"id":"","api":""});
+            probe[key] = field.clone();
+            if serde_json::from_value::<Model>(probe).is_err() {
+                fields.push(format!("{source}.{key}"));
+            }
+        }
+    }
+    if fields.is_empty() {
+        fields.push(source.to_owned());
+    }
+    errors.push(format!(
+        "{provider}/{id}：模型配置字段无效：{}",
+        fields.join("、")
+    ));
+    None
+}
+
 struct Inner {
     models: Vec<Model>,
     providers: HashMap<String, ProviderConfig>,
@@ -279,6 +311,7 @@ impl ModelRegistry {
             Some(p) => load_models_config(p),
             None => (vec![], None),
         };
+        let mut errors: Vec<String> = error.into_iter().collect();
         let mut models: Vec<Model> = pi_ai::models::builtin_models().to_vec();
         // The scripted faux provider: available whenever a script is configured (tests, demos).
         if std::env::var("PI_FAUX_SCRIPT")
@@ -330,7 +363,8 @@ impl ModelRegistry {
                 {
                     continue; // image/classifier models are not chat models
                 }
-                if let Ok(m) = serde_json::from_value::<Model>(v) {
+                let id = def["id"].as_str().unwrap_or("?");
+                if let Some(m) = decode_model(&v, &pid, id, "models", &mut errors) {
                     models.retain(|x| !(x.provider == m.provider && x.id == m.id));
                     models.push(m);
                 }
@@ -340,9 +374,13 @@ impl ModelRegistry {
                     .iter_mut()
                     .find(|m| m.provider == pid && &m.id == mid)
                 {
+                    if !ov.is_object() {
+                        errors.push(format!("{pid}/{mid}：modelOverrides 必须是对象"));
+                        continue;
+                    }
                     let mut v = serde_json::to_value(&*m).unwrap();
                     merge_json(&mut v, ov);
-                    if let Ok(nm) = serde_json::from_value::<Model>(v) {
+                    if let Some(nm) = decode_model(&v, &pid, mid, "modelOverrides", &mut errors) {
                         *m = nm;
                     }
                 }
@@ -352,7 +390,7 @@ impl ModelRegistry {
         let mut g = self.inner.write().unwrap();
         g.models = models;
         g.providers = providers;
-        g.error = error;
+        g.error = (!errors.is_empty()).then(|| errors.join("\n"));
     }
 
     pub fn error(&self) -> Option<String> {
@@ -770,6 +808,34 @@ mod tests {
             assert!(!r.available().iter().any(|m| m.provider == "local"));
             assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
         }
+    }
+
+    #[test]
+    fn batch_32_registry_reports_field_paths_not_values() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("models.json");
+        std::fs::write(&path,serde_json::json!({"providers":{"local":{
+            "models":[{"id":"ok","contextWindow":4096},{"id":"bad","contextWindow":"secret-marker"},{"id":"ok","maxTokens":"secret-marker"}],
+            "modelOverrides":{"ok":{"reasoning":"secret-marker"}}
+        }}}).to_string()).unwrap();
+        let r = ModelRegistry::new(
+            Arc::new(AuthStorage::in_memory(Default::default())),
+            Some(path),
+        );
+        let e = r.error().expect("未报告字段错误");
+        for piece in [
+            "local/bad",
+            "contextWindow",
+            "local/ok",
+            "maxTokens",
+            "modelOverrides",
+            "reasoning",
+        ] {
+            assert!(e.contains(piece), "{piece}");
+        }
+        assert!(!e.contains("secret-marker"));
+        assert!(r.find("local", "bad").is_none());
+        assert_eq!(r.find("local", "ok").unwrap().context_window, 4096);
     }
 
     #[test]

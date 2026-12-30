@@ -27,6 +27,37 @@ fn claude_56_regional_aliases_use_adaptive_effort() {
 }
 
 #[test]
+fn batch_32_bedrock_limits_images_after_tool_grouping() {
+    let mut m = model("", "anthropic.claude-3-5-sonnet");
+    m.input_limits = Some(json!({"images":{"maxPerMessage":2}}));
+    let images = |count| vec![Content::image("YQ==", "image/png"); count];
+    let user = |count| {
+        Message::User(UserMessage {
+            content: MessageContent::Blocks(images(count)),
+            timestamp: 0,
+        })
+    };
+    let result = |id: &str, n, is_error| {
+        Message::ToolResult(ToolResultMessage {
+            tool_call_id: id.into(),
+            tool_name: "read".into(),
+            content: images(n),
+            is_error,
+            details: None,
+            timestamp: 0,
+            duration_ms: None,
+        })
+    };
+    let check = |messages: &[Message]| convert_messages(messages, &m, CacheRetention::None);
+    assert!(check(&[user(2), user(2)]).is_ok());
+    assert!(check(&[user(3)]).is_err());
+    assert!(check(&[result("a", 1, false), result("b", 1, true)]).is_ok());
+    assert!(check(&[result("a", 2, false), result("b", 1, true)]).is_err());
+    m.input_limits = None;
+    assert!(convert_messages(&[user(3)], &m, CacheRetention::None).is_ok());
+}
+
+#[test]
 fn image_limits_cover_every_vision_model() {
     let models = crate::models::models_for_provider("amazon-bedrock");
     let mut vision = models.iter().filter(|m| m.supports_images()).peekable();

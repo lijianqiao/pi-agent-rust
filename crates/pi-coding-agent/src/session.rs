@@ -213,6 +213,9 @@ impl Drop for AgentSession {
     fn drop(&mut self) {
         if let Ok(manager) = self.session_manager.lock() {
             pi_ai::constrained::cleanup_session(Some(manager.session_id()));
+            pi_ai::providers::openai_codex_responses::cleanup_codex_ws_session(
+                manager.session_id(),
+            );
         }
     }
 }
