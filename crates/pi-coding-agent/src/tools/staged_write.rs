@@ -8,6 +8,60 @@ use tokio_util::sync::CancellationToken;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod acl;
 
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommitHookPoint {
+    AfterFirstChunk,
+    BeforePublish,
+    AfterPublish,
+}
+
+#[cfg(test)]
+type CommitHookFn = std::sync::Arc<dyn Fn(CommitHookPoint) + Send + Sync>;
+
+#[cfg(test)]
+static COMMIT_HOOKS: once_cell::sync::Lazy<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, CommitHookFn>>,
+> = once_cell::sync::Lazy::new(Default::default);
+
+#[cfg(test)]
+pub(super) struct CommitHookGuard {
+    key: PathBuf,
+}
+
+#[cfg(test)]
+impl Drop for CommitHookGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = COMMIT_HOOKS.lock() {
+            map.remove(&self.key);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn install_commit_hook(
+    path: &Path,
+    hook: impl Fn(CommitHookPoint) + Send + Sync + 'static,
+) -> CommitHookGuard {
+    let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    COMMIT_HOOKS
+        .lock()
+        .unwrap()
+        .insert(key.clone(), std::sync::Arc::new(hook));
+    CommitHookGuard { key }
+}
+
+#[cfg(test)]
+fn fire_commit_hook(target: &Path, point: CommitHookPoint) {
+    let hook = COMMIT_HOOKS
+        .lock()
+        .ok()
+        .and_then(|map| map.get(target).cloned());
+    if let Some(hook) = hook {
+        hook(point);
+    }
+}
+
 pub(super) struct Snapshot {
     path: PathBuf,
     target: PathBuf,
@@ -97,9 +151,16 @@ impl Snapshot {
             .parent()
             .ok_or_else(|| anyhow::anyhow!("无效目标目录"))?;
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+        #[cfg(test)]
+        let mut first_chunk = true;
         for chunk in data.chunks(65536) {
             ensure!(!cancel.is_cancelled(), "Operation aborted");
             temp.write_all(chunk)?;
+            #[cfg(test)]
+            if first_chunk {
+                first_chunk = false;
+                fire_commit_hook(&self.target, CommitHookPoint::AfterFirstChunk);
+            }
         }
         if let Some(mut file) = self.file {
             file.try_lock()
@@ -121,12 +182,20 @@ impl Snapshot {
                     && identity == same_file::Handle::from_path(&self.target)?,
                 "文件已被替换，请重新读取"
             );
+            #[cfg(test)]
+            fire_commit_hook(&self.target, CommitHookPoint::BeforePublish);
             ensure!(!cancel.is_cancelled(), "Operation aborted");
             replace(temp, &self.target)?;
+            #[cfg(test)]
+            fire_commit_hook(&self.target, CommitHookPoint::AfterPublish);
         } else {
             temp.as_file().sync_all()?;
+            #[cfg(test)]
+            fire_commit_hook(&self.target, CommitHookPoint::BeforePublish);
             ensure!(!cancel.is_cancelled(), "Operation aborted");
-            temp.persist_noclobber(self.target)?;
+            temp.persist_noclobber(&self.target)?;
+            #[cfg(test)]
+            fire_commit_hook(&self.target, CommitHookPoint::AfterPublish);
         }
         Ok(())
     }

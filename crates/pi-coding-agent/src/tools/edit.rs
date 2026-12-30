@@ -136,6 +136,9 @@ impl AgentTool for EditTool {
                 "Edit tool input is invalid. edits must contain at least one replacement."
             );
         }
+        if cancel.is_cancelled() {
+            anyhow::bail!("Operation aborted");
+        }
         let candidates = read_candidates(&path, &self.cwd);
         // Queue on the path as written (the common case); the found spelling is usually the same file.
         // 先解析备用拼写，使读写操作锁定同一个目标。
@@ -308,5 +311,79 @@ mod tests {
         let v =
             prepare_edit_arguments(json!({"path": "x", "edits": {"oldText": "a", "newText": "b"}}));
         assert!(v["edits"].is_array());
+    }
+
+    #[tokio::test]
+    async fn cancelled_edit_preserves_original_file_verbatim() {
+        use super::super::staged_write::{install_commit_hook, CommitHookPoint};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.txt");
+        let original = format!(
+            "\u{FEFF}head\r\n{}\r\nmarker\r\ntail\r\n",
+            "a".repeat(70_000)
+        );
+        std::fs::write(&path, original.as_bytes()).unwrap();
+        let tool = EditTool::new(dir.path());
+
+        let pre_cancel = CancellationToken::new();
+        pre_cancel.cancel();
+        let err = tool
+            .execute(
+                "0",
+                json!({"path": "doc.txt", "edits": [{"oldText": "marker", "newText": "CHANGED"}]}),
+                pre_cancel,
+                Arc::new(|_| {}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Operation aborted");
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+
+        for point in [
+            CommitHookPoint::AfterFirstChunk,
+            CommitHookPoint::BeforePublish,
+        ] {
+            let cancel = CancellationToken::new();
+            let c = cancel.clone();
+            let _guard = install_commit_hook(&path, move |p| {
+                if p == point {
+                    c.cancel();
+                }
+            });
+            let err = tool
+                .execute(
+                    "1",
+                    json!({"path": "doc.txt", "edits": [{"oldText": "marker", "newText": "CHANGED"}]}),
+                    cancel,
+                    Arc::new(|_| {}),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), "Operation aborted");
+            assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+
+        // 原子替换完成后才取消时，工具结果应与磁盘新内容一致。
+        let cancel = CancellationToken::new();
+        let c = cancel.clone();
+        let _guard = install_commit_hook(&path, move |p| {
+            if p == CommitHookPoint::AfterPublish {
+                c.cancel();
+            }
+        });
+        tool.execute(
+            "2",
+            json!({"path": "doc.txt", "edits": [{"oldText": "marker", "newText": "CHANGED"}]}),
+            cancel,
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            original.replace("marker", "CHANGED").into_bytes()
+        );
     }
 }

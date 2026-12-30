@@ -184,4 +184,27 @@ mod tests {
         let any_anthropic = models_for_provider("anthropic");
         assert!(any_anthropic.iter().all(|m| m.api == "anthropic-messages"));
     }
+
+    #[test]
+    fn copilot_removes_retired_grok_4_5_and_keeps_grok_4_7_and_other_providers() {
+        assert!(
+            get_model("github-copilot", "grok-4.5").is_none(),
+            "github-copilot/grok-4.5 should be removed from built-in catalog"
+        );
+        let grok47 = get_model("github-copilot", "grok-4.7")
+            .expect("github-copilot/grok-4.7 should remain in built-in catalog");
+        assert_eq!(grok47.api, "openai-responses");
+        assert_eq!(builtin_models().len(), 1695);
+        for (provider, id) in [
+            ("xai", "grok-4.5"),
+            ("opencode", "grok-4.5"),
+            ("openrouter", "x-ai/grok-4.5"),
+            ("vercel-ai-gateway", "spacexai/grok-4.5"),
+        ] {
+            assert!(
+                get_model(provider, id).is_some(),
+                "{provider}/{id} must be preserved"
+            );
+        }
+    }
 }

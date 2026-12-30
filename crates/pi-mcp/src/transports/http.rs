@@ -19,12 +19,105 @@ use crate::types::STATELESS_PROTOCOL_VERSION;
 use async_trait::async_trait;
 use futures::StreamExt;
 use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const HTTP_IDLE: Duration = Duration::from_secs(60);
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
+const MIN_STABLE_CONNECTION: Duration = Duration::from_secs(60);
+const MAX_JITTER_BPS: u32 = 2500; // 25%
+
+type ClockFn = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+type JitterBpsFn = Arc<dyn Fn() -> u32 + Send + Sync>;
+
+fn default_clock() -> ClockFn {
+    Arc::new(SystemTime::now)
+}
+
+/// 轻量非加密抖动生成器：返回 `[0, 2500]`（万分比，即 `[0, 25%]`）。
+fn default_jitter_bps() -> JitterBpsFn {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    Arc::new(|| {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let mut x = seq.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(nanos)
+            ^ u64::from(std::process::id());
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+        x ^= x >> 31;
+        (x % (u64::from(MAX_JITTER_BPS) + 1)) as u32
+    })
+}
+
+/// 逐位饱和解析非负整数，避免超长数字串溢出或丢失合法提示。
+fn parse_saturating_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut acc = 0u64;
+    for b in s.bytes() {
+        acc = acc.saturating_mul(10).saturating_add(u64::from(b - b'0'));
+    }
+    Some(acc)
+}
+
+/// 解析 HTTP `Retry-After`（整数秒或 HTTP-date），过去时间取 0，封顶 1 小时。
+fn parse_retry_after(raw: &str, now: SystemTime) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(secs) = parse_saturating_u64(trimmed) {
+        return Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER));
+    }
+    let target = chrono::DateTime::parse_from_rfc2822(trimmed)
+        .ok()
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .or_else(|| {
+            chrono::NaiveDateTime::parse_from_str(trimmed, "%A, %d-%b-%y %H:%M:%S GMT")
+                .ok()
+                .map(|dt| dt.and_utc())
+        })
+        .or_else(|| {
+            chrono::NaiveDateTime::parse_from_str(trimmed, "%a %b %e %H:%M:%S %Y")
+                .ok()
+                .map(|dt| dt.and_utc())
+        })?;
+    let now_utc = chrono::DateTime::<chrono::Utc>::from(now);
+    let delta = target.signed_duration_since(now_utc);
+    if delta <= chrono::TimeDelta::zero() {
+        return Some(Duration::ZERO);
+    }
+    let secs = u64::try_from(delta.num_seconds()).unwrap_or(u64::MAX);
+    let nanos = u32::try_from(delta.subsec_nanos()).unwrap_or(0);
+    Some(Duration::new(secs, nanos).min(MAX_RETRY_AFTER))
+}
+
+fn should_reset_backoff(elapsed: Duration, threshold: Duration) -> bool {
+    elapsed >= threshold
+}
+
+struct HttpFailure {
+    error: McpError,
+    retry_after: Option<Duration>,
+}
+
+impl From<McpError> for HttpFailure {
+    fn from(error: McpError) -> Self {
+        Self {
+            error,
+            retry_after: None,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct StreamableHttpOptions {
@@ -172,7 +265,9 @@ impl SseParser {
                 self.last_id = Some(value.to_string());
             }
             "retry" if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) => {
-                self.retry_ms = value.parse().ok();
+                if let Some(ms) = parse_saturating_u64(value) {
+                    self.retry_ms = Some(ms.min(MAX_RETRY_AFTER.as_millis() as u64));
+                }
             }
             _ => {}
         }
@@ -233,6 +328,9 @@ struct Inner {
     events: OnceLock<TransportEventSender>,
     /// Cancelled on close: ends the GET stream and response streams.
     shutdown: CancellationToken,
+    reconnect_stable_reset: Duration,
+    clock: ClockFn,
+    jitter_bps: JitterBpsFn,
 }
 
 pub struct StreamableHttpTransport {
@@ -252,6 +350,9 @@ impl StreamableHttpTransport {
                 state: Mutex::new(State::default()),
                 events: OnceLock::new(),
                 shutdown: CancellationToken::new(),
+                reconnect_stable_reset: MIN_STABLE_CONNECTION,
+                clock: default_clock(),
+                jitter_bps: default_jitter_bps(),
             }),
         }
     }
@@ -343,6 +444,16 @@ impl Inner {
         resp: reqwest::Response,
         cancel: &CancellationToken,
     ) -> Result<reqwest::Response, McpError> {
+        self.check_with_retry_after(resp, cancel)
+            .await
+            .map_err(|f| f.error)
+    }
+
+    async fn check_with_retry_after(
+        &self,
+        resp: reqwest::Response,
+        cancel: &CancellationToken,
+    ) -> Result<reqwest::Response, HttpFailure> {
         if resp.status().is_success() {
             return Ok(resp);
         }
@@ -353,21 +464,33 @@ impl Inner {
             .get(reqwest::header::WWW_AUTHENTICATE)
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| parse_retry_after(v, (self.clock)()));
         let body = self.read_text(resp, MAX_ERROR_BODY_BYTES, cancel).await?;
         if auth {
             return Err(McpError::AuthRequired {
                 www_authenticate: www,
                 body,
-            });
+            }
+            .into());
         }
         if status == 404 && self.state.lock().unwrap().session_id.is_some() {
-            return Err(McpError::SessionExpired { body });
+            return Err(McpError::SessionExpired { body }.into());
         }
-        Err(McpError::Http {
+        let error = McpError::Http {
             status,
             message: describe_failure(status, &body),
             body,
-        })
+        };
+        let retry_after = if error.is_transient() {
+            retry_after
+        } else {
+            None
+        };
+        Err(HttpFailure { error, retry_after })
     }
 
     /// Read an SSE body, emitting each JSON-RPC message. Returns whether `response_to` was answered,
@@ -427,13 +550,31 @@ impl Inner {
         }
     }
 
-    fn delay(&self, attempt: u32, server_ms: Option<u64>) -> Duration {
-        if let Some(ms) = server_ms {
-            return Duration::from_millis(ms).min(self.options.reconnect_max_delay);
-        }
-        let base = self.options.reconnect_initial_delay.as_millis() as u64;
-        Duration::from_millis(base.saturating_mul(1u64 << attempt.min(16)))
-            .min(self.options.reconnect_max_delay)
+    fn delay(
+        &self,
+        attempt: u32,
+        sse_retry_ms: Option<u64>,
+        http_retry_after: Option<Duration>,
+    ) -> Duration {
+        let base_ms = self
+            .options
+            .reconnect_initial_delay
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        let factor = 1u64.checked_shl(attempt).unwrap_or(u64::MAX);
+        let exp_ms = base_ms.saturating_mul(factor);
+        let bps = u128::from((self.jitter_bps)().min(MAX_JITTER_BPS));
+        let jitter_ms =
+            (u128::from(exp_ms).saturating_mul(bps) / 10_000).min(u128::from(u64::MAX)) as u64;
+        let local = Duration::from_millis(exp_ms.saturating_add(jitter_ms))
+            .min(self.options.reconnect_max_delay);
+        let sse_hint = sse_retry_ms
+            .map(|ms| Duration::from_millis(ms).min(MAX_RETRY_AFTER))
+            .unwrap_or(Duration::ZERO);
+        let http_hint = http_retry_after
+            .map(|d| d.min(MAX_RETRY_AFTER))
+            .unwrap_or(Duration::ZERO);
+        local.max(sse_hint).max(http_hint)
     }
 
     async fn sleep(&self, d: Duration, cancel: &CancellationToken) -> bool {
@@ -449,7 +590,7 @@ impl Inner {
         &self,
         last_event_id: Option<&str>,
         cancel: &CancellationToken,
-    ) -> Result<Option<reqwest::Response>, McpError> {
+    ) -> Result<Option<reqwest::Response>, HttpFailure> {
         let mut extra = vec![("Accept".to_string(), "text/event-stream".to_string())];
         if let Some(id) = last_event_id {
             extra.push(("Last-Event-ID".into(), id.into()));
@@ -462,13 +603,14 @@ impl Inner {
         if resp.status().as_u16() == 405 {
             return Ok(None);
         }
-        let resp = self.check(resp, cancel).await?;
+        let resp = self.check_with_retry_after(resp, cancel).await?;
         if content_type(&resp).as_deref() != Some("text/event-stream") {
             return Err(McpError::Http {
                 status: resp.status().as_u16(),
                 message: "Unsupported MCP GET response content type".into(),
                 body: String::new(),
-            });
+            }
+            .into());
         }
         Ok(Some(resp))
     }
@@ -476,20 +618,27 @@ impl Inner {
     /// Keep the server-to-client stream open, reconnecting with backoff when it drops.
     async fn run_get_stream(self: Arc<Self>) {
         let mut parser = SseParser::new(self.options.max_message_bytes);
-        let mut attempt = 0;
+        let mut attempt = 0u32;
         let never = CancellationToken::new();
         loop {
+            let mut http_retry_after = None;
             match self.open_get(parser.last_id.as_deref(), &never).await {
                 Ok(None) => return,
                 Ok(Some(resp)) => {
-                    attempt = 0;
+                    let connected_at = tokio::time::Instant::now();
                     if let Err(e) = self.consume_sse(resp, None, &never, &mut parser).await {
                         let _ = self.emit(TransportEvent::Error(e), &never).await;
                     }
+                    if should_reset_backoff(connected_at.elapsed(), self.reconnect_stable_reset) {
+                        attempt = 0;
+                    }
                 }
-                Err(e) => {
-                    let retry = e.is_transient();
-                    let _ = self.emit(TransportEvent::Error(e), &never).await;
+                Err(failure) => {
+                    let retry = failure.error.is_transient();
+                    http_retry_after = failure.retry_after;
+                    let _ = self
+                        .emit(TransportEvent::Error(failure.error), &never)
+                        .await;
                     if !retry {
                         return;
                     }
@@ -499,12 +648,15 @@ impl Inner {
                 return;
             }
             if !self
-                .sleep(self.delay(attempt, parser.retry_ms), &never)
+                .sleep(
+                    self.delay(attempt, parser.retry_ms, http_retry_after),
+                    &never,
+                )
                 .await
             {
                 return;
             }
-            attempt += 1;
+            attempt = attempt.saturating_add(1);
         }
     }
 
@@ -518,15 +670,20 @@ impl Inner {
     ) {
         let mut parser = SseParser::new(self.options.max_message_bytes);
         let mut resp = Some(resp);
-        let mut attempt = 0;
+        let mut attempt = 0u32;
+        let mut http_retry_after = None;
         loop {
             if let Some(r) = resp.take() {
+                let connected_at = tokio::time::Instant::now();
                 match self.consume_sse(r, Some(&id), &cancel, &mut parser).await {
                     Ok(true) => return,
                     Ok(false) => {}
                     Err(e) => {
                         let _ = self.emit(TransportEvent::Error(e), &cancel).await;
                     }
+                }
+                if should_reset_backoff(connected_at.elapsed(), self.reconnect_stable_reset) {
+                    attempt = 0;
                 }
             }
             if cancel.is_cancelled() || self.shutdown.is_cancelled() {
@@ -545,17 +702,27 @@ impl Inner {
             };
             if attempt >= self.options.reconnect_max_retries
                 || !self
-                    .sleep(self.delay(attempt, parser.retry_ms), &cancel)
+                    .sleep(
+                        self.delay(attempt, parser.retry_ms, http_retry_after.take()),
+                        &cancel,
+                    )
                     .await
             {
                 return;
             }
-            attempt += 1;
+            attempt = attempt.saturating_add(1);
             match self.open_get(Some(&last), &cancel).await {
                 Ok(Some(r)) => resp = Some(r),
                 Ok(None) => return,
-                Err(e) => {
-                    let _ = self.emit(TransportEvent::Error(e), &cancel).await;
+                Err(failure) => {
+                    let retry = failure.error.is_transient();
+                    http_retry_after = failure.retry_after;
+                    let _ = self
+                        .emit(TransportEvent::Error(failure.error), &cancel)
+                        .await;
+                    if !retry {
+                        return;
+                    }
                 }
             }
         }
@@ -928,5 +1095,394 @@ mod tests {
         .unwrap();
         assert_eq!(e.code, -32001);
         assert!(json_rpc_error_in("oops").is_none());
+    }
+
+    fn test_transport(
+        options: StreamableHttpOptions,
+        stable_reset: Duration,
+        clock: ClockFn,
+        jitter_bps: JitterBpsFn,
+    ) -> Arc<StreamableHttpTransport> {
+        Arc::new(StreamableHttpTransport {
+            inner: Arc::new(Inner {
+                options,
+                client: reqwest::Client::builder().no_proxy().build().unwrap(),
+                state: Mutex::new(State::default()),
+                events: OnceLock::new(),
+                shutdown: CancellationToken::new(),
+                reconnect_stable_reset: stable_reset,
+                clock,
+                jitter_bps,
+            }),
+        })
+    }
+
+    #[test]
+    fn u03_parse_retry_after_and_sse_retry_bounds() {
+        let now = SystemTime::from(
+            chrono::DateTime::parse_from_rfc2822("Wed, 21 Oct 2015 07:28:00 GMT").unwrap(),
+        );
+        // 整数秒与极大值饱和封顶 1 小时
+        assert_eq!(parse_retry_after("0", now), Some(Duration::ZERO));
+        assert_eq!(
+            parse_retry_after(" 120 ", now),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(parse_retry_after("7200", now), Some(MAX_RETRY_AFTER));
+        assert_eq!(
+            parse_retry_after("99999999999999999999999999999999999999", now),
+            Some(MAX_RETRY_AFTER)
+        );
+        // HTTP-date：未来、过去、超 1 小时封顶、asctime/RFC850
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2015 07:30:00 GMT", now),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2015 07:27:00 GMT", now),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            parse_retry_after("Wed, 21 Oct 2015 10:28:00 GMT", now),
+            Some(MAX_RETRY_AFTER)
+        );
+        assert_eq!(
+            parse_retry_after("Wed Oct 21 07:29:00 2015", now),
+            Some(Duration::from_secs(60))
+        );
+        // 非法值忽略
+        for bad in ["", "   ", "-5", "abc", "12s", "not a date"] {
+            assert_eq!(parse_retry_after(bad, now), None, "bad={bad}");
+        }
+        // SSE retry 超大数饱和封顶且非法值不覆盖上次合法值
+        let mut p = SseParser::new(1024);
+        p.feed("retry: 2500\nretry: nope\n").unwrap();
+        assert_eq!(p.retry_ms, Some(2500));
+        p.feed("retry: 99999999999999999999999999\n").unwrap();
+        assert_eq!(p.retry_ms, Some(MAX_RETRY_AFTER.as_millis() as u64));
+    }
+
+    #[test]
+    fn u03_delay_jitter_bounds_and_server_hint_priority() {
+        let mut opts = StreamableHttpOptions::new("http://127.0.0.1/mcp");
+        opts.reconnect_initial_delay = Duration::from_secs(1);
+        opts.reconnect_max_delay = Duration::from_secs(30);
+
+        let t0 = test_transport(
+            opts.clone(),
+            MIN_STABLE_CONNECTION,
+            default_clock(),
+            Arc::new(|| 0),
+        );
+        let t25 = test_transport(
+            opts.clone(),
+            MIN_STABLE_CONNECTION,
+            default_clock(),
+            Arc::new(|| MAX_JITTER_BPS),
+        );
+        // attempt 0 -> 1s..=1.25s, attempt 1 -> 2s..=2.5s, attempt 6 -> capped at 30s
+        assert_eq!(t0.inner.delay(0, None, None), Duration::from_millis(1000));
+        assert_eq!(t25.inner.delay(0, None, None), Duration::from_millis(1250));
+        assert_eq!(t0.inner.delay(1, None, None), Duration::from_millis(2000));
+        assert_eq!(t25.inner.delay(1, None, None), Duration::from_millis(2500));
+        assert_eq!(t25.inner.delay(6, None, None), Duration::from_secs(30));
+        assert_eq!(
+            t25.inner.delay(u32::MAX, None, None),
+            Duration::from_secs(30)
+        );
+
+        // 服务端要求 120 秒不能被本地 30 秒上限截短；三者取最大；封顶 1 小时
+        assert_eq!(
+            t25.inner.delay(0, None, Some(Duration::from_secs(120))),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            t25.inner
+                .delay(0, Some(90_000), Some(Duration::from_secs(120))),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            t25.inner
+                .delay(0, Some(150_000), Some(Duration::from_secs(120))),
+            Duration::from_secs(150)
+        );
+        assert_eq!(
+            t25.inner
+                .delay(0, Some(9_000_000), Some(Duration::from_secs(9000))),
+            MAX_RETRY_AFTER
+        );
+        // 默认随机抖动始终在 [0, 25%] 范围内
+        let t_rand = StreamableHttpTransport::new(opts);
+        for _ in 0..64 {
+            let d = t_rand.inner.delay(0, None, None);
+            assert!(d >= Duration::from_millis(1000) && d <= Duration::from_millis(1250));
+        }
+    }
+
+    #[test]
+    fn u03_stable_reset_boundary_59s_vs_60s() {
+        assert!(!should_reset_backoff(
+            Duration::from_secs(59),
+            MIN_STABLE_CONNECTION
+        ));
+        assert!(!should_reset_backoff(
+            Duration::from_millis(59_999),
+            MIN_STABLE_CONNECTION
+        ));
+        assert!(should_reset_backoff(
+            Duration::from_secs(60),
+            MIN_STABLE_CONNECTION
+        ));
+    }
+
+    #[tokio::test]
+    async fn u03_get_stream_short_drops_exhaust_retries_and_stable_resets() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1) 短命连接连续断开：不能重置退避计数，恰好消耗 reconnect_max_retries 次重连后停止
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let mut opts = StreamableHttpOptions::new(url);
+        opts.reconnect_initial_delay = Duration::from_millis(5);
+        opts.reconnect_max_delay = Duration::from_millis(20);
+        opts.reconnect_max_retries = 2;
+        let t = test_transport(
+            opts,
+            Duration::from_secs(60),
+            default_clock(),
+            Arc::new(|| 0),
+        );
+        let _events = t.start().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), t.inner.clone().run_get_stream())
+            .await
+            .unwrap();
+        // 首次连接 + 2 次重连 = 3 次
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        t.close().await;
+        srv.abort();
+
+        // 2) 稳定连接持续 >= stable_reset 后断开：重置计数，允许超过 reconnect_max_retries 次继续重连
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let hits2 = Arc::new(AtomicUsize::new(0));
+        let hits2_srv = hits2.clone();
+        let srv2 = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let n = hits2_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                if n <= 3 {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                }
+                let _ = sock.shutdown().await;
+            }
+        });
+        let mut opts2 = StreamableHttpOptions::new(url);
+        opts2.reconnect_initial_delay = Duration::from_millis(5);
+        opts2.reconnect_max_delay = Duration::from_millis(20);
+        opts2.reconnect_max_retries = 1;
+        let t2 = test_transport(
+            opts2,
+            Duration::from_millis(40),
+            default_clock(),
+            Arc::new(|| 0),
+        );
+        let _events2 = t2.start().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), t2.inner.clone().run_get_stream())
+            .await
+            .unwrap();
+        assert_eq!(hits2.load(Ordering::SeqCst), 4);
+        t2.close().await;
+        srv2.abort();
+    }
+
+    #[tokio::test]
+    async fn u03_retry_after_cancel_during_long_wait_and_response_stream_resume() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1) GET 收到 429 Retry-After: 3600 后，关闭运输应立刻中止等待且不再发请求
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let (first_done, wait_first) = tokio::sync::oneshot::channel();
+        let first_done = Arc::new(Mutex::new(Some(first_done)));
+        let srv = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+                if let Some(tx) = first_done.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+        });
+        let mut opts = StreamableHttpOptions::new(url);
+        opts.reconnect_initial_delay = Duration::from_millis(5);
+        opts.reconnect_max_retries = 3;
+        let t = test_transport(opts, MIN_STABLE_CONNECTION, default_clock(), Arc::new(|| 0));
+        let _events = t.start().await.unwrap();
+        let task = tokio::spawn(t.inner.clone().run_get_stream());
+        wait_first.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // 正在长退避中，不能发第二次请求
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        t.close().await;
+        tokio::time::timeout(Duration::from_millis(500), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        srv.abort();
+
+        // 2) 响应流中断后经 GET + Last-Event-ID 续接，遇 503 Retry-After 正确退避且不重放 POST
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let methods = Arc::new(Mutex::new(Vec::<String>::new()));
+        let methods_srv = methods.clone();
+        let srv2 = tokio::spawn(async move {
+            let mut get_count = 0usize;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let line = req.lines().next().unwrap_or("").to_string();
+                methods_srv.lock().unwrap().push(line.clone());
+                if line.starts_with("POST ") {
+                    let body = "id: ev-1\nretry: 5\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    get_count += 1;
+                    assert!(
+                        req.contains("Last-Event-ID: ev-1") || req.contains("last-event-id: ev-1")
+                    );
+                    if get_count == 1 {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        let body = "id: ev-2\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n\n";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                }
+                let _ = sock.shutdown().await;
+            }
+        });
+        let mut opts2 = StreamableHttpOptions::new(url);
+        opts2.open_get_stream = false;
+        opts2.reconnect_initial_delay = Duration::from_millis(5);
+        opts2.reconnect_max_retries = 3;
+        let t2 = test_transport(
+            opts2,
+            MIN_STABLE_CONNECTION,
+            default_clock(),
+            Arc::new(|| 0),
+        );
+        let mut events = t2.start().await.unwrap();
+        post(&t2, CancellationToken::new()).await.unwrap();
+        let got_response = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = events.recv().await {
+                if let TransportEvent::Message(JsonRpcMessage::Response(r)) = ev {
+                    return r;
+                }
+            }
+            panic!("missing resumed response");
+        })
+        .await
+        .unwrap();
+        assert_eq!(got_response.result, Ok(serde_json::json!({"ok": true})));
+        let seen = methods.lock().unwrap().clone();
+        assert_eq!(seen.iter().filter(|l| l.starts_with("POST ")).count(), 1);
+        assert_eq!(seen.iter().filter(|l| l.starts_with("GET ")).count(), 2);
+        t2.close().await;
+        srv2.abort();
+
+        // 3) 响应流续接遇 401/403（即使带 Retry-After）也属于非重试错误，立刻停止不重试
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let get_hits = Arc::new(AtomicUsize::new(0));
+        let get_hits_srv = get_hits.clone();
+        let srv3 = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                if req.starts_with("POST ") {
+                    let body = "id: ev-1\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    get_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 401 Unauthorized\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                }
+                let _ = sock.shutdown().await;
+            }
+        });
+        let mut opts3 = StreamableHttpOptions::new(url);
+        opts3.open_get_stream = false;
+        opts3.reconnect_initial_delay = Duration::from_millis(5);
+        opts3.reconnect_max_retries = 3;
+        let t3 = test_transport(
+            opts3,
+            MIN_STABLE_CONNECTION,
+            default_clock(),
+            Arc::new(|| 0),
+        );
+        let mut events3 = t3.start().await.unwrap();
+        post(&t3, CancellationToken::new()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(ev) = events3.recv().await {
+                if let TransportEvent::Error(McpError::AuthRequired { .. }) = ev {
+                    return;
+                }
+            }
+            panic!("expected AuthRequired");
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(get_hits.load(Ordering::SeqCst), 1);
+        t3.close().await;
+        srv3.abort();
     }
 }

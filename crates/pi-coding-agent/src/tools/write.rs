@@ -125,4 +125,92 @@ mod tests {
             "hi"
         );
     }
+
+    #[tokio::test]
+    async fn cancelled_before_start_does_not_create_dirs_or_touch_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("keep.txt");
+        std::fs::write(&existing, b"original-bytes").unwrap();
+        let tool = WriteTool::new(dir.path());
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = tool
+            .execute(
+                "1",
+                json!({"path": "nested/new/file.txt", "content": "should not exist"}),
+                cancel.clone(),
+                std::sync::Arc::new(|_| {}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Operation aborted");
+        assert!(!dir.path().join("nested").exists());
+
+        let err = tool
+            .execute(
+                "2",
+                json!({"path": "keep.txt", "content": "truncated?"}),
+                cancel,
+                std::sync::Arc::new(|_| {}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Operation aborted");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original-bytes");
+    }
+
+    #[tokio::test]
+    async fn cancelled_overwrite_preserves_existing_file_without_truncating() {
+        use super::super::staged_write::{install_commit_hook, CommitHookPoint};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("target.txt");
+        std::fs::write(&path, b"original-content\r\n").unwrap();
+        let tool = WriteTool::new(dir.path());
+        let big_payload = "x".repeat(70_000);
+
+        for point in [
+            CommitHookPoint::AfterFirstChunk,
+            CommitHookPoint::BeforePublish,
+        ] {
+            let cancel = CancellationToken::new();
+            let c = cancel.clone();
+            let _guard = install_commit_hook(&path, move |p| {
+                if p == point {
+                    c.cancel();
+                }
+            });
+            let err = tool
+                .execute(
+                    "1",
+                    json!({"path": "target.txt", "content": big_payload}),
+                    cancel,
+                    std::sync::Arc::new(|_| {}),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), "Operation aborted");
+            assert_eq!(std::fs::read(&path).unwrap(), b"original-content\r\n");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+
+        // 提交已原子完成后才观察到取消时，必须报告成功而不是谎报未写入。
+        let cancel = CancellationToken::new();
+        let c = cancel.clone();
+        let _guard = install_commit_hook(&path, move |p| {
+            if p == CommitHookPoint::AfterPublish {
+                c.cancel();
+            }
+        });
+        tool.execute(
+            "3",
+            json!({"path": "target.txt", "content": "committed"}),
+            cancel,
+            std::sync::Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"committed");
+    }
 }
