@@ -491,6 +491,7 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
                 template,
                 session,
                 InteractiveOptions {
+                    scoped_model_patterns: parsed.models,
                     initial_message: initial.text,
                     initial_images: initial.images,
                     messages: parsed.messages,

@@ -8,7 +8,7 @@
 //! ```text
 //!  terminal keys ──► Tui::tick ──► input listener (app keys) ──► actions queue ─┐
 //!                               └► focused Editor / Picker ──► take_events() ──┤
-//!  agent + session events ──► mpsc::Sender<UiMsg> (from any thread) ───────────┤
+//!  agent + session events ──► UiSender (from any thread)            ───────────┤
 //!  spawned tasks (prompt, compact, bash, tree) ──► same Sender ────────────────┤
 //!                                                                               ▼
 //!                                          InteractiveUi::step(): handle all, render
@@ -40,8 +40,7 @@ use pi_tui::{
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
-use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Messages from other threads to the UI thread.
@@ -157,6 +156,7 @@ pub const BUILTIN_COMMANDS: &[(&str, &str)] = &[
 #[derive(Default)]
 pub struct InteractiveOptions {
     pub initial_message: Option<String>,
+    pub scoped_model_patterns: Option<Vec<String>>,
     pub initial_images: Vec<pi_ai::ImageContent>,
     /// Extra prompts sent after the first (`pi "a" "b"`).
     pub messages: Vec<String>,
@@ -178,8 +178,8 @@ pub struct InteractiveUi {
     rt: Arc<SessionRuntime>,
     handle: tokio::runtime::Handle,
     tasks: crate::modes::BackgroundTasks,
-    tx: Sender<UiMsg>,
-    rx: Receiver<UiMsg>,
+    tx: UiSender,
+    scoped_model_patterns: Option<Vec<String>>,
     theme: Arc<Theme>,
     theme_setting: String,
 
@@ -221,12 +221,56 @@ pub struct InteractiveUi {
     exit: bool,
 }
 
-/// Subscribe a session's agent and session events into the UI channel.
-fn binder(tx: Sender<UiMsg>) -> impl Fn(&Arc<AgentSession>) -> (u64, u64) + Send + Sync {
-    let tx = std::sync::Mutex::new(tx);
-    move |s: &Arc<AgentSession>| {
-        let a_tx = tx.lock().unwrap().clone();
-        let b_tx = tx.lock().unwrap().clone();
+#[derive(Default)]
+struct UiInbox {
+    session_generation: u64,
+    queue: VecDeque<UiMsg>,
+}
+
+/// 订阅回调与异步任务在创建时绑定实例代号；同一会话重载也产生新代号。
+#[derive(Clone, Default)]
+struct UiSender {
+    inbox: Arc<Mutex<UiInbox>>,
+    generation: u64,
+}
+
+impl UiSender {
+    fn current(&self) -> Self {
+        Self {
+            inbox: self.inbox.clone(),
+            generation: self.inbox.lock().unwrap().session_generation,
+        }
+    }
+
+    fn send(&self, msg: UiMsg) -> Result<(), ()> {
+        let mut inbox = self.inbox.lock().unwrap();
+        if self.generation != inbox.session_generation {
+            return Err(());
+        }
+        // 只合并相邻的可替换快照，Start/End、工具、错误等均构成顺序边界。
+        match (inbox.queue.back_mut(), msg) {
+            (
+                Some(last @ UiMsg::Agent(AgentEvent::MessageUpdate { .. })),
+                next @ UiMsg::Agent(AgentEvent::MessageUpdate { .. }),
+            ) => *last = next,
+            (Some(UiMsg::BashChunk(tail)), UiMsg::BashChunk(chunk)) => {
+                super::components::append_bash_tail(tail, &chunk);
+            }
+            (_, other) => inbox.queue.push_back(other),
+        }
+        Ok(())
+    }
+}
+
+fn binder(tx: UiSender) -> impl Fn(&Arc<AgentSession>) -> (u64, u64) + Send + Sync {
+    move |s| {
+        {
+            let mut inbox = tx.inbox.lock().unwrap();
+            inbox.session_generation += 1;
+            inbox.queue.clear();
+        }
+        let a_tx = tx.current();
+        let b_tx = a_tx.clone();
         let a = s.subscribe(move |e| {
             let _ = a_tx.send(UiMsg::Agent(e.clone()));
         });
@@ -244,7 +288,7 @@ impl InteractiveUi {
         session: AgentSession,
         handle: tokio::runtime::Handle,
     ) -> Self {
-        let (tx, rx) = channel();
+        let tx = UiSender::default();
         let rt = SessionRuntime::new(template, session, binder(tx.clone()));
         let theme = theme();
         let s = rt.session();
@@ -286,8 +330,8 @@ impl InteractiveUi {
             rt,
             handle,
             tasks: Default::default(),
-            tx,
-            rx,
+            tx: tx.current(),
+            scoped_model_patterns: None,
             theme,
             theme_setting: s
                 .settings
@@ -347,7 +391,7 @@ impl InteractiveUi {
         let picker_open = picker_open.clone();
         let editor = editor.clone();
         tui.add_input_listener(move |key: &Key| {
-            if picker_open.get() {
+            if picker_open.get() || key.is_release() {
                 return InputListenerResult::Pass;
             }
             let kb = pi_tui::get_keybindings();
@@ -384,7 +428,10 @@ impl InteractiveUi {
             } else {
                 return InputListenerResult::Pass;
             };
-            actions.borrow_mut().push_back(action);
+            // 全局动作均为单次触发；未绑定的按键仍交给焦点组件处理连发。
+            if !key.is_repeat() {
+                actions.borrow_mut().push_back(action);
+            }
             InputListenerResult::Consume
         });
     }
@@ -460,6 +507,7 @@ impl InteractiveUi {
     }
 
     pub fn start(&mut self, opts: InteractiveOptions) -> std::io::Result<()> {
+        self.scoped_model_patterns = opts.scoped_model_patterns;
         self.tui.start()?;
         self.tui.request_full_render();
         if opts.check_for_updates {
@@ -476,22 +524,13 @@ impl InteractiveUi {
         if opts.resume_picker {
             self.open_session_picker();
         }
+        let mut prompts = Vec::new();
         if let Some(text) = opts.initial_message {
-            self.send_prompt(text, opts.initial_images);
+            prompts.push((text, opts.initial_images));
         }
-        if !opts.messages.is_empty() {
-            // Later messages queue as follow-ups.
-            let s = self.session();
-            let tx = self.tx.clone();
-            let msgs = opts.messages;
-            self.tasks.spawn(&self.handle, async move {
-                s.wait_for_idle().await;
-                for m in msgs {
-                    if let Err(e) = s.prompt(&m, vec![]).await {
-                        let _ = tx.send(UiMsg::Error(e));
-                    }
-                }
-            });
+        prompts.extend(opts.messages.into_iter().map(|m| (m, Vec::new())));
+        if !prompts.is_empty() {
+            self.send_prompts(prompts);
         }
         Ok(())
     }
@@ -510,6 +549,10 @@ impl InteractiveUi {
             return;
         }
         // 编辑器提交。
+        let error = self.editor.borrow_mut().take_submit_error();
+        if let Some(error) = error {
+            self.show_error(error);
+        }
         let events = self.editor.borrow_mut().take_events();
         for pi_tui::EditorEvent::Submit(text) in events {
             self.handle_submit(text);
@@ -543,7 +586,9 @@ impl InteractiveUi {
         }
 
         // 后台任务消息。
-        while let Ok(msg) = self.rx.try_recv() {
+        for _ in 0..MAX_EVENTS_PER_STEP {
+            let msg = self.tx.inbox.lock().unwrap().queue.pop_front();
+            let Some(msg) = msg else { break };
             self.handle_msg(msg);
             self.tui.request_render();
         }
@@ -573,7 +618,11 @@ impl InteractiveUi {
     /// Whether the agent is idle (for tests).
     pub fn is_idle(&self) -> bool {
         let s = self.session();
-        !s.is_streaming() && !s.is_compacting() && self.running_bash.is_none()
+        self.pending_prompts == 0
+            && !s.run_busy()
+            && !s.is_streaming()
+            && !s.is_compacting()
+            && self.running_bash.is_none()
     }
 
     // -----------------------------------------------------------------------
@@ -674,7 +723,18 @@ impl InteractiveUi {
 
     fn restore_draft(&mut self, mut texts: Vec<String>) {
         if !texts.is_empty() {
-            let draft = self.editor.borrow().expanded_text();
+            let draft = self.editor.borrow_mut().take_expanded_text();
+            let draft = match draft {
+                Ok(text) => text,
+                Err(error) => {
+                    for text in texts {
+                        self.enqueue(text, "Draft");
+                    }
+                    self.refresh_pending();
+                    self.show_error(error);
+                    return;
+                }
+            };
             if !draft.is_empty() {
                 texts.push(draft);
             }
@@ -690,7 +750,7 @@ impl InteractiveUi {
         let mut texts = Vec::new();
         for q in self.queued.drain(..) {
             let text = match q.kind {
-                "Queued" => Some(q.text),
+                "Queued" | "Draft" => Some(q.text),
                 "Steering" => steer.next(),
                 _ => follow.next(),
             };
@@ -898,12 +958,19 @@ impl InteractiveUi {
             UiMsg::BashDone(r) => {
                 if let Some(b) = self.running_bash.take() {
                     match r {
-                        Ok(r) => b.borrow_mut().set_complete(
-                            r.exit_code,
-                            r.cancelled,
-                            r.truncated,
-                            r.full_output_path,
-                        ),
+                        Ok(r) => {
+                            let mut view = b.borrow_mut();
+                            view.replace_output(&r.output);
+                            view.set_complete(
+                                r.exit_code,
+                                r.cancelled,
+                                r.truncated,
+                                r.full_output_path,
+                            );
+                            if let Some(error) = r.full_output_error {
+                                self.show_warning(&error);
+                            }
+                        }
                         Err(e) => {
                             b.borrow_mut().set_complete(Some(1), false, false, None);
                             self.show_error(&e);
@@ -995,7 +1062,9 @@ impl InteractiveUi {
                     }
                     for c in &a.content {
                         if let Content::ToolCall(tc) = c {
-                            if !self.pending_tools.contains_key(&tc.id) {
+                            if let Some(view) = self.pending_tools.get(&tc.id) {
+                                view.borrow_mut().update_args(tc.arguments.clone());
+                            } else {
                                 self.add_tool_view(&tc.name, &tc.id, tc.arguments.clone());
                             }
                         }
@@ -1026,7 +1095,9 @@ impl InteractiveUi {
                 tool_name,
                 args,
             } => {
-                if !self.pending_tools.contains_key(&tool_call_id) {
+                if let Some(view) = self.pending_tools.get(&tool_call_id) {
+                    view.borrow_mut().update_args(args);
+                } else {
                     self.add_tool_view(&tool_name, &tool_call_id, args);
                 }
             }
@@ -1212,7 +1283,11 @@ impl InteractiveUi {
                 Err(e) => self.show_error(&e),
             },
             Action::CycleModelForward | Action::CycleModelBackward => {
-                let r = cycle_interactive_model(&s, a == Action::CycleModelBackward);
+                let r = cycle_interactive_model(
+                    &s,
+                    a == Action::CycleModelBackward,
+                    self.scoped_model_patterns.as_deref(),
+                );
                 match r {
                     Ok(Some((m, level))) => {
                         let thinking = if m.reasoning {
@@ -1251,12 +1326,14 @@ impl InteractiveUi {
                 self.tui.request_full_render();
             }
             Action::FollowUp => {
-                let text = self.editor.borrow().text();
-                let text = text.trim().to_string();
+                let draft = self.editor.borrow_mut().take_expanded_text();
+                let text = match draft {
+                    Ok(text) => text.trim().to_string(),
+                    Err(error) => return self.show_error(error),
+                };
                 if text.is_empty() {
                     return;
                 }
-                self.editor.borrow_mut().set_text("");
                 if s.is_streaming() && text.split_whitespace().next() != Some("/login") {
                     self.editor.borrow_mut().add_to_history(&text);
                     if let Err(e) = s.follow_up(&text, vec![]) {
@@ -1335,13 +1412,22 @@ impl InteractiveUi {
     }
 
     fn send_prompt(&mut self, text: String, images: Vec<pi_ai::ImageContent>) {
+        self.send_prompts(vec![(text, images)]);
+    }
+
+    fn send_prompts(&mut self, prompts: Vec<(String, Vec<pi_ai::ImageContent>)>) {
         self.apply_pending_preferences();
         self.pending_prompts += 1;
         let s = self.session();
         let tx = self.tx.clone();
         self.tasks.spawn(&self.handle, async move {
-            if let Err(e) = s.prompt(&text, images).await {
-                let _ = tx.send(UiMsg::Error(e));
+            for (text, images) in prompts {
+                if tx.generation != tx.current().generation {
+                    break;
+                }
+                if let Err(e) = s.prompt(&text, images).await {
+                    let _ = tx.send(UiMsg::Error(e));
+                }
             }
             let _ = tx.send(UiMsg::PromptDone);
         });
@@ -1552,6 +1638,9 @@ impl InteractiveUi {
 
     /// After new/resume/fork/clone: the chat, footer and completions follow the new session.
     fn after_session_switch(&mut self) {
+        self.tx = self.tx.current();
+        self.pending_prompts = 0;
+        self.running_bash = None;
         self.menu_baseline = None;
         self.session_list_generation += 1;
         let s = self.session();
@@ -2017,6 +2106,7 @@ impl InteractiveUi {
             ));
             return;
         }
+        self.tx = self.tx.current();
         self.setup_autocomplete();
         self.footer.borrow_mut().set_session(self.session());
         self.refresh_header();
@@ -2485,9 +2575,13 @@ fn toggle_scope(patterns: &[String], catalog: &[pi_ai::Model], key: &str) -> Vec
 fn cycle_interactive_model(
     s: &AgentSession,
     backward: bool,
+    cli_scope: Option<&[String]>,
 ) -> Result<Option<(pi_ai::Model, ThinkingLevel)>, String> {
     let models = s.available_models();
-    let patterns = s.settings.read().enabled_models().unwrap_or_default();
+    let patterns = cli_scope
+        .map(<[String]>::to_vec)
+        .or_else(|| s.settings.read().enabled_models())
+        .unwrap_or_default();
     let scope = if patterns.is_empty() {
         models
             .into_iter()
@@ -2709,6 +2803,203 @@ mod tests {
     fn type_line(term: &VirtualTerminal, text: &str) {
         term.send_input(text);
         term.send_input("\r");
+    }
+
+    #[tokio::test]
+    async fn batch_41_cli_scope_overrides_settings_only_for_this_ui() {
+        let term = VirtualTerminal::new(100, 40);
+        let (mut ui, _d) = make_ui(&term);
+        let session = ui.session();
+        let saved = Some(vec!["not-a-model".to_string()]);
+        session.settings.write().set_enabled_models(saved.clone());
+        ui.start(InteractiveOptions {
+            scoped_model_patterns: Some(vec!["faux/faux-1".into()]),
+            ..Default::default()
+        })
+        .unwrap();
+        ui.handle_action(Action::CycleModelForward);
+        ui.step(Duration::ZERO);
+        assert!(
+            screen(&term).contains("Only one model available"),
+            "{}",
+            screen(&term)
+        );
+        assert_eq!(session.settings.read().enabled_models(), saved);
+        ui.shutdown();
+    }
+
+    #[tokio::test]
+    async fn batch_41_shortcuts_ignore_kitty_release_and_repeat() {
+        let term = VirtualTerminal::new(100, 40);
+        let (mut ui, _d) = make_ui(&term);
+        for c in [99, 111] {
+            for phase in [1, 2, 3] {
+                ui.tui
+                    .handle_input(&Key::new(format!("\x1b[{c};5:{phase}u")));
+            }
+        }
+        assert_eq!(
+            ui.actions.borrow().iter().copied().collect::<Vec<_>>(),
+            [Action::Clear, Action::ToggleTools]
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_41_follow_up_and_interrupt_preserve_paste() {
+        use pi_tui::Component;
+        let term = VirtualTerminal::new(100, 40);
+        let (mut ui, _d) = make_ui(&term);
+        let pasted = "界".repeat(1200);
+        ui.editor.borrow_mut().handle_input(&Key::paste(&pasted));
+        ui.handle_action(Action::FollowUp);
+        assert_eq!(ui.editor.borrow().history()[0], pasted);
+        ui.editor.borrow_mut().handle_input(&Key::paste(&pasted));
+        ui.enqueue("queued".into(), "Queued");
+        ui.handle_action(Action::Interrupt);
+        assert_eq!(ui.editor.borrow().text(), format!("queued\n\n{pasted}"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn batch_41_queued_and_late_events_do_not_cross_session_bindings() {
+        let term = VirtualTerminal::new(100, 40);
+        let (mut ui, _d) = make_ui(&term);
+        tokio::task::block_in_place(|| {
+            ui.start(InteractiveOptions::default()).unwrap();
+            for command in ["reload", "new"] {
+                let old = ui.tx.clone();
+                old.send(UiMsg::Navigated(Some("queued old".into())))
+                    .unwrap();
+                let previous = ui.session();
+                ui.run_command(command, "");
+                assert!(!Arc::ptr_eq(&previous, &ui.session()));
+                let _ = old.send(UiMsg::Navigated(Some("late old".into())));
+                let _ = old.send(UiMsg::PromptDone);
+                ui.pending_prompts = 1;
+                ui.step(Duration::ZERO);
+                assert!(ui.editor.borrow().text().is_empty());
+                assert_eq!(ui.pending_prompts, 1);
+                ui.pending_prompts = 0;
+            }
+            ui.shutdown();
+        });
+    }
+
+    #[tokio::test]
+    async fn batch_41_frame_budget_and_coalesced_snapshots() {
+        let term = VirtualTerminal::new(100, 40);
+        let (mut ui, _d) = make_ui(&term);
+        ui.start(InteractiveOptions::default()).unwrap();
+        ui.pending_prompts = 512;
+        for _ in 0..512 {
+            ui.tx.send(UiMsg::PromptDone).unwrap();
+        }
+        ui.step(Duration::ZERO);
+        assert!((1..512).contains(&ui.pending_prompts));
+        for _ in 0..16 {
+            ui.step(Duration::ZERO);
+        }
+        assert_eq!(ui.pending_prompts, 0);
+        let mut a = pi_ai::AssistantMessage::empty(&ui.session().model().unwrap());
+        for n in 0..1024 {
+            a.content = vec![Content::text(n.to_string())];
+            ui.tx
+                .send(UiMsg::Agent(AgentEvent::MessageUpdate {
+                    message: AgentMessage::Assistant(a.clone()),
+                    assistant_message_event: pi_ai::AssistantMessageEvent::Start {
+                        partial: a.clone(),
+                    },
+                }))
+                .unwrap();
+        }
+        ui.tx
+            .send(UiMsg::Agent(AgentEvent::MessageEnd {
+                message: AgentMessage::Assistant(a),
+            }))
+            .unwrap();
+        ui.pending_prompts = 1;
+        ui.tx.send(UiMsg::PromptDone).unwrap();
+        {
+            let inbox = ui.tx.inbox.lock().unwrap();
+            assert_eq!(inbox.queue.len(), 3);
+            assert!(
+                matches!(&inbox.queue[0],UiMsg::Agent(AgentEvent::MessageUpdate{message: AgentMessage::Assistant(a),..}) if a.text()=="1023")
+            );
+            assert!(matches!(
+                &inbox.queue[1],
+                UiMsg::Agent(AgentEvent::MessageEnd { .. })
+            ));
+        }
+        ui.step(Duration::ZERO);
+        assert_eq!(ui.pending_prompts, 0);
+        ui.shutdown();
+    }
+
+    #[tokio::test]
+    async fn batch_41_bash_done_uses_final_snapshot_not_chunks() {
+        use pi_tui::Component;
+        let term = VirtualTerminal::new(100, 40);
+        let (mut ui, _d) = make_ui(&term);
+        let view = shared(BashExecutionView::new(&ui.theme, "cmd", false));
+        ui.running_bash = Some(view.clone());
+        ui.handle_msg(UiMsg::BashChunk("preview".into()));
+        ui.handle_msg(UiMsg::BashDone(Ok(crate::bash_executor::BashResult {
+            output: "final".into(),
+            truncated: true,
+            full_output_path: Some("out.log".into()),
+            ..Default::default()
+        })));
+        let text = view.borrow_mut().render(100).join(" ");
+        assert!(text.contains("final") && text.contains("out.log") && !text.contains("preview"));
+    }
+
+    #[tokio::test]
+    async fn batch_41_existing_card_gets_both_final_argument_updates() {
+        use pi_tui::Component;
+        use serde_json::json;
+        let term = VirtualTerminal::new(100, 40);
+        let (mut ui, _d) = make_ui(&term);
+        ui.add_tool_view("read", "a", json!({"path":"preview"}));
+        let view = ui.pending_tools["a"].clone();
+        let mut a = pi_ai::AssistantMessage::empty(&ui.session().model().unwrap());
+        a.content = vec![Content::ToolCall(
+            serde_json::from_value(json!({"id":"a","name":"read","arguments":{"path":"end.txt"}}))
+                .unwrap(),
+        )];
+        ui.handle_agent_event(AgentEvent::MessageEnd {
+            message: AgentMessage::Assistant(a),
+        });
+        assert!(view.borrow_mut().render(100).join(" ").contains("end.txt"));
+        ui.handle_agent_event(AgentEvent::ToolExecutionStart {
+            tool_call_id: "a".into(),
+            tool_name: "read".into(),
+            args: json!({"path":"start.txt"}),
+        });
+        assert!(view
+            .borrow_mut()
+            .render(100)
+            .join(" ")
+            .contains("start.txt"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn batch_41_startup_prompts_are_pending_until_sequence_completes() {
+        let term = VirtualTerminal::new(100, 40);
+        let (mut ui, _d) = make_ui(&term);
+        tokio::task::block_in_place(|| {
+            ui.start(InteractiveOptions {
+                initial_message: Some("alpha".into()),
+                messages: vec!["beta".into(), "gamma".into()],
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(!ui.is_idle());
+            step_until(&mut ui, &term, |s| s.contains("faux: gamma"));
+            let visible = screen(&term);
+            let positions =
+                ["alpha", "beta", "gamma"].map(|s| visible.find(&format!("faux: {s}")).unwrap());
+            assert!(positions[0] < positions[1] && positions[1] < positions[2]);
+            ui.shutdown();
+        });
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
-use regex::{NoExpand, Regex};
+use regex::Regex;
 
 use crate::autocomplete::{AutocompleteItem, AutocompleteProvider, AutocompleteSuggestions};
 use crate::components::select_list::{SelectItem, SelectList, SelectListLayout, SelectListTheme};
@@ -509,6 +509,7 @@ pub struct Editor {
     /// When set, Enter does not submit.
     pub disable_submit: bool,
     events: Vec<EditorEvent>,
+    submit_error: Option<&'static str>,
 }
 
 impl Default for Editor {
@@ -557,6 +558,7 @@ impl Editor {
             on_change: None,
             disable_submit: false,
             events: Vec::new(),
+            submit_error: None,
         }
     }
 
@@ -682,7 +684,8 @@ impl Editor {
 
     /// Text with paste markers expanded to their content.
     pub fn expanded_text(&self) -> String {
-        self.expand_paste_markers(&self.state.lines.join("\n"))
+        let text = self.text();
+        self.expand_paste_markers(&text).unwrap_or(text)
     }
 
     pub fn lines(&self) -> Vec<String> {
@@ -737,13 +740,31 @@ impl Editor {
         graphemes_with_markers(text, &self.valid_paste_ids())
     }
 
-    fn expand_paste_markers(&self, text: &str) -> String {
-        let mut result = text.to_string();
-        for (id, content) in &self.pastes {
-            let re = Regex::new(&format!(r"\[paste #{id}( (\+\d+ lines|\d+ chars))?\]")).unwrap();
-            result = re.replace_all(&result, NoExpand(content)).into_owned();
+    fn expand_paste_markers(&self, text: &str) -> Result<String, &'static str> {
+        // 仅扫描编辑缓冲；粘贴正文中的字面标记、$1 等不再参与解释。
+        const LIMIT: usize = 16 * 1024 * 1024;
+        let mut out = String::new();
+        let mut append = |s: &str| {
+            if s.len() > LIMIT - out.len() {
+                return Err("展开后的输入超过 16 MiB，请缩短草稿");
+            }
+            out.push_str(s);
+            Ok(())
+        };
+        let mut pos = 0;
+        for caps in PASTE_MARKER_REGEX.captures_iter(text) {
+            let m = caps.get(0).unwrap();
+            append(&text[pos..m.start()])?;
+            let replacement = caps[1]
+                .parse::<u32>()
+                .ok()
+                .filter(|_| !caps[1].starts_with('0'))
+                .and_then(|id| self.pastes.get(&id));
+            append(replacement.map_or(m.as_str(), String::as_str))?;
+            pos = m.end();
         }
-        result
+        append(&text[pos..])?;
+        Ok(out)
     }
 
     fn current_line(&self) -> &str {
@@ -1440,13 +1461,11 @@ impl Editor {
                 == Some(&b'\\')
     }
 
-    fn submit_value(&mut self) {
+    /// 展开成功后才清空草稿，保留空白交给调用方按提交或恢复语义处理。
+    pub fn take_expanded_text(&mut self) -> Result<String, &'static str> {
+        let result = self.expand_paste_markers(&self.text())?;
         self.cancel_autocomplete();
         self.removed_trigger = None;
-        let result = self
-            .expand_paste_markers(&self.state.lines.join("\n"))
-            .trim()
-            .to_string();
         self.state = EditorState::empty();
         self.layout = None;
         self.pastes.clear();
@@ -1458,6 +1477,21 @@ impl Editor {
         if let Some(cb) = self.on_change.as_mut() {
             cb("");
         }
+        Ok(result)
+    }
+
+    pub fn take_submit_error(&mut self) -> Option<&'static str> {
+        self.submit_error.take()
+    }
+
+    fn submit_value(&mut self) {
+        let result = match self.take_expanded_text() {
+            Ok(s) => s.trim().to_string(),
+            Err(error) => {
+                self.submit_error = Some(error);
+                return;
+            }
+        };
         match self.on_submit.as_mut() {
             Some(cb) => cb(&result),
             None => self.events.push(EditorEvent::Submit(result)),
@@ -2598,6 +2632,30 @@ mod tests {
         assert_eq!(e.text(), "first");
         key(&mut e, "\x1b[B");
         assert_eq!(e.text(), "");
+    }
+
+    #[test]
+    fn batch_41_paste_expansion_does_not_interpret_inserted_content() {
+        let mut e = editor();
+        let first = format!("{} [paste #2] $1", "x".repeat(1200));
+        let second = "y".repeat(1200);
+        e.handle_input(&Key::paste(&first));
+        e.handle_input(&Key::paste(&second));
+        let expected = format!("{first}{second}");
+        assert_eq!(e.expanded_text(), expected);
+        key(&mut e, "\r");
+        assert_eq!(e.take_events(), [EditorEvent::Submit(expected)]);
+    }
+
+    #[test]
+    fn batch_41_oversized_expansion_keeps_draft_and_emits_no_submission() {
+        let mut e = editor();
+        e.pastes.insert(1, "x".repeat(1024 * 1024));
+        e.insert_text_at_cursor(&"[paste #1]".repeat(17));
+        let draft = e.text();
+        key(&mut e, "\r");
+        assert!(e.take_events().is_empty());
+        assert_eq!(e.text(), draft);
     }
 
     #[test]

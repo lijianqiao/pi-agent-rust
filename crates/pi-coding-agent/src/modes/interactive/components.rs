@@ -349,6 +349,46 @@ pub struct BashExecutionView {
 
 const BASH_PREVIEW_LINES: usize = 20;
 
+/// 接收端和视图用相同的尾窗，避免渲染前的分块在通道中积成全文。
+pub(super) fn append_bash_tail(output: &mut String, chunk: &str) -> bool {
+    use crate::tools::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES};
+    // 历史消息可能一次交来整个大块。先定位尾部，避免 drain 后仍保留全文容量。
+    let mut skipped = false;
+    let mut chunk = chunk;
+    if chunk.len() > DEFAULT_MAX_BYTES {
+        let mut bytes = 0;
+        for (pos, c) in chunk.char_indices().rev().filter(|(_, c)| *c != '\r') {
+            bytes += c.len_utf8();
+            if bytes > DEFAULT_MAX_BYTES {
+                chunk = &chunk[pos + c.len_utf8()..];
+                output.clear();
+                skipped = true;
+                break;
+            }
+        }
+    }
+    for part in chunk.split('\r') {
+        output.push_str(part);
+    }
+    let mut start = output.len().saturating_sub(DEFAULT_MAX_BYTES);
+    while !output.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &output[start..];
+    if let Some((pos, _)) = tail
+        .strip_suffix('\n')
+        .unwrap_or(tail)
+        .rmatch_indices('\n')
+        .nth(DEFAULT_MAX_LINES - 1)
+    {
+        start += pos + 1;
+    }
+    if start > 0 {
+        output.drain(..start);
+    }
+    skipped || start > 0
+}
+
 impl BashExecutionView {
     pub fn new(theme: &Arc<Theme>, command: &str, exclude_from_context: bool) -> Self {
         let key = if exclude_from_context {
@@ -377,7 +417,12 @@ impl BashExecutionView {
     }
 
     pub fn append_output(&mut self, chunk: &str) {
-        self.output.push_str(&chunk.replace('\r', ""));
+        self.truncated |= append_bash_tail(&mut self.output, chunk);
+    }
+
+    pub(super) fn replace_output(&mut self, text: &str) {
+        self.output.clear();
+        self.truncated = append_bash_tail(&mut self.output, text);
     }
 
     pub fn set_complete(
@@ -395,7 +440,7 @@ impl BashExecutionView {
         } else {
             BashStatus::Complete
         };
-        self.truncated = truncated;
+        self.truncated |= truncated;
         self.full_output_path = full_output_path;
         self.loader.stop();
     }
@@ -879,6 +924,19 @@ mod tests {
             .map(|l| strip_ansi(l).trim_end().to_string())
             .collect();
         assert_eq!(lines[1], " Thinking...");
+    }
+
+    #[test]
+    fn batch_41_bash_view_bounds_lines_and_utf8_tail() {
+        let mut b = BashExecutionView::new(&Arc::new(Theme::dark()), "cmd", false);
+        b.append_output(&"界".repeat(60_000));
+        assert!(b.output.len() <= 50 * 1024 && b.output.ends_with('界'));
+        assert!(b.output.capacity() <= 100 * 1024, "{}", b.output.capacity());
+        b.append_output(&"a\n".repeat(5000));
+        b.append_output("last");
+        assert!(b.output.lines().count() <= 2000 && b.output.ends_with("last"));
+        b.set_expanded(true);
+        assert!(b.render(80).len() < 2050);
     }
 
     #[test]
