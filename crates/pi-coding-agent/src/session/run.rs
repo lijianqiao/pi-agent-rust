@@ -23,7 +23,7 @@ pub(super) struct RunState {
     pub(super) busy: tokio::sync::Mutex<()>,
     pub(super) extension_events:
         std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<serde_json::Value>>,
-    last_valid_trigger_percent: Mutex<Option<f64>>,
+    last_valid_trigger_percent: Mutex<std::collections::HashMap<(String, String), f64>>,
     reported_compaction_error: Mutex<Option<String>>,
 }
 // 注册时分配唯一的所有权标识；旧守卫不能误清除后续运行的令牌。
@@ -154,20 +154,41 @@ impl AutoCompactor {
         let model = self.model.lock().unwrap().clone();
         let key = model.as_ref().map(|m| (m.provider.as_str(), m.id.as_str()));
         let defaults = compaction::DEFAULT_COMPACTION_SETTINGS;
+        let model_key = key.map(|(provider, id)| (provider.to_owned(), id.to_owned()));
         let trigger_percent = match s.compaction_trigger_percent(key) {
             Ok(pct) => {
-                *self.run.last_valid_trigger_percent.lock().unwrap() = pct;
+                if let Some(key) = model_key {
+                    let mut cache = self.run.last_valid_trigger_percent.lock().unwrap();
+                    if let Some(pct) = pct {
+                        cache.insert(key, pct);
+                    } else {
+                        cache.remove(&key);
+                    }
+                }
                 *self.run.reported_compaction_error.lock().unwrap() = None;
                 pct
             }
             Err(err) => {
+                let previous = model_key.as_ref().and_then(|key| {
+                    self.run
+                        .last_valid_trigger_percent
+                        .lock()
+                        .unwrap()
+                        .get(key)
+                        .copied()
+                });
                 let msg = err.to_string();
                 let mut reported = self.run.reported_compaction_error.lock().unwrap();
                 if reported.as_deref() != Some(msg.as_str()) {
-                    eprintln!("警告：{msg}（已保留上次有效压缩阈值）");
+                    let fallback = if previous.is_some() {
+                        "沿用当前模型上次有效压缩阈值"
+                    } else {
+                        "仅按保留量计算压缩阈值"
+                    };
+                    eprintln!("警告：{msg}（{fallback}）");
                     *reported = Some(msg);
                 }
-                *self.run.last_valid_trigger_percent.lock().unwrap()
+                previous
             }
         };
         CompactionSettings {
@@ -1488,6 +1509,39 @@ mod tests {
         assert!(
             matches!(last, AgentMessage::Assistant(a) if a.text().contains("fresh answer after pre-prompt compaction"))
         );
+    }
+
+    #[tokio::test]
+    async fn review_invalid_threshold_falls_back_only_within_the_same_model() {
+        let (s, _, _, _dir) = test_session(100_000, 4096, 1000);
+        let first = s.model().unwrap();
+        let mut second = first.clone();
+        second.provider = "other".into();
+        let mut third = first.clone();
+        third.id = "different".into();
+        let threshold = || s.compactor().compaction_settings().trigger_percent;
+        s.settings
+            .write()
+            .set_compaction_trigger_percent(Some(0.5))
+            .unwrap();
+        assert_eq!(threshold(), Some(0.5));
+        s.settings
+            .write()
+            .apply_overrides(json!({"compaction":{"triggerPercent":90}}));
+        for model in [second, third] {
+            s.set_model(model).unwrap();
+            assert_eq!(threshold(), None);
+            s.set_model(first.clone()).unwrap();
+            assert_eq!(threshold(), Some(0.5));
+        }
+        s.settings
+            .write()
+            .apply_overrides(json!({"compaction":{"triggerPercent":null}}));
+        assert_eq!(threshold(), None);
+        s.settings
+            .write()
+            .apply_overrides(json!({"compaction":{"triggerPercent":90}}));
+        assert_eq!(threshold(), None);
     }
 
     #[tokio::test]
