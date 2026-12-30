@@ -685,15 +685,40 @@ fn replace_executable(exe_path: &Path, staged: NamedTempFile) -> Result<()> {
 }
 
 /// 仅清理 Windows 更新成功后记录的备份，保留所有来源不明的 .old 文件。
-pub fn cleanup_old_binary() {
+pub async fn cleanup_old_binary() {
     #[cfg(windows)]
-    if let Ok(exe) = std::env::current_exe() {
-        cleanup_old_binary_at(&std::fs::canonicalize(&exe).unwrap_or(exe));
-    }
+    let _ = tokio::task::spawn_blocking(|| {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+        cleanup_old_binary_at(&exe);
+        // 没有成功标记的备份不自动执行、恢复或删除。原路径丢失时需从文档手工恢复。
+        let unmarked = update_files(&exe, ".old").into_iter().find(|path| {
+            !path
+                .with_extension("cleanup")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+        });
+        if let Some(path) = unmarked {
+            let _ = writeln!(
+                std::io::stderr(),
+                "警告：发现未标记的更新备份 {}。请核实来源及当前版本；如需恢复，\
+                 请关闭所有实例，确认原程序路径空缺后再手动改回原名，勿覆盖现有文件。",
+                path.display()
+            );
+        }
+    })
+    .await;
 }
 
 #[cfg(windows)]
 pub(crate) fn backup_markers(exe_path: &Path) -> Vec<PathBuf> {
+    update_files(exe_path, ".cleanup")
+}
+
+#[cfg(windows)]
+fn update_files(exe_path: &Path, suffix: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let Some(parent) = exe_path.parent() else {
         return out;
@@ -710,7 +735,7 @@ pub(crate) fn backup_markers(exe_path: &Path) -> Vec<PathBuf> {
         let Some(id) = name
             .to_str()
             .and_then(|n| n.strip_prefix(&prefix))
-            .and_then(|n| n.strip_suffix(".cleanup"))
+            .and_then(|n| n.strip_suffix(suffix))
         else {
             continue;
         };

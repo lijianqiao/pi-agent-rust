@@ -89,7 +89,7 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
                 return 1;
             }
         };
-        crate::self_update::cleanup_old_binary();
+        crate::self_update::cleanup_old_binary().await;
         let agent_dir = get_agent_dir();
         return crate::self_update::run_cli(
             crate::self_update::SelfUpdateOptions {
@@ -108,7 +108,7 @@ pub async fn run(args: Vec<String>, env: Env) -> i32 {
             return 1;
         }
     };
-    crate::self_update::cleanup_old_binary();
+    crate::self_update::cleanup_old_binary().await;
     let mut parsed = match Args::try_parse_from(std::iter::once("pi-rs".to_owned()).chain(args)) {
         Ok(parsed) => parsed,
         Err(e) if e.kind() == clap::error::ErrorKind::DisplayVersion => {

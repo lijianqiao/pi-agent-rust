@@ -9,7 +9,8 @@
 
 use super::common::*;
 use super::openai_responses::{
-    convert_input_with, convert_tools_with, decorate_error, InputOptions, StreamState,
+    convert_input_with, convert_tools_with, decorate_error, supports_grammar_tools, InputOptions,
+    StreamState,
 };
 use crate::provider::{provider_post, ApiProvider, StreamOptions, ToolChoice, ABORTED};
 use crate::stream::{AssistantStream, StreamWriter};
@@ -136,7 +137,7 @@ pub fn build_request(
         options.session_id.as_deref().map(|s| take_chars(s, 64))
     };
 
-    let supports_grammar_tools = model.compat_bool("supportsGrammarTools").unwrap_or(false);
+    let supports_grammar_tools = supports_grammar_tools(model);
     let grammar_inputs =
         crate::constrained::grammar_input_properties(&collapsed.tools, supports_grammar_tools);
 
@@ -149,7 +150,7 @@ pub fn build_request(
             tool_call_providers: &CODEX_TOOL_CALL_PROVIDERS,
             configuration_update_effort: configuration_update_effort.as_deref(),
             effort_baseline_initial: true,
-            grammar_inputs: &grammar_inputs,
+            grammar_inputs: supports_grammar_tools.then_some(&grammar_inputs),
         },
     );
 
@@ -518,7 +519,7 @@ mod ws_transport {
                 tool_call_providers: &CODEX_TOOL_CALL_PROVIDERS,
                 configuration_update_effort: None,
                 effort_baseline_initial: true,
-                grammar_inputs: &req.grammar_inputs,
+                grammar_inputs: supports_grammar_tools(model).then_some(&req.grammar_inputs),
             },
         );
         // 单独转换助手消息会补出孤立调用的占位结果；它不是服务端确认的输出。

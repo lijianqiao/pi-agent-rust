@@ -990,6 +990,44 @@ fn rpc_switch_rechecks_trust_and_keeps_current_session_on_error() {
     }
 }
 
+#[cfg(windows)]
+#[test]
+fn batch_52_windows_startup_warns_only_about_unmarked_update_backup() {
+    let sb = Sandbox::new();
+    let exe = sb.work().join("pi-rs.exe");
+    std::fs::copy(env!("CARGO_BIN_EXE_pi-rs"), &exe).unwrap();
+    let backup = sb.work().join(format!(
+        "pi-rs.exe.pi-rs-update.{}.old",
+        uuid::Uuid::new_v4()
+    ));
+    let unrelated = sb.work().join("pi-rs.exe.pi-rs-update.manual.old");
+    for p in [&backup, &unrelated] {
+        std::fs::write(p, b"old").unwrap();
+    }
+    let check = || {
+        let output = Command::new(&exe)
+            .current_dir(sb.work())
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(s(&output.stdout).trim(), env!("CARGO_PKG_VERSION"));
+        s(&output.stderr)
+    };
+    let warning = check();
+    assert!(
+        warning.contains("更新备份")
+            && warning.contains(backup.file_name().unwrap().to_str().unwrap())
+            && warning.contains("恢复"),
+        "{warning}"
+    );
+    assert!(!warning.contains("manual.old"));
+    assert_eq!(std::fs::read(&backup).unwrap(), b"old");
+    std::fs::write(backup.with_extension("cleanup"), b"").unwrap();
+    assert!(!check().contains("更新备份"));
+    assert!(!backup.exists() && unrelated.exists());
+}
+
 #[test]
 fn self_update_help_invalid_flag_and_prompt_passthrough() {
     let sb = Sandbox::new();

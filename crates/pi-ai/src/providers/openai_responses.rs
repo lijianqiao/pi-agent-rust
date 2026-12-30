@@ -33,7 +33,16 @@ struct Compat {
     supports_explicit_prompt_cache_mode: bool,
     supports_max_output_tokens: bool,
     supports_mid_convo_effort: bool,
+    supports_reasoning_effort: bool,
     supports_grammar_tools: bool,
+}
+
+// 内置目录使用长键；用户的短键覆盖（包括 false）优先。
+pub(super) fn supports_grammar_tools(model: &Model) -> bool {
+    model
+        .compat_bool("supportsGrammarTools")
+        .or_else(|| model.compat_bool("supportsOpenAIGrammarTools"))
+        .unwrap_or(false)
 }
 
 fn get_compat(model: &Model) -> Compat {
@@ -61,7 +70,8 @@ fn get_compat(model: &Model) -> Compat {
         supports_explicit_prompt_cache_mode: b("supportsExplicitPromptCacheMode", false),
         supports_max_output_tokens: b("supportsMaxOutputTokens", true),
         supports_mid_convo_effort: b("supportsMidConvoEffort", false),
-        supports_grammar_tools: b("supportsGrammarTools", false),
+        supports_reasoning_effort: b("supportsReasoningEffort", true),
+        supports_grammar_tools: supports_grammar_tools(model),
     }
 }
 
@@ -159,7 +169,9 @@ pub(super) struct InputOptions<'a> {
     pub tool_call_providers: &'a [&'a str],
     pub configuration_update_effort: Option<&'a str>,
     pub effort_baseline_initial: bool,
-    pub grammar_inputs: &'a HashMap<String, String>,
+    /// None 表示不支持语法工具，不能仅凭历史 ctc_ 标识恢复自定义调用。
+    /// Some 空映射仍允许回放当前工具列表中已不存在的自定义调用。
+    pub grammar_inputs: Option<&'a HashMap<String, String>>,
 }
 
 pub(super) fn convert_input_with(
@@ -258,8 +270,10 @@ pub(super) fn convert_input_with(
                             let mut parts = tc.id.split('|');
                             let call_id = parts.next().unwrap_or("").to_string();
                             let raw_item_id = parts.next();
-                            let custom_prop = opts.grammar_inputs.get(&tc.name);
+                            let custom_prop =
+                                opts.grammar_inputs.and_then(|props| props.get(&tc.name));
                             let is_custom = same_provider_api
+                                && opts.grammar_inputs.is_some()
                                 && (custom_prop.is_some()
                                     || raw_item_id.is_some_and(|i| i.starts_with("ctc_")));
                             if is_custom {
@@ -403,11 +417,12 @@ pub fn build_request(
     let collapsed = collapse(context);
     let effort = clamped_reasoning(model, options);
     let chatgpt = is_chatgpt_sign_in(model, key.as_deref());
-    let configuration_update_effort = if compat.supports_mid_convo_effort && !chatgpt {
-        effort.map(|e| mapped_level_or_self(model, e))
-    } else {
-        None
-    };
+    let configuration_update_effort =
+        if compat.supports_reasoning_effort && compat.supports_mid_convo_effort && !chatgpt {
+            effort.map(|e| mapped_level_or_self(model, e))
+        } else {
+            None
+        };
     let retention = options.cache_retention;
     let grammar_inputs = crate::constrained::grammar_input_properties(
         &collapsed.tools,
@@ -423,7 +438,7 @@ pub fn build_request(
             tool_call_providers: &OPENAI_TOOL_CALL_PROVIDERS,
             configuration_update_effort: configuration_update_effort.as_deref(),
             effort_baseline_initial: false,
-            grammar_inputs: &grammar_inputs,
+            grammar_inputs: compat.supports_grammar_tools.then_some(&grammar_inputs),
         },
     );
     let mut body = Map::new();
@@ -487,7 +502,10 @@ pub fn build_request(
                 json!({"effort": eff, "summary": "auto"}),
             );
             body.insert("include".into(), json!(["reasoning.encrypted_content"]));
-        } else if model.provider != "github-copilot" && !off_is_null(model) {
+        } else if compat.supports_reasoning_effort
+            && model.provider != "github-copilot"
+            && !off_is_null(model)
+        {
             let off = match level_map_entry(model, "off") {
                 Some(Some(v)) => v.to_string(),
                 _ => "none".to_string(),
@@ -501,6 +519,12 @@ pub fn build_request(
     let mut body = Value::Object(body);
     if let Some(sp) = &options.sampling_params {
         merge_object(&mut body, sp);
+    }
+    // 仅禁用 effort，保留推理摘要等独立字段，采样参数也不得重新带入。
+    if !compat.supports_reasoning_effort {
+        if let Some(reasoning) = body.get_mut("reasoning").and_then(Value::as_object_mut) {
+            reasoning.remove("effort");
+        }
     }
 
     let mut headers: Vec<(String, String)> = vec![];
@@ -1759,9 +1783,8 @@ mod tests {
         assert_eq!(msg.text(), "partial");
     }
 
-    #[tokio::test]
-    async fn grammar_custom_tool_declares_streams_replays_and_falls_back() {
-        let patch_tool = Tool {
+    fn grammar_patch_tool() -> Tool {
+        Tool {
             name: "apply_patch".into(),
             description: "Apply patch".into(),
             parameters: json!({
@@ -1775,7 +1798,140 @@ mod tests {
                     openai_regex: None,
                 },
             }),
-        };
+        }
+    }
+
+    fn catalog_grammar_case(provider: &str, id: &str, enabled: bool) {
+        for call_id in ["call_1", "call_1|ctc_1"] {
+            check_grammar_replay(provider, id, enabled, call_id);
+        }
+    }
+
+    fn check_grammar_replay(provider: &str, id: &str, enabled: bool, call_id: &str) {
+        use crate::providers::{azure_openai_responses as azure, openai_codex_responses as codex};
+        let mut m = crate::models::get_model(provider, id).unwrap();
+        assert_eq!(m.compat_bool("supportsOpenAIGrammarTools"), Some(true));
+        assert_eq!(m.compat_bool("supportsGrammarTools"), None);
+        let tool = grammar_patch_tool();
+        let call = Message::Assistant(AssistantMessage {
+            provider: m.provider.clone(),
+            api: m.api.clone(),
+            model: m.id.clone(),
+            stop_reason: StopReason::ToolUse,
+            content: vec![Content::ToolCall(ToolCall {
+                id: call_id.into(),
+                name: "apply_patch".into(),
+                arguments: json!({"patch":"patch-text"}),
+                namespace: None,
+                thought_signature: None,
+                arguments_error: None,
+            })],
+            ..Default::default()
+        });
+        let result = Message::ToolResult(ToolResultMessage {
+            tool_call_id: call_id.into(),
+            tool_name: "apply_patch".into(),
+            content: vec![Content::text("ok")],
+            details: None,
+            is_error: false,
+            timestamp: 1,
+            duration_ms: None,
+        });
+        let ctx = normalize_context(
+            "",
+            &[tool],
+            vec![Message::User(UserMessage::new("patch")), call, result],
+        );
+        for custom in [enabled, false] {
+            let mut o = opts();
+            let b = match provider {
+                "openai-codex" => {
+                    o.api_key = Some(codex::tests::fake_token("grammar"));
+                    codex::build_request(&m, &ctx, &o).unwrap().body
+                }
+                "azure" => {
+                    azure::build_request_with_env(&m, &ctx, &o, &|key| {
+                        (key == "AZURE_OPENAI_BASE_URL")
+                            .then(|| "https://r.openai.azure.com".to_owned())
+                    })
+                    .unwrap()
+                    .body
+                }
+                _ => build_request(&m, &ctx, &o).unwrap().body,
+            };
+            assert_eq!(
+                b["tools"][0]["type"],
+                if custom { "custom" } else { "function" },
+                "{provider}"
+            );
+            let items = b["input"].as_array().unwrap();
+            let kinds: Vec<_> = items
+                .iter()
+                .filter(|item| item["call_id"] == "call_1")
+                .map(|item| item["type"].as_str().unwrap())
+                .collect();
+            if custom {
+                assert_eq!(b["tools"][0]["format"]["syntax"], "lark");
+                assert_eq!(kinds, ["custom_tool_call", "custom_tool_call_output"]);
+                assert!(items.iter().any(|i| i["input"] == "patch-text"));
+            } else {
+                assert_eq!(
+                    kinds,
+                    ["function_call", "function_call_output"],
+                    "{provider} {call_id}"
+                );
+                let call = items.iter().find(|i| i["type"] == "function_call").unwrap();
+                assert_eq!(call["arguments"], r#"{"patch":"patch-text"}"#);
+                assert!(call.get("id").is_none());
+            }
+            m.compat.as_mut().unwrap()["supportsGrammarTools"] = json!(false);
+        }
+    }
+
+    #[test]
+    fn batch_52_catalog_openai_grammar() {
+        catalog_grammar_case("openai", "gpt-5", true);
+    }
+    #[test]
+    fn batch_52_catalog_codex_grammar() {
+        catalog_grammar_case("openai-codex", "gpt-5.6-luna", true);
+    }
+    #[test]
+    fn batch_52_catalog_azure_uses_function() {
+        catalog_grammar_case("azure", "gpt-5", false);
+    }
+
+    #[test]
+    fn batch_52_catalog_effort_disabled_even_with_configuration_updates() {
+        let mut m = crate::models::get_model("opencode", "grok-build-0.1").unwrap();
+        assert_eq!(m.compat_bool("supportsReasoningEffort"), Some(false));
+        let ctx = normalize_context("", &[], vec![Message::User(UserMessage::new("test"))]);
+        let mut o = opts();
+        for mid in [false, true] {
+            if mid {
+                m.compat.as_mut().unwrap()["supportsMidConvoEffort"] = json!(true);
+            }
+            for level in [Some(ThinkingLevel::High), Some(ThinkingLevel::Off), None] {
+                o.reasoning = level;
+                let req = build_request(&m, &ctx, &o).unwrap();
+                assert!(
+                    req.body.pointer("/reasoning/effort").is_none(),
+                    "{}",
+                    req.body["reasoning"]
+                );
+                assert!(req.provider_thinking_level.is_none());
+                assert!(!req.body["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|item| item["type"] == "configuration_update"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn grammar_custom_tool_declares_streams_replays_and_falls_back() {
+        let patch_tool = grammar_patch_tool();
 
         // 1. 不支持 Grammar 时自动回退普通 JSON function 工具
         let m_plain = model();

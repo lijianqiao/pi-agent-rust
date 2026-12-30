@@ -134,7 +134,7 @@ pub fn build_request_with_env(
     let config = resolve_azure_config(model, env)?;
     let collapsed = collapse(context);
     let supports_developer_role = model.compat_bool("supportsDeveloperRole").unwrap_or(true);
-    let empty_grammar = std::collections::HashMap::new();
+    // Azure 部署和 API 版本支持度不同，目录长键不启用自定义语法；声明和回放共用 JSON 函数路径。
     let (input, _) = convert_input_with(
         model,
         &collapsed.system_prompt,
@@ -144,7 +144,7 @@ pub fn build_request_with_env(
             tool_call_providers: &AZURE_TOOL_CALL_PROVIDERS,
             configuration_update_effort: None,
             effort_baseline_initial: false,
-            grammar_inputs: &empty_grammar,
+            grammar_inputs: None,
         },
     );
     let mut body = Map::new();
