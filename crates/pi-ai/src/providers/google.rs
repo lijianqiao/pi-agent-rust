@@ -704,10 +704,9 @@ impl ApiProvider for GoogleProvider {
             Ok(r) => r,
             Err(e) => return AssistantStream::error(model, e),
         };
-        let (mut w, stream) = AssistantStream::channel(model);
+        let (mut w, stream, options) = AssistantStream::channel_for(model, options);
         w.partial.stop_reason = StopReason::Pending;
         let model = model.clone();
-        let options = options.clone();
         tokio::spawn(async move {
             let result = run(&model, req, &options, &mut w).await;
             finish(&mut w, &options.cancel, result);

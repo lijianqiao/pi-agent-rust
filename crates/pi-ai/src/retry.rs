@@ -56,6 +56,11 @@ static RETRYABLE: Lazy<Regex> = Lazy::new(|| {
         "unable to forward upstream",
         "upstream.?request.?failed",
         "upstream_stream_read_error",
+        // 兼容早期会话保存的脱敏连接和读取诊断。
+        "^connection failed$",
+        "^(?:stream read failed: )?SSE 响应读取失败$",
+        "^failed to read response body$",
+        "^websocket error: stream read failed$",
         "stream was interrupted",
         "http/?2 stream failed",
         "upstream.?sse.?stream.?failed",
@@ -119,7 +124,9 @@ pub(crate) fn is_quota_error(error: &str) -> bool {
 
 /// Whether an error text describes a transient failure worth retrying.
 pub fn is_retryable_error_text(error: &str) -> bool {
-    !is_quota_error(error) && RETRYABLE.is_match(error)
+    !is_quota_error(error)
+        && RETRYABLE.is_match(error)
+        && !crate::overflow::is_context_overflow_error(error)
 }
 
 /// Whether a failed assistant message looks transient. Context overflow is the caller's

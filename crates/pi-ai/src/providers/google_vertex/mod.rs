@@ -169,11 +169,10 @@ impl ApiProvider for GoogleVertexProvider {
     }
 
     fn stream(&self, model: &Model, context: &Context, options: &StreamOptions) -> AssistantStream {
-        let (mut w, stream) = AssistantStream::channel(model);
+        let (mut w, stream, options) = AssistantStream::channel_for(model, options);
         w.partial.stop_reason = StopReason::Pending;
         let model = model.clone();
         let context = context.clone();
-        let options = options.clone();
         tokio::spawn(async move {
             let result = match build_request(&model, &context, &options).await {
                 Ok(req) => run(&model, req, &options, &mut w).await,

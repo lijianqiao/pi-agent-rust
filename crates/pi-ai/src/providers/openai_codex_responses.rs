@@ -27,14 +27,6 @@ const MIN_OUTPUT_TOKENS: u64 = 16;
 const REQUEST_COMPRESSION_ZSTD_LEVEL: i32 = 3;
 #[cfg(feature = "codex-zstd")]
 const REQUEST_COMPRESSION_MIN_BYTES: usize = 1024;
-const CODEX_RESPONSE_STATUSES: [&str; 6] = [
-    "completed",
-    "incomplete",
-    "failed",
-    "cancelled",
-    "queued",
-    "in_progress",
-];
 
 /// Decode the payload of a JWT (base64url or base64, padding optional).
 pub fn decode_jwt_payload(token: &str) -> Option<Value> {
@@ -321,16 +313,14 @@ fn map_codex_event(event: Value) -> Result<Option<(Value, bool)>, String> {
         )),
         "response.done" | "response.completed" | "response.incomplete" => {
             let mut e = event;
-            if let Some(resp) = e.get_mut("response").and_then(|r| r.as_object_mut()) {
-                let valid = resp
-                    .get("status")
-                    .and_then(|s| s.as_str())
-                    .is_some_and(|s| CODEX_RESPONSE_STATUSES.contains(&s));
-                if !valid {
-                    resp.remove("status");
-                }
+            // done 是通用终帧；原生 incomplete 和未知状态不得被改写为成功。
+            if ty == "response.done" {
+                e["type"] = if e["response"]["status"] == "incomplete" {
+                    json!("response.incomplete")
+                } else {
+                    json!("response.completed")
+                };
             }
-            e["type"] = json!("response.completed");
             Ok(Some((e, true)))
         }
         _ => Ok(Some((event, false))),
@@ -721,6 +711,10 @@ mod ws_transport {
             }
         }
 
+        w.end_block();
+        if w.is_finished() || options.cancel.is_cancelled() {
+            return WsAttempt::Error(ABORTED.into());
+        }
         match state.finish("Codex WebSocket stream ended without a stop reason") {
             Ok(reason) => {
                 // 仅在完整成功结束时更新增量状态并归还连接池。
@@ -778,7 +772,10 @@ async fn run_sse(
     let mut state = StreamState::with_grammar(model, req.grammar_inputs);
     let mut on_event = |ev: crate::sse::SseEvent| -> Result<Flow, String> {
         let data = ev.data.trim();
-        if data.is_empty() || data == "[DONE]" {
+        if data == "[DONE]" {
+            return Ok(Flow::Stop);
+        }
+        if data.is_empty() {
             return Ok(Flow::Continue);
         }
         let event: Value = serde_json::from_str(data).map_err(|_| "Invalid Codex SSE JSON")?;
@@ -838,11 +835,10 @@ impl ApiProvider for OpenAICodexResponsesProvider {
             Ok(r) => r,
             Err(e) => return AssistantStream::error(model, e),
         };
-        let (mut w, stream) = AssistantStream::channel(model);
+        let (mut w, stream, options) = AssistantStream::channel_for(model, options);
         w.partial.stop_reason = StopReason::Pending;
         w.partial.thinking_level = req.provider_thinking_level.clone();
         let model = model.clone();
-        let options = options.clone();
         tokio::spawn(async move {
             let result = run(&model, req, &options, &mut w)
                 .await
@@ -870,6 +866,29 @@ pub(crate) mod tests {
             b64(&json!({"alg":"none"})),
             b64(&json!({JWT_CLAIM_PATH: {"chatgpt_account_id": account}, "exp": 1}))
         )
+    }
+
+    #[tokio::test]
+    async fn batch_31_codex_preserves_incomplete_and_unknown_status() {
+        let ctx = normalize_context("", &[], vec![Message::User(UserMessage::new("hi"))]);
+        for (event, expected) in [
+            (
+                json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}),
+                StopReason::Length,
+            ),
+            (
+                json!({"type":"response.done","response":{"status":"weird"}}),
+                StopReason::Error,
+            ),
+        ] {
+            let server = serve(Canned::sse(sse_body(&[("", event)]))).await;
+            let m = model(&server.base_url);
+            let msg = OpenAICodexResponsesProvider
+                .stream(&m, &ctx, &opts())
+                .result()
+                .await;
+            assert_eq!(msg.stop_reason, expected);
+        }
     }
 
     fn model(base: &str) -> Model {
@@ -1050,7 +1069,7 @@ pub(crate) mod tests {
             ),
             (
                 "response.done",
-                json!({"type":"response.done","response":{"id":"resp_1","status":"weird","usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}}}),
+                json!({"type":"response.done","response":{"id":"resp_1","status":"completed","usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}}}),
             ),
             (
                 "response.output_text.delta",
@@ -1472,6 +1491,42 @@ pub(crate) mod tests {
             frame
         );
     }
+    #[cfg(feature = "codex-ws")]
+    #[tokio::test]
+    async fn batch_31_ws_consumer_drop_disconnects_before_terminal() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let m = model(&format!("http://{}", listener.local_addr().unwrap()));
+        let mut o = opts();
+        o.transport = crate::provider::Transport::WebSocket;
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            ws.next().await.unwrap().unwrap();
+            ws.send(WsMsg::Text(
+                json!({"type":"response.created","response":{"id":"r1"}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            assert!(matches!(
+                ws.next().await,
+                None | Some(Err(_)) | Some(Ok(WsMsg::Close(_)))
+            ));
+        });
+        let ctx = normalize_context("", &[], vec![Message::User(UserMessage::new("test"))]);
+        let mut stream = OpenAICodexResponsesProvider.stream(&m, &ctx, &o);
+        assert_eq!(stream.next().await.unwrap().type_name(), "start");
+        drop(stream);
+        tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!o.cancel.is_cancelled());
+    }
+
     #[cfg(feature = "codex-ws")]
     #[tokio::test]
     async fn ws_idle_timeout_after_created() {

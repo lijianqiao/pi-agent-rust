@@ -172,14 +172,17 @@ impl ApiProvider for FauxProvider {
     fn stream(&self, model: &Model, context: &Context, options: &StreamOptions) -> AssistantStream {
         self.requests.lock().unwrap().push(context.clone());
         let response = self.next_response(context);
-        let (mut w, stream) = AssistantStream::channel(model);
+        let (mut w, stream, options) = AssistantStream::channel_for(model, options);
         let cancel = options.cancel.clone();
         let input_tokens = estimate(context);
         tokio::spawn(async move {
             let delay = response.chunk_delay_ms.unwrap_or(0);
             let pause = || async {
                 if delay > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    tokio::select! {
+                        _=cancel.cancelled()=>{},
+                        _=tokio::time::sleep(std::time::Duration::from_millis(delay))=>{},
+                    }
                 } else {
                     tokio::task::yield_now().await;
                 }
@@ -209,6 +212,10 @@ impl ApiProvider for FauxProvider {
                         w.thinking_start();
                         for c in chunks(thinking, 4) {
                             pause().await;
+                            if cancel.is_cancelled() {
+                                w.aborted();
+                                return;
+                            }
                             output_chars += c.len();
                             w.thinking_delta(&c);
                         }
@@ -226,6 +233,10 @@ impl ApiProvider for FauxProvider {
                         let json = serde_json::to_string(arguments).unwrap_or_default();
                         for c in chunks(&json, 8) {
                             pause().await;
+                            if cancel.is_cancelled() {
+                                w.aborted();
+                                return;
+                            }
                             output_chars += c.len();
                             w.toolcall_delta(&c);
                         }

@@ -90,38 +90,20 @@ fn apply(
         "start" => w.start(),
         "text_start" => w.text_start(),
         "text_delta" => w.text_delta(&s("delta")),
-        "text_end" => {
-            let content = s("content");
-            let sig = event
-                .get("contentSignature")
-                .and_then(Value::as_str)
-                .map(String::from);
-            if let Some(Content::Text(t)) =
-                w.open_index().and_then(|i| w.partial.content.get_mut(i))
-            {
-                t.text = content;
-                t.text_signature = sig;
+        "text_end" | "thinking_end" => {
+            if let Some(index) = w.open_index() {
+                w.replace_text(index, &[event["content"].as_str().unwrap_or("")], "");
+                if let Some(sig) = event["contentSignature"].as_str() {
+                    w.signature_at(index, sig.len(), || sig.into());
+                }
+                if let Some(Content::Thinking(t)) = w.partial.content.get_mut(index) {
+                    t.redacted = event["redacted"].as_bool();
+                }
             }
             w.end_block();
         }
         "thinking_start" => w.thinking_start(),
         "thinking_delta" => w.thinking_delta(&s("delta")),
-        "thinking_end" => {
-            let content = s("content");
-            let sig = event
-                .get("contentSignature")
-                .and_then(Value::as_str)
-                .map(String::from);
-            let redacted = event.get("redacted").and_then(Value::as_bool);
-            if let Some(Content::Thinking(t)) =
-                w.open_index().and_then(|i| w.partial.content.get_mut(i))
-            {
-                t.thinking = content;
-                t.thinking_signature = sig;
-                t.redacted = redacted;
-            }
-            w.end_block();
-        }
         "toolcall_start" => w.toolcall_start(&s("id"), &s("toolName")),
         "toolcall_delta" => w.toolcall_delta(&s("delta")),
         "toolcall_end" => {
@@ -129,9 +111,16 @@ fn apply(
                 serde_json::from_value(event.get("toolCall").cloned().unwrap_or(Value::Null))
                     .map_err(|_| "Invalid toolCall in pi-messages toolcall_end event")?;
             let json = tc.arguments.to_string();
-            w.with_open_toolcall(|open| *open = tc);
-            // The final arguments win over the streamed ones.
             w.set_toolcall_json(&json);
+            if let Some(Content::ToolCall(open)) =
+                w.open_index().and_then(|i| w.partial.content.get(i))
+            {
+                let growth =
+                    crate::stream::json_bytes(&tc).saturating_sub(crate::stream::json_bytes(open));
+                if w.accept(growth) {
+                    w.with_open_toolcall(|open| *open = tc);
+                }
+            }
             w.end_block();
         }
         "done" | "error" => {
@@ -253,11 +242,10 @@ impl ApiProvider for PiMessagesProvider {
     }
 
     fn stream(&self, model: &Model, context: &Context, options: &StreamOptions) -> AssistantStream {
-        let (mut w, stream) = AssistantStream::channel(model);
+        let (mut w, stream, options) = AssistantStream::channel_for(model, options);
         w.partial.stop_reason = StopReason::Pending;
         let model = model.clone();
         let context = context.clone();
-        let options = options.clone();
         tokio::spawn(async move {
             let result = run(&model, &context, &options, &mut w).await;
             finish(&mut w, &options.cancel, result);

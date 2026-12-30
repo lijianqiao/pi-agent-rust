@@ -72,14 +72,14 @@ fn is_chatgpt_sign_in(model: &Model, key: Option<&str>) -> bool {
         && key.is_some_and(|k| !k.starts_with("sk-"))
 }
 
-fn encode_text_signature(id: &str, phase: Option<&str>) -> String {
+fn text_signature(id: &str, phase: Option<&str>) -> Value {
     let mut o = Map::new();
     o.insert("v".into(), json!(1));
     o.insert("id".into(), json!(id));
     if let Some(p) = phase {
         o.insert("phase".into(), json!(p));
     }
-    Value::Object(o).to_string()
+    Value::Object(o)
 }
 
 fn parse_text_signature(sig: Option<&str>) -> Option<(String, Option<String>)> {
@@ -556,7 +556,8 @@ fn map_status(
     incomplete_reason: Option<&str>,
 ) -> Result<StopReason, Option<String>> {
     match status {
-        None | Some("completed") | Some("in_progress") | Some("queued") => Ok(StopReason::Stop),
+        None | Some("completed") => Ok(StopReason::Stop),
+        Some("in_progress" | "queued") => Err(Some("Responses 终帧仍处于排队或生成状态".into())),
         Some("incomplete") => match incomplete_reason {
             Some("max_output_tokens") => Ok(StopReason::Length),
             Some(r) => Err(Some(format!("Response incomplete: {}", public_reason(r)))),
@@ -599,9 +600,8 @@ impl StreamState<'_> {
                 let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 w.toolcall_start(&format!("{call_id}|{id}"), name);
-                if let Some(ns) = item.get("namespace").and_then(|v| v.as_str()) {
-                    let ns = ns.to_string();
-                    w.with_open_toolcall(|tc| tc.namespace = Some(ns));
+                if let Some(index) = w.open_index() {
+                    w.tool_identity(index, None, None, item["namespace"].as_str());
                 }
                 SlotKind::ToolCall
             }
@@ -620,9 +620,9 @@ impl StreamState<'_> {
             }
             _ => return,
         };
-        let content_index = w
-            .open_index()
-            .unwrap_or(w.partial.content.len().saturating_sub(1));
+        let Some(content_index) = w.open_index() else {
+            return;
+        };
         let mut slot = Slot {
             kind,
             content_index,
@@ -631,23 +631,16 @@ impl StreamState<'_> {
         };
         if kind == SlotKind::ToolCall {
             self.unfinished_tool_calls.insert(content_index);
-            if let Some(prop) = slot.custom_input_prop.clone() {
-                if let Some(input) = item
-                    .get("input")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    slot.json.push_str(input);
-                    let wrapped = json!({ prop: slot.json }).to_string();
-                    w.set_toolcall_json(&wrapped);
-                }
-            } else if let Some(args) = item
-                .get("arguments")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-            {
-                slot.json.push_str(args);
-                w.toolcall_delta(args);
+            if let Some(prop) = slot.custom_input_prop.as_deref() {
+                w.custom_slot(
+                    content_index,
+                    &mut slot.json,
+                    prop,
+                    item["input"].as_str().unwrap_or(""),
+                    true,
+                );
+            } else if let Some(args) = item["arguments"].as_str().filter(|s| !s.is_empty()) {
+                w.tool_slot(content_index, &mut slot.json, args, false);
             }
         }
         self.slots.insert(output_index, slot);
@@ -663,8 +656,8 @@ impl StreamState<'_> {
         };
         if Self::is_open(w, slot) {
             w.thinking_delta(delta);
-        } else if let Some(Content::Thinking(t)) = w.partial.content.get_mut(slot.content_index) {
-            t.thinking.push_str(delta);
+        } else {
+            w.append_closed_text(slot.content_index, delta);
         }
     }
 
@@ -678,8 +671,8 @@ impl StreamState<'_> {
         };
         if Self::is_open(w, slot) {
             w.text_delta(delta);
-        } else if let Some(Content::Text(t)) = w.partial.content.get_mut(slot.content_index) {
-            t.text.push_str(delta);
+        } else {
+            w.append_closed_text(slot.content_index, delta);
         }
     }
 
@@ -688,38 +681,11 @@ impl StreamState<'_> {
         let Some(slot) = self
             .slots
             .get_mut(&output_index)
-            .filter(|s| s.kind == SlotKind::ToolCall)
+            .filter(|s| s.kind == SlotKind::ToolCall && s.custom_input_prop.is_none())
         else {
             return;
         };
-        let open = w.open_index() == Some(slot.content_index);
-        if replace {
-            if text == slot.json {
-                return;
-            }
-            if open {
-                if let Some(suffix) = text.strip_prefix(slot.json.as_str()) {
-                    w.toolcall_delta(suffix);
-                } else {
-                    w.set_toolcall_json(text);
-                }
-            }
-            slot.json = text.to_string();
-        } else {
-            slot.json.push_str(text);
-            if open {
-                w.toolcall_delta(text);
-            }
-        }
-        if !open {
-            if let Some(Content::ToolCall(tc)) = w.partial.content.get_mut(slot.content_index) {
-                if let Some(v @ Value::Object(_)) =
-                    crate::json_parse::parse_partial_json(&slot.json)
-                {
-                    tc.arguments = v;
-                }
-            }
-        }
+        w.tool_slot(slot.content_index, &mut slot.json, text, replace);
     }
 
     fn custom_tool_input(
@@ -737,20 +703,7 @@ impl StreamState<'_> {
             return;
         };
         let prop = slot.custom_input_prop.as_deref().unwrap_or("input");
-        if replace {
-            if text == slot.json {
-                return;
-            }
-            slot.json = text.to_string();
-        } else {
-            slot.json.push_str(text);
-        }
-        let wrapped = json!({ prop: slot.json });
-        if w.open_index() == Some(slot.content_index) {
-            w.set_toolcall_json(&wrapped.to_string());
-        } else if let Some(Content::ToolCall(tc)) = w.partial.content.get_mut(slot.content_index) {
-            tc.arguments = wrapped;
-        }
+        w.custom_slot(slot.content_index, &mut slot.json, prop, text, replace);
     }
 
     fn item_done(&mut self, w: &mut StreamWriter, output_index: i64, item: &Value) {
@@ -764,26 +717,26 @@ impl StreamState<'_> {
         match (ty, kind) {
             ("reasoning", SlotKind::Thinking) => {
                 let slot = self.slots.remove(&output_index).unwrap();
-                let join = |k: &str| {
-                    item.get(k)
-                        .and_then(|v| v.as_array())
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-                                .collect::<Vec<_>>()
-                                .join("\n\n")
-                        })
-                        .unwrap_or_default()
+                let parts = |field: &str| {
+                    item[field]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|p| p["text"].as_str())
+                        .collect::<Vec<_>>()
                 };
-                let summary = join("summary");
-                let content = join("content");
-                if let Some(Content::Thinking(t)) = w.partial.content.get_mut(slot.content_index) {
-                    if !summary.is_empty() {
-                        t.thinking = summary;
-                    } else if !content.is_empty() {
-                        t.thinking = content;
+                for field in ["summary", "content"] {
+                    let parts = parts(field);
+                    if parts.len() > 1 || parts.first().is_some_and(|s| !s.is_empty()) {
+                        w.replace_text(slot.content_index, &parts, "\n\n");
+                        break;
                     }
-                    t.thinking_signature = Some(item.to_string());
+                }
+                w.signature_at(slot.content_index, crate::stream::json_bytes(item), || {
+                    item.to_string()
+                });
+                if w.is_finished() {
+                    return;
                 }
                 if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
                     self.reasoning_by_id
@@ -795,7 +748,7 @@ impl StreamState<'_> {
             }
             ("message", SlotKind::Text) => {
                 let slot = self.slots.remove(&output_index).unwrap();
-                let text: String = item
+                let text: Vec<&str> = item
                     .get("content")
                     .and_then(|v| v.as_array())
                     .map(|parts| {
@@ -813,9 +766,12 @@ impl StreamState<'_> {
                     .unwrap_or_default();
                 let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
                 let phase = item.get("phase").and_then(|v| v.as_str());
-                if let Some(Content::Text(t)) = w.partial.content.get_mut(slot.content_index) {
-                    t.text = text;
-                    t.text_signature = Some(encode_text_signature(id, phase));
+                w.replace_text(slot.content_index, &text, "");
+                if !w.is_finished() {
+                    let sig = text_signature(id, phase);
+                    w.signature_at(slot.content_index, crate::stream::json_bytes(&sig), || {
+                        sig.to_string()
+                    });
                 }
                 if Self::is_open(w, &slot) {
                     w.end_block();
@@ -831,15 +787,7 @@ impl StreamState<'_> {
                 }
                 let slot = self.slots.remove(&output_index).unwrap();
                 self.unfinished_tool_calls.remove(&slot.content_index);
-                let ns = item
-                    .get("namespace")
-                    .and_then(|v| v.as_str())
-                    .map(String::from);
-                if let (Some(ns), Some(Content::ToolCall(tc))) =
-                    (ns, w.partial.content.get_mut(slot.content_index))
-                {
-                    tc.namespace = Some(ns);
-                }
+                w.tool_identity(slot.content_index, None, None, item["namespace"].as_str());
                 if Self::is_open(w, &slot) {
                     w.end_block();
                 } else {
@@ -852,25 +800,15 @@ impl StreamState<'_> {
                 }
                 let slot = self.slots.remove(&output_index).unwrap();
                 self.unfinished_tool_calls.remove(&slot.content_index);
-                let prop = slot
-                    .custom_input_prop
-                    .clone()
-                    .unwrap_or_else(|| "input".to_string());
-                let wrapped = json!({ prop: slot.json });
                 if Self::is_open(w, &slot) {
-                    w.set_toolcall_json(&wrapped.to_string());
                     w.end_block();
-                } else if let Some(Content::ToolCall(tc)) =
-                    w.partial.content.get_mut(slot.content_index)
-                {
-                    tc.arguments = wrapped;
                 }
             }
             _ => {}
         }
     }
 
-    fn finalize(&mut self, w: &mut StreamWriter, response: &Value) {
+    fn finalize(&mut self, w: &mut StreamWriter, event_type: &str, response: &Value) {
         self.terminal = true;
         // Backfill encrypted reasoning that only arrived in the terminal response.
         if let Some(output) = response.get("output").and_then(|o| o.as_array()) {
@@ -891,7 +829,7 @@ impl StreamState<'_> {
                 let Some(&idx) = self.reasoning_by_id.get(id) else {
                     continue;
                 };
-                if let Some(Content::Thinking(t)) = w.partial.content.get_mut(idx) {
+                if let Some(Content::Thinking(t)) = w.partial.content.get(idx) {
                     if let Some(Ok(mut stored)) = t
                         .thinking_signature
                         .as_deref()
@@ -903,7 +841,9 @@ impl StreamState<'_> {
                             .is_none_or(|s| s.is_empty())
                         {
                             stored["encrypted_content"] = json!(enc);
-                            t.thinking_signature = Some(stored.to_string());
+                            w.signature_at(idx, crate::stream::json_bytes(&stored), || {
+                                stored.to_string()
+                            });
                         }
                     }
                 }
@@ -929,7 +869,11 @@ impl StreamState<'_> {
             };
         }
         calculate_cost(self.model, &mut w.partial.usage);
-        let status = response.get("status").and_then(|s| s.as_str());
+        let status = match response.get("status") {
+            None if event_type == "response.incomplete" => Some("incomplete"),
+            None => None,
+            Some(value) => Some(value.as_str().unwrap_or("invalid")),
+        };
         let incomplete = response
             .pointer("/incomplete_details/reason")
             .and_then(|r| r.as_str());
@@ -939,7 +883,16 @@ impl StreamState<'_> {
             (Some(s), None) => Some(s.to_string()),
             _ => None,
         };
-        let mut mapped = map_status(status, incomplete);
+        let conflicting = match event_type {
+            "response.incomplete" => status != Some("incomplete"),
+            "response.completed" => status == Some("incomplete") || incomplete.is_some(),
+            _ => false,
+        };
+        let mut mapped = if conflicting {
+            Err(Some("Responses 终帧与响应状态不一致".into()))
+        } else {
+            map_status(status, incomplete)
+        };
         if mapped == Ok(StopReason::Stop)
             && w.partial
                 .content
@@ -1003,8 +956,7 @@ impl StreamState<'_> {
                 }
             }
             "response.completed" | "response.incomplete" => {
-                let response = event.get("response").cloned().unwrap_or(Value::Null);
-                self.finalize(w, &response);
+                self.finalize(w, ty, &event["response"]);
             }
             "error" => return Err(crate::provider::remote_json_error(event).into()),
             "response.failed" => {
@@ -1057,13 +1009,20 @@ pub(super) async fn run_responses_sse(
             w.start();
         }
         let data = ev.data.trim();
-        if data.is_empty() || data == "[DONE]" {
+        if data == "[DONE]" {
+            return Ok(Flow::Stop);
+        }
+        if data.is_empty() {
             return Ok(Flow::Continue);
         }
         let event: Value =
             serde_json::from_str(data).map_err(|_| "Could not parse Responses event")?;
         state.handle(w, &event)?;
-        Ok(Flow::Continue)
+        Ok(if state.terminal {
+            Flow::Stop
+        } else {
+            Flow::Continue
+        })
     })
     .await?;
     state.finish(missing_stop)
@@ -1128,11 +1087,10 @@ impl ApiProvider for OpenAIResponsesProvider {
             Ok(r) => r,
             Err(e) => return AssistantStream::error(model, e),
         };
-        let (mut w, stream) = AssistantStream::channel(model);
+        let (mut w, stream, options) = AssistantStream::channel_for(model, options);
         w.partial.stop_reason = StopReason::Pending;
         w.partial.thinking_level = req.provider_thinking_level.clone();
         let model = model.clone();
-        let options = options.clone();
         tokio::spawn(async move {
             let result = run(&model, req, &options, &mut w)
                 .await
@@ -1195,7 +1153,7 @@ mod tests {
                 }),
                 Content::Text(TextContent {
                     text: "Running".into(),
-                    text_signature: Some(encode_text_signature("msg_1", Some("commentary"))),
+                    text_signature: Some(text_signature("msg_1", Some("commentary")).to_string()),
                 }),
                 Content::ToolCall(ToolCall {
                     id: "call_1|fc_1".into(),
@@ -1611,6 +1569,165 @@ mod tests {
             msg.error_message.as_deref(),
             Some("OpenAI Responses stream ended before a terminal response event")
         );
+    }
+
+    #[test]
+    fn batch_31_tool_replacement_charges_only_growth() {
+        let m = model();
+        let (mut w, _s) = AssistantStream::channel(&m);
+        let mut state = StreamState::with_grammar(&m, Default::default());
+        state.create_slot(&mut w, 0, &json!({"type":"function_call"}));
+        w.test_remaining(2);
+        state.tool_args(&mut w, 0, "{", false);
+        state.tool_args(&mut w, 0, "{}", true);
+        state.tool_args(&mut w, 0, "{}", true);
+        assert!(!w.is_finished());
+        state.tool_args(&mut w, 0, "{} ", true);
+        assert!(w.is_finished());
+        assert_eq!(state.slots[&0].json, "{}");
+    }
+
+    #[test]
+    fn batch_31_terminal_requires_consistent_status() {
+        let m = model();
+        for (ty, status, reason, expected) in [
+            (
+                "response.incomplete",
+                None,
+                Some("max_output_tokens"),
+                Some(StopReason::Length),
+            ),
+            ("response.incomplete", None, None, None),
+            ("response.incomplete", Some("completed"), None, None),
+            ("response.completed", Some("in_progress"), None, None),
+            ("response.completed", Some("queued"), None, None),
+            ("response.completed", None, None, Some(StopReason::ToolUse)),
+        ] {
+            let (mut w, _stream) = AssistantStream::channel(&m);
+            let mut state = StreamState::with_grammar(&m, Default::default());
+            state.item_done(
+                &mut w,
+                0,
+                &json!({"type":"function_call","name":"read","id":"x","arguments":"{}"}),
+            );
+            let mut response = json!({});
+            if let Some(s) = status {
+                response["status"] = json!(s);
+            }
+            if let Some(r) = reason {
+                response["incomplete_details"] = json!({"reason":r});
+            }
+            state
+                .handle(&mut w, &json!({"type":ty,"response":response}))
+                .unwrap();
+            assert_eq!(state.finish("missing").ok(), expected, "{ty} {status:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_31_responses_terminal_does_not_wait_for_eof() {
+        let ctx = normalize_context("", &[], vec![Message::User(UserMessage::new("hi"))]);
+        for (body, expected) in [
+            (recorded_sse(), StopReason::ToolUse),
+            ("data: [DONE]\n\n".into(), StopReason::Error),
+        ] {
+            let server = serve(Canned::sse(body).hanging()).await;
+            let mut m = model();
+            m.base_url = server.base_url.clone();
+            let stream = OpenAIResponsesProvider.stream(&m, &ctx, &opts());
+            let result = tokio::time::timeout(std::time::Duration::from_secs(2), stream.result())
+                .await
+                .unwrap();
+            assert_eq!(result.stop_reason, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_31_consumer_drop_and_queue_limit_stop_network() {
+        let ctx = normalize_context("", &[], vec![Message::User(UserMessage::new("hi"))]);
+        for drop_early in [true, false] {
+            let mut body = sse_body(&[(
+                "response.output_item.added",
+                json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message"}}),
+            )]);
+            if !drop_early {
+                body.push_str(
+                    &sse_body(&[(
+                        "response.output_text.delta",
+                        json!({"type":"response.output_text.delta","output_index":0,"delta":"x"}),
+                    )])
+                    .repeat(1100),
+                );
+            }
+            let server = serve(Canned::sse(body).hanging()).await;
+            let mut m = model();
+            m.base_url = server.base_url.clone();
+            let o = opts();
+            let mut stream = OpenAIResponsesProvider.stream(&m, &ctx, &o);
+            assert_eq!(stream.next().await.unwrap().type_name(), "start");
+            let mut stream = Some(stream);
+            if drop_early {
+                drop(stream.take());
+            }
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                server.disconnected.notified(),
+            )
+            .await
+            .unwrap();
+            if let Some(s) = stream {
+                let msg = s.result().await;
+                assert!(msg.error_message.unwrap().contains("队列"));
+            }
+            assert!(!o.cancel.is_cancelled());
+        }
+    }
+
+    #[test]
+    fn batch_31_closed_slots_and_replacements_cannot_exceed_budget() {
+        let m = model();
+        for kind in [
+            "message",
+            "reasoning",
+            "function_call",
+            "custom_tool_call",
+            "replace",
+            "signature",
+        ] {
+            let (mut w, _stream) = AssistantStream::channel(&m);
+            let mut state = StreamState::with_grammar(&m, Default::default());
+            let ty = if kind == "replace" {
+                "message"
+            } else if kind == "signature" {
+                "reasoning"
+            } else {
+                kind
+            };
+            state.create_slot(&mut w, 0, &json!({"type":ty}));
+            state.create_slot(&mut w, 1, &json!({"type":"message"}));
+            w.test_remaining(2);
+            match kind {
+                "message" => state.text_delta(&mut w, 0, "abc"),
+                "reasoning" => state.thinking_delta(&mut w, 0, "abc"),
+                "function_call" => state.tool_args(&mut w, 0, "abc", false),
+                "custom_tool_call" => state.custom_tool_input(&mut w, 0, "abc", true),
+                "replace" => state.item_done(
+                    &mut w,
+                    0,
+                    &json!({"type":"message","content":[{"type":"output_text","text":"abc"}]}),
+                ),
+                _ => state.item_done(
+                    &mut w,
+                    0,
+                    &json!({"type":"reasoning","encrypted_content":"abc"}),
+                ),
+            }
+            assert!(w.is_finished(), "{kind}");
+            assert!(!serde_json::to_string(&w.partial.content)
+                .unwrap()
+                .contains("abc"));
+            assert!(state.slots.get(&0).is_none_or(|s| s.json.is_empty()));
+        }
     }
 
     #[tokio::test]

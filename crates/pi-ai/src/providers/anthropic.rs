@@ -775,7 +775,6 @@ struct StreamState<'a> {
     cc_names: bool,
     /// Anthropic block index of the open block and its kind.
     open: Option<(i64, OpenKind)>,
-    signature: String,
     saw_start: bool,
     saw_stop: bool,
     /// `None` while pending.
@@ -874,12 +873,12 @@ impl StreamState<'_> {
                     "thinking" => {
                         w.thinking_start();
                         self.open = Some((index, OpenKind::Thinking));
-                        self.signature = block
+                        let signature = block
                             .get("signature")
                             .and_then(|s| s.as_str())
                             .unwrap_or("")
                             .to_string();
-                        w.set_thinking_signature(self.signature.clone(), false);
+                        w.set_thinking_signature(signature, false);
                         if let Some(t) = block.get("thinking").and_then(|t| t.as_str()) {
                             w.thinking_delta(t);
                         }
@@ -892,10 +891,9 @@ impl StreamState<'_> {
                             .and_then(|d| d.as_str())
                             .unwrap_or("")
                             .to_string();
-                        if let Some(Content::Thinking(t)) = w.partial.content.last_mut() {
-                            t.thinking = "[Reasoning redacted]".into();
+                        if let Some(index) = w.open_index() {
+                            w.replace_text(index, &["[Reasoning redacted]"], "");
                         }
-                        self.signature = data.clone();
                         w.set_thinking_signature(data, true);
                     }
                     "tool_use" => {
@@ -908,9 +906,8 @@ impl StreamState<'_> {
                         };
                         w.toolcall_start(id, &name);
                         if let Some(input @ Value::Object(map)) = block.get("input") {
-                            if !map.is_empty() {
-                                let input = input.clone();
-                                w.with_open_toolcall(|tc| tc.arguments = input);
+                            if !map.is_empty() && w.accept(crate::stream::json_bytes(input)) {
+                                w.with_open_toolcall(|tc| tc.arguments = input.clone());
                             }
                         }
                         self.open = Some((index, OpenKind::ToolCall));
@@ -941,9 +938,7 @@ impl StreamState<'_> {
                         w.toolcall_delta(delta["partial_json"].as_str().unwrap_or(""))
                     }
                     ("signature_delta", OpenKind::Thinking) => {
-                        self.signature
-                            .push_str(delta["signature"].as_str().unwrap_or(""));
-                        w.set_thinking_signature(self.signature.clone(), false);
+                        w.thinking_signature_delta(delta["signature"].as_str().unwrap_or(""));
                     }
                     _ => {}
                 }
@@ -1032,7 +1027,6 @@ async fn run(
         tools: &req.tools,
         cc_names: req.claude_code_tool_names,
         open: None,
-        signature: String::new(),
         saw_start: false,
         saw_stop: false,
         stop: None,
@@ -1061,7 +1055,11 @@ async fn run(
         let event: Value =
             serde_json::from_str(&ev.data).map_err(|_| "Could not parse Anthropic SSE event")?;
         state.handle(w, &event)?;
-        Ok(Flow::Continue)
+        Ok(if state.saw_stop {
+            Flow::Stop
+        } else {
+            Flow::Continue
+        })
     })
     .await?;
     if state.saw_start && !state.saw_stop {
@@ -1086,11 +1084,10 @@ impl ApiProvider for AnthropicProvider {
             Ok(r) => r,
             Err(e) => return AssistantStream::error(model, e),
         };
-        let (mut w, stream) = AssistantStream::channel(model);
+        let (mut w, stream, options) = AssistantStream::channel_for(model, options);
         w.partial.stop_reason = StopReason::Pending;
         w.partial.thinking_level = req.provider_thinking_level.clone();
         let model = model.clone();
-        let options = options.clone();
         tokio::spawn(async move {
             let result = run(&model, req, &options, &mut w).await;
             finish(&mut w, &options.cancel, result);
@@ -1470,6 +1467,19 @@ mod tests {
             ),
             ("message_stop", json!({"type":"message_stop"})),
         ])
+    }
+
+    #[tokio::test]
+    async fn batch_31_message_stop_does_not_wait_for_eof() {
+        let ctx = normalize_context("", &[], vec![Message::User(UserMessage::new("hi"))]);
+        let server = serve(Canned::sse(recorded_sse()).hanging()).await;
+        let mut m = model();
+        m.base_url = server.base_url.clone();
+        let stream = AnthropicProvider.stream(&m, &ctx, &opts());
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(2), stream.result())
+            .await
+            .unwrap();
+        assert_eq!(msg.stop_reason, StopReason::ToolUse);
     }
 
     #[tokio::test]

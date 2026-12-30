@@ -466,14 +466,16 @@ impl State<'_> {
                 let args = match call.pointer("/function/arguments") {
                     Some(Value::String(s)) => s.clone(),
                     Some(v) if !v.is_null() => v.to_string(),
-                    _ => "{}".to_string(),
+                    _ => String::new(),
                 };
                 let pos = self.tools.iter().position(|(k, _)| *k == key);
                 let pos = match pos {
                     Some(p) => p,
                     None => {
                         w.toolcall_start(&id, name);
-                        let content_index = w.open_index().unwrap_or(0);
+                        let Some(content_index) = w.open_index() else {
+                            return Ok(());
+                        };
                         self.tools.push((
                             key,
                             ToolSlot {
@@ -485,17 +487,9 @@ impl State<'_> {
                     }
                 };
                 let slot = &mut self.tools[pos].1;
-                slot.json.push_str(&args);
-                if w.open_index() == Some(slot.content_index) {
-                    w.toolcall_delta(&args);
-                } else if let Some(Content::ToolCall(tc)) =
-                    w.partial.content.get_mut(slot.content_index)
-                {
-                    if let Some(v @ Value::Object(_)) =
-                        crate::json_parse::parse_partial_json(&slot.json)
-                    {
-                        tc.arguments = v;
-                    }
+                w.tool_slot(slot.content_index, &mut slot.json, &args, false);
+                if w.is_finished() {
+                    break;
                 }
             }
         }
@@ -584,10 +578,9 @@ impl ApiProvider for MistralProvider {
             Ok(r) => r,
             Err(e) => return AssistantStream::error(model, e),
         };
-        let (mut w, stream) = AssistantStream::channel(model);
+        let (mut w, stream, options) = AssistantStream::channel_for(model, options);
         w.partial.stop_reason = StopReason::Pending;
         let model = model.clone();
-        let options = options.clone();
         tokio::spawn(async move {
             let result = run(&model, req, &options, &mut w).await;
             finish(&mut w, &options.cancel, result);
@@ -760,6 +753,52 @@ mod tests {
         let req = build_request(&rm, &ctx, &opts()).unwrap();
         assert_eq!(req.body["reasoning_effort"], "none");
         assert!(req.body.get("prompt_mode").is_none());
+    }
+
+    #[test]
+    fn batch_31_mistral_closed_slot_budget() {
+        let m = model("");
+        let (mut w, _s) = AssistantStream::channel(&m);
+        let mut state = State {
+            model: &m,
+            tools: vec![],
+            stop: None,
+        };
+        let delta = |calls: Value| json!({"choices":[{"delta":{"tool_calls":calls}}]});
+        state.handle(&mut w,&delta(json!([{"index":0,"function":{"name":"a"}},{"index":1,"function":{"name":"b"}}]))).unwrap();
+        w.test_remaining(1);
+        state
+            .handle(
+                &mut w,
+                &delta(json!([{"index":0,"function":{"arguments":"{}"}}])),
+            )
+            .unwrap();
+        assert!(w.is_finished());
+        assert!(state.tools[0].1.json.is_empty());
+    }
+
+    #[tokio::test]
+    async fn batch_31_missing_argument_delta_is_not_an_object() {
+        let body = sse_body(&[
+            (
+                "",
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read"}},{"index":1,"id":"b","function":{"name":"empty","arguments":null}}]}}]}),
+            ),
+            (
+                "",
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":1}"}},{"index":0,"function":{"arguments":null}}]},"finish_reason":"tool_calls"}]}),
+            ),
+        ]);
+        let server = serve(Canned::sse(body)).await;
+        let ctx = normalize_context("", &[], vec![Message::User(UserMessage::new("go"))]);
+        let msg = MistralProvider
+            .stream(&model(&server.base_url), &ctx, &opts())
+            .result()
+            .await;
+        let calls = msg.tool_calls();
+        assert_eq!(calls[0].arguments, json!({"path":1}));
+        assert_eq!(calls[1].arguments, json!({}));
+        assert!(calls.iter().all(|c| c.arguments_error.is_none()));
     }
 
     #[tokio::test]

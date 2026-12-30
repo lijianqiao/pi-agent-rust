@@ -295,7 +295,7 @@ pub(crate) async fn bounded_body(
     loop {
         let chunk = tokio::select! {
             _ = cancel.cancelled() => return Err(ABORTED.into()),
-            r = response.chunk() => r.map_err(|_| "Failed to read response body".to_owned())?,
+            r = response.chunk() => r.map_err(|_| "upstream_stream_read_error".to_owned())?,
         };
         let Some(chunk) = chunk else { break };
         bytes.extend_from_slice(&chunk[..chunk.len().min(LIMIT - bytes.len())]);
@@ -340,6 +340,32 @@ fn batch_21_http_errors_retain_only_safe_classification() {
         assert!(!msg.contains("remote-marker"));
         assert!(msg.contains(expected), "{msg}");
     }
+}
+
+#[test]
+fn batch_31_retry_classification_survives_redaction() {
+    use crate::retry::is_retryable_error_text as retry;
+    let public = |code: &str| {
+        format_http_error(
+            429,
+            &serde_json::json!({"error":{"code":code,"message":"remote-marker"}}).to_string(),
+        )
+    };
+    assert!(retry(&public("rate_limit_exceeded")));
+    assert!(!retry(&public("insufficient_quota")));
+    let overflow = public("context_length_exceeded");
+    assert!(crate::overflow::is_context_overflow_error(&overflow));
+    assert!(!retry(&overflow));
+    assert!(!overflow.contains("remote-marker"));
+    for legacy in [
+        "Connection failed",
+        "Stream read failed: SSE 响应读取失败",
+        "Failed to read response body",
+    ] {
+        assert!(retry(legacy), "{legacy}");
+    }
+    assert!(!retry(ABORTED));
+    assert!(!retry("SSE 行或事件超出输入预算"));
 }
 
 #[test]
@@ -423,7 +449,7 @@ pub(crate) fn remote_json_error(v: &serde_json::Value) -> &'static str {
         if diagnostic == "insufficient_quota" {
             return diagnostic;
         }
-        if result == GENERIC {
+        if result == GENERIC || diagnostic == "context length exceeded" {
             result = diagnostic;
         }
     }
@@ -444,6 +470,7 @@ pub fn format_http_error(status: u16, body: &str) -> String {
         401 | 403 => format!("HTTP {status}: authentication failed"),
         413 => "HTTP 413: request_too_large".into(),
         429 if category != "insufficient_quota"
+            && category != "context length exceeded"
             && !category.starts_with("subscription_sharing_") =>
         {
             "HTTP 429: Rate limit reached".into()

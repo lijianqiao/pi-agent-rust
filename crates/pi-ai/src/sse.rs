@@ -181,7 +181,10 @@ where
                     Some(Ok(chunk)) => queue.extend(parser.feed(&chunk)),
                     Some(Err(_)) => {
                         done = true;
-                        return Some((Err("SSE 响应读取失败".into()), (body, parser, queue, done)));
+                        return Some((
+                            Err("upstream_stream_read_error".into()),
+                            (body, parser, queue, done),
+                        ));
                     }
                     None => {
                         done = true;

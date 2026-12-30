@@ -258,10 +258,9 @@ impl ApiProvider for AzureOpenAIResponsesProvider {
             Ok(r) => r,
             Err(e) => return AssistantStream::error(model, e),
         };
-        let (mut w, stream) = AssistantStream::channel(model);
+        let (mut w, stream, options) = AssistantStream::channel_for(model, options);
         w.partial.stop_reason = StopReason::Pending;
         let model = model.clone();
-        let options = options.clone();
         tokio::spawn(async move {
             let result = run(&model, req, &options, &mut w)
                 .await
@@ -300,6 +299,17 @@ mod tests {
             api_key: Some("azure-key".into()),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn batch_31_azure_incomplete_before_eof() {
+        let ctx = normalize_context("", &[], vec![Message::User(UserMessage::new("hi"))]);
+        let server=serve(Canned::sse(sse_body(&[("response.incomplete",json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}))])).hanging()).await;
+        let stream = AzureOpenAIResponsesProvider.stream(&model(&server.base_url), &ctx, &opts());
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(2), stream.result())
+            .await
+            .unwrap();
+        assert_eq!(msg.stop_reason, StopReason::Length);
     }
 
     #[test]

@@ -8,8 +8,11 @@
 //! Contract: providers never panic or return `Err`; failures are reported as an
 //! `Error` event whose message has `stop_reason` `Error` or `Aborted`.
 
+mod budget;
 use crate::json_parse::parse_partial_json;
 use crate::types::*;
+use crate::{CancellationToken, StreamOptions};
+pub(crate) use budget::json_bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -157,18 +160,36 @@ impl std::io::Write for CountBytes {
 
 /// Receiving end of a provider stream.
 pub struct AssistantStream {
+    _stop: tokio_util::sync::DropGuard,
     rx: mpsc::Receiver<Queued>,
     fragment: String,
     final_message: Option<AssistantMessage>,
 }
 
 impl AssistantStream {
+    // 网络驱动原有的取消分支同时响应调用者、写端超限和消费端消失。
+    // 每个流独占子令牌，绝不取消同一次运行中的其他请求。
+    pub(crate) fn channel_for(
+        model: &Model,
+        options: &StreamOptions,
+    ) -> (StreamWriter, Self, StreamOptions) {
+        let mut local = options.clone();
+        local.cancel = options.cancel.child_token();
+        let (writer, stream) = Self::with_stop(model, local.cancel.clone());
+        (writer, stream, local)
+    }
+
     /// Create a connected writer/stream pair.
     pub fn channel(model: &Model) -> (StreamWriter, AssistantStream) {
+        Self::with_stop(model, CancellationToken::new())
+    }
+
+    fn with_stop(model: &Model, stop: CancellationToken) -> (StreamWriter, Self) {
         let (tx, rx) = mpsc::channel(MAX_EVENTS + 1);
         (
-            StreamWriter::new(tx, model),
+            StreamWriter::new(tx, model, stop.clone()),
             AssistantStream {
+                _stop: stop.drop_guard(),
                 rx,
                 fragment: String::new(),
                 final_message: None,
@@ -245,6 +266,7 @@ enum Block {
 
 /// Provider side of a stream. Maintains the partial message and sends events.
 pub struct StreamWriter {
+    stop: CancellationToken,
     tx: mpsc::Sender<Queued>,
     budget: std::sync::Arc<tokio::sync::Semaphore>,
     message_bytes: usize,
@@ -259,8 +281,9 @@ pub struct StreamWriter {
 }
 
 impl StreamWriter {
-    fn new(tx: mpsc::Sender<Queued>, model: &Model) -> Self {
+    fn new(tx: mpsc::Sender<Queued>, model: &Model, stop: CancellationToken) -> Self {
         StreamWriter {
+            stop,
             tx,
             budget: std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_QUEUE_BYTES)),
             message_bytes: 0,
@@ -276,6 +299,7 @@ impl StreamWriter {
     fn send(&mut self, ev: AssistantMessageEvent) {
         if ev.is_terminal() {
             let _ = self.tx.try_send((ev, None));
+            self.stop.cancel();
             return;
         }
         if self.finished {
@@ -292,10 +316,11 @@ impl StreamWriter {
         }
         if self.tx.try_send((ev, permit)).is_err() {
             self.finished = true;
+            self.stop.cancel();
         }
     }
 
-    fn accept(&mut self, bytes: usize) -> bool {
+    pub(crate) fn accept(&mut self, bytes: usize) -> bool {
         if self.finished {
             return false;
         }
@@ -339,6 +364,9 @@ impl StreamWriter {
 
     /// 显示块可能早于参数流结束。最终状态只由该槽的完整原文决定，不能沿用预览。
     pub(crate) fn finalize_tool_slot(&mut self, index: usize, raw: &str, allow_empty_object: bool) {
+        if self.finished {
+            return;
+        }
         let Some(Content::ToolCall(tc)) = self.partial.content.get_mut(index) else {
             return;
         };
@@ -455,9 +483,7 @@ impl StreamWriter {
 
     pub fn set_text_signature(&mut self, sig: String) {
         if let Some((Block::Text, idx)) = self.open {
-            if let Content::Text(t) = &mut self.partial.content[idx] {
-                t.text_signature = Some(sig);
-            }
+            self.signature_at(idx, sig.len(), || sig);
         }
     }
 
@@ -514,9 +540,9 @@ impl StreamWriter {
                 .rposition(|c| matches!(c, Content::Thinking(_))),
         };
         if let Some(idx) = idx {
-            if let Content::Thinking(t) = &mut self.partial.content[idx] {
-                t.thinking_signature = Some(sig);
-                if redacted {
+            self.signature_at(idx, sig.len(), || sig);
+            if !self.finished && redacted {
+                if let Content::Thinking(t) = &mut self.partial.content[idx] {
                     t.redacted = Some(true);
                 }
             }
@@ -599,7 +625,9 @@ impl StreamWriter {
     ) {
         self.toolcall_start(id, name);
         let json = serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".into());
-        self.with_open_toolcall(|tc| tc.thought_signature = thought_signature);
+        if let (Some(index), Some(sig)) = (self.open_index(), thought_signature) {
+            self.signature_at(index, sig.len(), || sig);
+        }
         self.toolcall_delta(&json);
         self.end_block();
     }
@@ -681,6 +709,35 @@ impl Drop for StreamWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl StreamWriter {
+        pub(crate) fn test_remaining(&mut self, bytes: usize) {
+            self.message_bytes = MAX_MESSAGE_BYTES - bytes;
+        }
+    }
+
+    #[test]
+    fn batch_31_signatures_share_message_budget() {
+        let model = Model::new("m", "faux", "faux", "");
+        for thinking in [false, true] {
+            let (mut w, _stream) = AssistantStream::channel(&model);
+            if thinking {
+                w.thinking_start();
+            } else {
+                w.text_start();
+            }
+            w.test_remaining(4);
+            for sig in ["1234", "1234", "12345"] {
+                if thinking {
+                    w.set_thinking_signature(sig.into(), false);
+                } else {
+                    w.set_text_signature(sig.into());
+                }
+                assert_eq!(w.is_finished(), sig.len() > 4);
+            }
+            assert_eq!(w.partial.stop_reason, StopReason::Error);
+        }
+    }
 
     #[tokio::test]
     async fn slow_consumer_receives_one_terminal_error() {

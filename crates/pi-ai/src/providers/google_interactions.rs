@@ -433,13 +433,7 @@ impl Converter<'_> {
                     }
                     "thought_signature" => {
                         let add = delta["signature"].as_str().unwrap_or("");
-                        let current = match w.open_index().and_then(|i| w.partial.content.get(i)) {
-                            Some(Content::Thinking(t)) => {
-                                t.thinking_signature.clone().unwrap_or_default()
-                            }
-                            _ => return Ok(()),
-                        };
-                        w.set_thinking_signature(format!("{current}{add}"), false);
+                        w.thinking_signature_delta(add);
                     }
                     "arguments_delta" => {
                         w.toolcall_delta(delta["arguments"].as_str().unwrap_or(""))
@@ -587,11 +581,10 @@ impl ApiProvider for GoogleInteractionsProvider {
     }
 
     fn stream(&self, model: &Model, context: &Context, options: &StreamOptions) -> AssistantStream {
-        let (mut w, stream) = AssistantStream::channel(model);
+        let (mut w, stream, options) = AssistantStream::channel_for(model, options);
         w.partial.stop_reason = StopReason::Pending;
         let model = model.clone();
         let context = context.clone();
-        let options = options.clone();
         tokio::spawn(async move {
             let result = run(&model, &context, &options, &mut w).await;
             finish(&mut w, &options.cancel, result);

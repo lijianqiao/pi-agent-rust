@@ -1189,6 +1189,7 @@ struct StreamState<'a> {
     model: &'a Model,
     has_finish: bool,
     stop: Option<Result<StopReason, String>>,
+    replay_bytes: usize,
     reasoning_details: Option<Vec<Value>>,
     reasoning_field: Option<String>,
     reasoning_opaque: Option<String>,
@@ -1220,11 +1221,15 @@ impl StreamState<'_> {
         })
     }
 
-    fn apply_replay(&self, w: &mut StreamWriter) {
+    fn apply_replay(&mut self, w: &mut StreamWriter) {
+        w.release_cache(&mut self.replay_bytes);
         if let Some(sig) = self.replay_signature() {
-            for c in w.partial.content.iter_mut() {
-                if let Content::Thinking(t) = c {
-                    t.thinking_signature = Some(sig.clone());
+            for index in 0..w.partial.content.len() {
+                if matches!(w.partial.content[index], Content::Thinking(_)) {
+                    w.signature_at(index, sig.len(), || sig.clone());
+                    if w.is_finished() {
+                        break;
+                    }
                 }
             }
         }
@@ -1252,7 +1257,9 @@ impl StreamState<'_> {
             Some(s) => s,
             None => {
                 w.toolcall_start(id.unwrap_or(""), name.unwrap_or(""));
-                let content_index = w.open_index().unwrap_or(w.partial.content.len() - 1);
+                let Some(content_index) = w.open_index() else {
+                    return;
+                };
                 self.slots.push(ToolSlot {
                     content_index,
                     json: String::new(),
@@ -1267,42 +1274,8 @@ impl StreamState<'_> {
             self.tools_by_id.insert(id.to_string(), slot);
         }
         let content_index = self.slots[slot].content_index;
-        let is_open = w.open_index() == Some(content_index) && w.has_open_toolcall();
-        if is_open {
-            w.with_open_toolcall(|t| {
-                if t.id.is_empty() {
-                    if let Some(id) = id {
-                        t.id = id.to_string();
-                    }
-                }
-                if t.name.is_empty() {
-                    if let Some(n) = name {
-                        t.name = n.to_string();
-                    }
-                }
-            });
-            self.slots[slot].json.push_str(args);
-            w.toolcall_delta(args);
-        } else {
-            // A delta for an earlier (already closed) tool call: patch the partial message directly.
-            self.slots[slot].json.push_str(args);
-            let json = self.slots[slot].json.clone();
-            if let Some(Content::ToolCall(t)) = w.partial.content.get_mut(content_index) {
-                if t.id.is_empty() {
-                    if let Some(id) = id {
-                        t.id = id.to_string();
-                    }
-                }
-                if t.name.is_empty() {
-                    if let Some(n) = name {
-                        t.name = n.to_string();
-                    }
-                }
-                if let Some(v @ Value::Object(_)) = crate::json_parse::parse_partial_json(&json) {
-                    t.arguments = v;
-                }
-            }
-        }
+        w.tool_identity(content_index, id, name, None);
+        w.tool_slot(content_index, &mut self.slots[slot].json, args, false);
     }
 
     fn handle_chunk(&mut self, w: &mut StreamWriter, chunk: &Value) -> Result<(), String> {
@@ -1376,12 +1349,21 @@ impl StreamState<'_> {
             .filter(|s| !s.is_empty())
         {
             self.ensure_thinking(w, "");
+            let growth = op
+                .len()
+                .saturating_sub(self.reasoning_opaque.as_ref().map_or(0, String::len));
+            if !w.reserve_cache(growth, &mut self.replay_bytes) {
+                return Ok(());
+            }
             self.reasoning_opaque = Some(op.to_string());
         }
         if let Some(details) = delta.get("reasoning_details").and_then(|v| v.as_array()) {
             for raw in details {
                 if let Some(d) = parse_reasoning_detail(raw) {
                     self.ensure_thinking(w, "");
+                    if !w.reserve_cache(crate::stream::json_bytes(&d), &mut self.replay_bytes) {
+                        return Ok(());
+                    }
                     append_reasoning_detail(self.reasoning_details.get_or_insert_with(Vec::new), d);
                 }
             }
@@ -1396,6 +1378,9 @@ impl StreamState<'_> {
         if let Some(calls) = delta.get("tool_calls").and_then(|v| v.as_array()) {
             for tc in calls {
                 self.handle_tool_call(w, tc);
+                if w.is_finished() {
+                    break;
+                }
             }
         }
         Ok(())
@@ -1424,6 +1409,7 @@ async fn run(
         model,
         has_finish: false,
         stop: None,
+        replay_bytes: 0,
         reasoning_details: None,
         reasoning_field: None,
         reasoning_opaque: None,
@@ -1454,7 +1440,9 @@ async fn run(
         Ok(Flow::Continue)
     })
     .await;
-    state.apply_replay(w);
+    if !w.is_finished() {
+        state.apply_replay(w);
+    }
     result?;
     state.finalize_closed_tool_calls(w);
     if !state.has_finish && !compat.supports_finish_reason {
@@ -1496,10 +1484,9 @@ impl ApiProvider for OpenAICompletionsProvider {
             Ok(r) => r,
             Err(e) => return AssistantStream::error(model, e),
         };
-        let (mut w, stream) = AssistantStream::channel(model);
+        let (mut w, stream, options) = AssistantStream::channel_for(model, options);
         w.partial.stop_reason = StopReason::Pending;
         let model = model.clone();
-        let options = options.clone();
         tokio::spawn(async move {
             let result = run(&model, req, &options, &mut w).await;
             finish(&mut w, &options.cancel, result);
@@ -1859,6 +1846,32 @@ mod tests {
         assert_eq!(req.path, "/chat/completions");
         assert_eq!(req.headers["authorization"], "Bearer sk-test");
         assert_eq!(req.body["messages"][1]["content"], "read a and b");
+    }
+
+    #[test]
+    fn batch_31_completions_closed_slot_budget() {
+        let m = model();
+        let (mut w, _s) = AssistantStream::channel(&m);
+        let mut state = StreamState {
+            model: &m,
+            has_finish: false,
+            stop: None,
+            replay_bytes: 0,
+            reasoning_details: None,
+            reasoning_field: None,
+            reasoning_opaque: None,
+            thinking_created: false,
+            tools_by_index: HashMap::new(),
+            tools_by_id: HashMap::new(),
+            slots: vec![],
+        };
+        for i in 0..2 {
+            state.handle_tool_call(&mut w, &json!({"index":i,"function":{"name":"read"}}));
+        }
+        w.test_remaining(1);
+        state.handle_tool_call(&mut w, &json!({"index":0,"function":{"arguments":"{}"}}));
+        assert!(w.is_finished());
+        assert!(state.slots[0].json.is_empty());
     }
 
     #[tokio::test]

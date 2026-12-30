@@ -793,6 +793,7 @@ struct State<'a> {
     open: Option<i64>,
     /// Encrypted reasoning of the open thinking block (base64 chunks, decoded and re-joined at the end).
     redacted: Vec<u8>,
+    redacted_bytes: usize,
     stop: Option<Result<StopReason, String>>,
 }
 
@@ -803,6 +804,7 @@ impl State<'_> {
                 &base64::engine::general_purpose::STANDARD,
                 std::mem::take(&mut self.redacted),
             );
+            w.release_cache(&mut self.redacted_bytes);
             w.set_thinking_signature(b64, true);
         }
         w.end_block();
@@ -873,14 +875,7 @@ impl State<'_> {
                         .filter(|s| !s.is_empty())
                     {
                         if !is_redacted {
-                            let idx = w.open_index();
-                            let current = idx
-                                .and_then(|i| match &w.partial.content[i] {
-                                    Content::Thinking(t) => t.thinking_signature.clone(),
-                                    _ => None,
-                                })
-                                .unwrap_or_default();
-                            w.set_thinking_signature(current + sig, false);
+                            w.thinking_signature_delta(sig);
                         }
                     }
                     if let Some(rd) = rc
@@ -895,7 +890,9 @@ impl State<'_> {
                         let bytes =
                             base64::Engine::decode(&base64::engine::general_purpose::STANDARD, rd)
                                 .map_err(|_| "Invalid redacted reasoning")?;
-                        self.redacted.extend(bytes);
+                        if w.reserve_cache(bytes.len(), &mut self.redacted_bytes) {
+                            self.redacted.extend(bytes);
+                        }
                     }
                 }
             }
@@ -1068,6 +1065,7 @@ async fn run(
         model,
         open: None,
         redacted: vec![],
+        redacted_bytes: 0,
         stop: None,
     };
     let mut decoder = eventstream::Decoder::default();
@@ -1101,6 +1099,9 @@ async fn run(
             }
             let event = msg.header(":event-type").unwrap_or("").to_string();
             state.handle(w, &event, &payload)?;
+            if options.cancel.is_cancelled() {
+                return Err(ABORTED.into());
+            }
         }
     }
     if state.open.is_some() {
@@ -1135,10 +1136,9 @@ impl ApiProvider for BedrockProvider {
             Ok(b) => b,
             Err(e) => return AssistantStream::error(model, e),
         };
-        let (mut w, stream) = AssistantStream::channel(model);
+        let (mut w, stream, options) = AssistantStream::channel_for(model, options);
         w.partial.stop_reason = StopReason::Pending;
         let model = model.clone();
-        let options = options.clone();
         tokio::spawn(async move {
             let result = run(&model, body, &options, &mut w).await;
             finish(&mut w, &options.cancel, result);

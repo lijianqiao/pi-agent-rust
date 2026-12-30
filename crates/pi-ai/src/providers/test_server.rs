@@ -61,6 +61,7 @@ impl Canned {
 pub struct TestServer {
     pub base_url: String,
     pub requests: Arc<Mutex<Vec<Recorded>>>,
+    pub disconnected: Arc<tokio::sync::Notify>,
 }
 
 impl TestServer {
@@ -85,6 +86,8 @@ pub async fn serve_fn(f: impl Fn(&Recorded) -> Canned + Send + Sync + 'static) -
     let addr = listener.local_addr().unwrap();
     let requests: Arc<Mutex<Vec<Recorded>>> = Default::default();
     let reqs = requests.clone();
+    let disconnected = Arc::new(tokio::sync::Notify::new());
+    let closed = disconnected.clone();
     tokio::spawn(async move {
         loop {
             let Ok((mut sock, _)) = listener.accept().await else {
@@ -92,6 +95,7 @@ pub async fn serve_fn(f: impl Fn(&Recorded) -> Canned + Send + Sync + 'static) -
             };
             let f = f.clone();
             let reqs = reqs.clone();
+            let closed = closed.clone();
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut tmp = [0u8; 8192];
@@ -157,7 +161,17 @@ pub async fn serve_fn(f: impl Fn(&Recorded) -> Canned + Send + Sync + 'static) -
                 let _ = sock.write_all(&canned.body).await;
                 let _ = sock.flush().await;
                 if canned.hang {
-                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    let mut buf = [0; 1];
+                    if matches!(
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(30),
+                            sock.read(&mut buf)
+                        )
+                        .await,
+                        Ok(Ok(0) | Err(_))
+                    ) {
+                        closed.notify_one();
+                    }
                 }
                 let _ = sock.shutdown().await;
             });
@@ -166,6 +180,7 @@ pub async fn serve_fn(f: impl Fn(&Recorded) -> Canned + Send + Sync + 'static) -
     TestServer {
         base_url: format!("http://{addr}"),
         requests,
+        disconnected,
     }
 }
 
