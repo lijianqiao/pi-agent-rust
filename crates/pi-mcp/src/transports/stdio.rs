@@ -411,10 +411,19 @@ impl McpTransport for StdioTransport {
 mod tests {
     use super::*;
 
-    async fn bash_transport(script: &str) -> (StdioTransport, TransportEvents) {
+    async fn fixture_transport(script: &str) -> (StdioTransport, TransportEvents) {
+        // Windows 上直接查找 bash 可能启动 WSL，而不是 Git Bash。使用系统自带的
+        // Windows PowerShell，经标准管道产生相同的 JSONL，避免依赖 WSL 发行版。
+        #[cfg(windows)]
+        let (command, args) = (
+            "powershell.exe",
+            vec!["-NoProfile", "-NonInteractive", "-Command", script],
+        );
+        #[cfg(not(windows))]
+        let (command, args) = ("bash", vec!["-c", script]);
         let t = StdioTransport::new(StdioTransportOptions {
-            command: "bash".into(),
-            args: vec!["-c".into(), script.into()],
+            command: command.into(),
+            args: args.into_iter().map(String::from).collect(),
             close_timeout: Some(Duration::from_millis(400)),
             ..Default::default()
         });
@@ -424,7 +433,15 @@ mod tests {
 
     #[tokio::test]
     async fn batch_33_stdio_full_queue_does_not_block_close() {
-        let (t,mut events) = bash_transport(r#"for ((i=0;i<1000;i++)); do echo '{"jsonrpc":"2.0","method":"progress"}'; done; read -r line"#).await;
+        #[cfg(windows)]
+        let script = r#"
+            $msg = @{jsonrpc='2.0'; method='progress'} | ConvertTo-Json -Compress
+            for ($i = 0; $i -lt 1000; $i++) { [Console]::WriteLine($msg) }
+            [void][Console]::ReadLine()
+        "#;
+        #[cfg(not(windows))]
+        let script = r#"for ((i=0;i<1000;i++)); do echo '{"jsonrpc":"2.0","method":"progress"}'; done; read -r line"#;
+        let (t, mut events) = fixture_transport(script).await;
         tokio::time::timeout(Duration::from_secs(10), async {
             while events.len() < 256 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -453,7 +470,11 @@ mod tests {
 
     #[tokio::test]
     async fn batch_13_stdio_send_cancelled_while_waiting_for_lock() {
-        let (t, _events) = bash_transport("read -r line").await;
+        #[cfg(windows)]
+        let script = "[void][Console]::ReadLine()";
+        #[cfg(not(windows))]
+        let script = "read -r line";
+        let (t, _events) = fixture_transport(script).await;
         let stdin = t.running.lock().unwrap().as_ref().unwrap().stdin.clone();
         let held = stdin.lock().await;
         let cancel = tokio_util::sync::CancellationToken::new();
@@ -500,7 +521,7 @@ mod tests {
     #[tokio::test]
     async fn batch_13_stdio_stdout_eof_does_not_wait_for_live_server() {
         #[cfg(not(windows))]
-        let (t, mut events) = bash_transport("exec 1>&-; exec sleep 4").await;
+        let (t, mut events) = fixture_transport("exec 1>&-; exec sleep 4").await;
         #[cfg(windows)]
         let (t, mut events) = {
             let t = StdioTransport::new(StdioTransportOptions {
