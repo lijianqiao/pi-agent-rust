@@ -26,25 +26,54 @@
 
 ## 安装
 
-### 一键安装预编译版（推荐）
+### 安装预编译版（推荐）
 
-自动下载最新发行版、校验 SHA-256 并将 `pi-rs` 加入用户级 `PATH` 环境变量，安装后在任意目录均可直接使用 `pi-rs`：
+首次通过脚本安装需要独立安装新版 [GitHub CLI（`gh`）](https://cli.github.com/) 且支持 `attestation verify`（注意：**Git 与 GitHub CLI 不是同一个程序**，装了 Git 并不包含 `gh`）。不要直接把未核验的网络响应交给 `iex` 或 `sh`，请按固定标签下载脚本 → 用 `gh attestation verify` 绑定仓库、发布工作流与精确标签 → 验源通过后再执行同一文件：
 
 - **Windows（PowerShell）**：
 
 ```powershell
-irm https://github.com/lijianqiao/pi-agent-rust/releases/latest/download/install.ps1 | iex
+# 如尚未安装 GitHub CLI，可先安装并重新打开终端：
+# winget install --id GitHub.cli -e
+# gh attestation verify --help
+
+$tag = 'v0.3.1'
+$script = Join-Path $env:TEMP "pi-rs-install-$tag.ps1"
+Invoke-WebRequest "https://github.com/lijianqiao/pi-agent-rust/releases/download/$tag/install.ps1" -OutFile $script
+gh attestation verify $script `
+  --repo lijianqiao/pi-agent-rust `
+  --signer-workflow lijianqiao/pi-agent-rust/.github/workflows/release.yml `
+  --source-ref "refs/tags/$tag"
+$env:PI_RS_VERSION = $tag
+& $script
 ```
 
 - **Linux（x64）/ macOS（Apple Silicon）**：
 
 ```sh
-curl -fsSL https://github.com/lijianqiao/pi-agent-rust/releases/latest/download/install.sh | sh
+TAG=v0.3.1
+SCRIPT="$(mktemp)"
+curl -fsSL "https://github.com/lijianqiao/pi-agent-rust/releases/download/$TAG/install.sh" -o "$SCRIPT"
+gh attestation verify "$SCRIPT" \
+  --repo lijianqiao/pi-agent-rust \
+  --signer-workflow lijianqiao/pi-agent-rust/.github/workflows/release.yml \
+  --source-ref "refs/tags/$TAG"
+PI_RS_VERSION="$TAG" sh "$SCRIPT"
+rm -f "$SCRIPT"
 ```
 
-如需指定版本，可在执行前设置环境变量 `PI_RS_VERSION=vX.Y.Z`。安装完成后重新打开终端（或执行脚本提示的 `source` 命令），运行 `pi-rs --version` 验证。
+安装完成后重新打开终端（或执行脚本提示的 `source` 命令），运行 `pi-rs --version` 验证。
 
-如果手动下载了 `.zip` / `.tar.gz` 压缩包，将解压出的 `pi-rs` 放入已在 `PATH` 中的目录（如 Linux/macOS 的 `~/.local/bin`），或在 Windows「系统属性 → 环境变量 → 用户变量 → Path」中添加所在目录即可。
+如果手动下载了 `.zip` / `.tar.gz` 压缩包，请先校验 `SHA256SUMS.txt` 与其构建证明，再将解压出的 `pi-rs` 放入已在 `PATH` 中的目录（如 Linux/macOS 的 `~/.local/bin`），或在 Windows「系统属性 → 环境变量 → 用户变量 → Path」中添加所在目录即可。
+
+#### 自更新与从 `v0.2.1` / `v0.3.0` 升级说明
+
+- **从 `v0.3.1` 起**：`pi-rs self-update` 使用内置 Rust 原生 Sigstore 校验随包证明 `SHA256SUMS.txt.sigstore.json`（基于内嵌 Sigstore Public Good 信任根），日常更新公开版本**不再需要安装 `gh`、登录 GitHub 账号或配置 token**。（匿名访问若触发 GitHub 限流，请稍后重试；`/share` 等其他功能对 `gh` 的依赖保持不变。）
+- **旧版 `v0.2.1` / `v0.3.0` 升至 `v0.3.1` 的一次性迁移**：由于旧程序仍运行原有更新器，这一跳无法自动免 `gh`，仍需用独立安装的新版 GitHub CLI 完成（或从已验证源码构建 `v0.3.1`）。Windows 用户可按以下步骤完成这一次迁移：
+  1. 安装 GitHub CLI：`winget install --id GitHub.cli -e`
+  2. **重新打开终端**，确认 `gh attestation verify --help` 正常输出（按需运行 `gh auth status` 检查认证）
+  3. 执行 `pi-rs self-update --tag v0.3.1`；升级完成后，后续日常更新即不再依赖 `gh`。
+- **显式指定 `v0.3.1` 之前的历史标签**：早于 `v0.3.1` 的发行版不含 `SHA256SUMS.txt.sigstore.json`，仅当显式指定历史标签（如 `pi-rs self-update --tag v0.3.0 --force`）时才回退到独立 `gh attestation verify`。`v0.3.1` 及之后版本若缺少或证明无效，绝不回退 `gh` 或降级为仅校验 SHA-256。
 
 ### 从源码构建
 
@@ -146,6 +175,7 @@ pi-rs
 
 | 设置 | 默认值 | 操作 |
 | --- | --- | --- |
+| Compact threshold | `Default` | 回车循环切换 `Default`（按 `contextWindow - reserveTokens`）、`90%`、`80%`、`60%`、`50%`（写入 `compaction.triggerPercent`）。生效阈值为 `min(floor(contextWindow * triggerPercent), contextWindow - reserveTokens)`；手动配置的自定义比例在未切换前保持原值。 |
 | Efficiency mode | `off` | 回车切换并行与检索提示、Codemode 短签名、验证警告、停滞提示和 Codex SSE Zstd。部分开启显示 `custom`，回车后全部开启。关闭会将这六项全部设为关闭。观测日志和批次诊断独立控制。 |
 | Tools | `0/5` | 回车进入，↑↓ 移动，空格或回车勾选 `grep`、`find`、`ls`、`codemode`、`apply_patch`，Esc 返回。新安装默认启用 `read`、`bash`、`edit`、`write`。 |
 | Transport | `auto` | 回车依次切换 `auto`、`sse`、`websocket`。Codex 在自动模式下使用 SSE。未编入 WebSocket 的构建会跳过该项。 |

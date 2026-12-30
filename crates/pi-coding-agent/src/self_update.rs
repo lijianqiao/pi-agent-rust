@@ -2,13 +2,19 @@
 //!
 //! ## 实现流程
 //! 1. **版本解析与比较**：内置极简 SemVer 2.0.0 解析器（兼容 `v` 前缀、预发布与构建元数据），避免额外引入依赖。
-//! 2. **Release 查询与受控下载**：通过独立的 `reqwest::Client` 请求 GitHub Releases API；生产环境强制 HTTPS，
+//! 2. **Release 查询与受控下载**：通过独立的 `reqwest::Client` 匿名请求 GitHub Releases API；生产环境强制 HTTPS，
 //!    并通过自定义重定向策略将域名限制在 `api.github.com`、`github.com` 与 `*.githubusercontent.com`，
-//!    同时对元数据（1 MiB）和安装包（128 MiB）施加严格大小上限。
-//! 3. **完整性校验**：同步下载同版本的 `SHA256SUMS.txt`，边流式写入临时文件边计算 SHA-256；校验不通过立即中止。
-//! 4. **安全解压与原子替换**：仅提取归档内预期路径下的单个 `pi` / `pi.exe` 到当前可执行文件同目录的临时文件，
-//!    拒绝路径穿越、符号链接与超限解压。Unix 上设置 `0755` 后原子 `rename`；Windows 上先将运行中的旧 exe
-//!    移到独立备份，再安装新 exe。失败时回滚，仅为成功安装后仍被占用的备份登记清理标记。
+//!    同时对元数据（1 MiB）、随包 Sigstore 证明（256 KiB）和安装包（128 MiB）施加各自严格的大小上限，
+//!    拒绝重复或缺失附件，不读取用户 GitHub 凭据。
+//! 3. **原生离线 Sigstore 验源与完整性校验**：使用官方 `sigstore-verify` 与随程序固定的 Sigstore Public Good
+//!    信任根离线验证 `SHA256SUMS.txt.sigstore.json`（签名、Fulcio 证书链、SCT、Rekor 透明日志与受信时间），
+//!    核对 GitHub Actions OIDC 签发者、仓库、`.github/workflows/release.yml`、精确标签引用、`github-hosted` 运行器与
+//!    SLSA 构建来源，并要求唯一 `SHA256SUMS.txt` 主体摘要与原始字节一致；不定位或调用 PATH 中的 `gh`。
+//!    仅当用户显式指定早于 `v0.3.1` 且无随包证明的历史标签时，才回退到用户独立安装的 `gh attestation verify`。
+//!    验源通过后才解析唯一目标条目并下载归档，边流式写入临时文件边计算 SHA-256；任一步失败均中止且绝不降级为仅校验哈希。
+//! 4. **安全解压、版本核验与原子替换**：仅提取归档内预期路径下的单个 `pi-rs` / `pi-rs.exe`（历史包 `pi` / `pi.exe`）
+//!    到当前可执行文件同目录的临时文件，拒绝路径穿越、符号链接与超限解压；关闭写句柄后执行 `--version` 核验候选程序
+//!    版本与平台匹配，再执行原子替换（Windows 保留回滚备份与成功清理标记）。
 //! 5. **24 小时更新检查缓存**：交互模式启动时在后台检查 `<agent_dir>/update-check.json`，缓存未过期直接比对，
 //!    过期则以 5 秒超时异步查询并在发现新版本时通知界面，网络失败静默忽略。
 
@@ -16,27 +22,47 @@ use crate::cli_feedback::Progress;
 use crate::config::{get_update_check_path, VERSION};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use futures::StreamExt;
+use once_cell::sync::Lazy;
 use reqwest::{redirect, Client, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use sigstore_trust_root::{TrustedRoot, SIGSTORE_PRODUCTION_TRUSTED_ROOT};
+use sigstore_types::{Bundle, SignatureContent};
+use sigstore_verify::{IdentityMatcher, VerificationPolicy, Verifier};
 use std::cmp::Ordering;
 use std::fmt;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 
 pub const DEFAULT_REPO: &str = "lijianqiao/pi-agent-rust";
 pub const DEFAULT_API_BASE: &str = "https://api.github.com";
 pub const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+pub const ATTESTATION_BUNDLE_ASSET_NAME: &str = "SHA256SUMS.txt.sigstore.json";
 pub const UPDATE_CHECK_TTL_SECS: i64 = 24 * 60 * 60;
 pub const ENV_DISABLE_UPDATE_CHECK: &str = "PI_DISABLE_UPDATE_CHECK";
 
 const MAX_META_BYTES: usize = 1024 * 1024;
+const MAX_ATTESTATION_BUNDLE_BYTES: usize = 256 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+const CANDIDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
+const NATIVE_ATTESTATION_MIN_CORE: (u64, u64, u64) = (0, 3, 1);
+const GITHUB_ACTIONS_OIDC_ISSUER: &str = "https://token.actions.githubusercontent.com";
+const RELEASE_WORKFLOW_PATH: &str = ".github/workflows/release.yml";
+const IN_TOTO_PAYLOAD_TYPE: &str = "application/vnd.in-toto+json";
+const IN_TOTO_STATEMENT_V1: &str = "https://in-toto.io/Statement/v1";
+const SLSA_PROVENANCE_V1: &str = "https://slsa.dev/provenance/v1";
+const GITHUB_WORKFLOW_BUILD_TYPE_V1: &str = "https://actions.github.io/buildtypes/workflow/v1";
+
+static EMBEDDED_SIGSTORE_TRUSTED_ROOT: Lazy<Result<TrustedRoot, String>> = Lazy::new(|| {
+    TrustedRoot::from_json(SIGSTORE_PRODUCTION_TRUSTED_ROOT)
+        .map_err(|e| format!("无法加载内置 Sigstore 信任根：{e}"))
+});
 
 /// `pi self-update` 运行选项。
 #[derive(Debug, Clone, Default)]
@@ -407,12 +433,15 @@ async fn fetch_bounded_bytes(
     let resp = client.get(parsed).header("Accept", accept).send().await?;
     let status = resp.status();
     if status.as_u16() == 403 || status.as_u16() == 429 {
-        bail!("GitHub API rate limit reached (HTTP {status}). Please try again later.");
+        bail!("GitHub 匿名请求触发限流（HTTP {status}），请稍后重试。");
     }
     if status.as_u16() == 404 {
-        bail!("Release not found on GitHub (HTTP 404).");
+        bail!("GitHub 发行资源不存在（HTTP 404）。");
     }
-    ensure!(status.is_success(), "GitHub returned HTTP {status}");
+    ensure!(
+        status.is_success(),
+        "GitHub 网络请求失败（HTTP {status}）。"
+    );
     if let Some(len) = resp.content_length() {
         ensure!(
             len <= max_bytes as u64,
@@ -468,6 +497,9 @@ async fn download_archive_with_sha256(
         .send()
         .await?;
     let status = resp.status();
+    if status.as_u16() == 403 || status.as_u16() == 429 {
+        bail!("GitHub 匿名下载触发限流（HTTP {status}），请稍后重试。");
+    }
     ensure!(
         status.is_success(),
         "Failed to download release archive (HTTP {status})"
@@ -569,20 +601,34 @@ fn copy_bounded(reader: &mut dyn Read, writer: &mut dyn Write, max_bytes: u64) -
     Ok(copied)
 }
 
-/// 从已校验的归档中仅提取预期路径下的可执行文件到 `dest_dir` 内的临时文件。
+/// 从已校验的归档中仅提取预期路径下的可执行文件到 `dest_dir` 内的临时路径（关闭写句柄以便校验版本）。
 fn extract_binary_to_dir(
     archive_path: &Path,
     kind: ArchiveKind,
     expected_entry: &str,
     dest_dir: &Path,
     max_bytes: u64,
-) -> Result<NamedTempFile> {
-    let mut staged = NamedTempFile::new_in(dest_dir).with_context(|| {
-        format!(
-            "Cannot write to installation directory {}. Check permissions or update manually.",
-            dest_dir.display()
-        )
-    })?;
+) -> Result<TempPath> {
+    let mut staged = tempfile::Builder::new()
+        .prefix(".pi-rs-stage-")
+        .suffix(if cfg!(windows) { ".exe" } else { "" })
+        .tempfile_in(dest_dir)
+        .with_context(|| {
+            format!(
+                "Cannot write to installation directory {}. Check permissions or update manually.",
+                dest_dir.display()
+            )
+        })?;
+    let finish = |staged: NamedTempFile| -> Result<TempPath> {
+        staged.as_file().sync_all()?;
+        let path = staged.into_temp_path();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(path)
+    };
     match kind {
         ArchiveKind::TarGz => {
             let file = std::fs::File::open(archive_path)?;
@@ -605,7 +651,7 @@ fn extract_binary_to_dir(
                     "Refusing to extract non-regular file {expected_entry}"
                 );
                 copy_bounded(&mut entry, staged.as_file_mut(), max_bytes)?;
-                return Ok(staged);
+                return finish(staged);
             }
             bail!("Binary {expected_entry} not found in archive");
         }
@@ -629,19 +675,48 @@ fn extract_binary_to_dir(
                     "Refusing to extract non-regular file {expected_entry}"
                 );
                 copy_bounded(&mut entry, staged.as_file_mut(), max_bytes)?;
-                return Ok(staged);
+                return finish(staged);
             }
             bail!("Binary {expected_entry} not found in archive");
         }
     }
 }
 
+/// 在替换当前程序之前核验已解压候选可执行文件的 `--version` 输出与目标版本完全一致。
+async fn verify_staged_binary_version(
+    staged_path: PathBuf,
+    expected_version: String,
+) -> Result<()> {
+    use std::process::Stdio;
+    let mut cmd = tokio::process::Command::new(&staged_path);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(CANDIDATE_CHECK_TIMEOUT, cmd.output())
+        .await
+        .context("候选程序版本核验超时，未替换当前程序")?
+        .context("无法运行候选程序进行版本与平台核验，未替换当前程序")?;
+    ensure!(
+        output.status.success(),
+        "候选程序 `--version` 返回非零退出码（{}），未替换当前程序",
+        output.status
+    );
+    let actual = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    ensure!(
+        actual == expected_version,
+        "候选程序版本不符（预期 {expected_version}，实际 {actual}），未替换当前程序"
+    );
+    Ok(())
+}
+
 /// 将同目录下的临时二进制替换到 `exe_path`。
-fn replace_executable(exe_path: &Path, staged: NamedTempFile) -> Result<()> {
+fn replace_executable(exe_path: &Path, staged: TempPath) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(staged.path(), std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
         staged.persist(exe_path).map_err(|e| {
             anyhow!(
                 "Failed to replace {}: {}. Check permissions or update manually.",
@@ -865,7 +940,8 @@ pub async fn run_cli(opts: SelfUpdateOptions, agent_dir: &Path) -> i32 {
         &exe_path,
         agent_dir,
         &UpdateEndpoint::default(),
-        verify_manifest,
+        verify_manifest_provenance,
+        verify_staged_binary_version,
     )
     .await
     {
@@ -900,23 +976,244 @@ pub async fn run_cli(opts: SelfUpdateOptions, agent_dir: &Path) -> i32 {
     }
 }
 
-/// 首次信任来自用户独立安装的 GitHub CLI 和其 Sigstore 信任根。
-/// 必须同时约束仓库、发布工作流和标签；--force 不能跳过此步骤。
-async fn verify_manifest(bytes: Vec<u8>, tag: String) -> Result<()> {
+/// 发布清单验源上下文（供原生 Sigstore 验源与显式历史标签回退共用）。
+#[derive(Debug, Clone)]
+struct ProvenanceInput {
+    manifest_bytes: Vec<u8>,
+    bundle_bytes: Option<Vec<u8>>,
+    repo: String,
+    tag: String,
+    target_ver: SemVer,
+    explicit_tag: bool,
+}
+
+fn is_legacy_gh_fallback_eligible(explicit_tag: bool, target_ver: &SemVer) -> bool {
+    explicit_tag
+        && (target_ver.major, target_ver.minor, target_ver.patch) < NATIVE_ATTESTATION_MIN_CORE
+}
+
+fn find_unique_asset<'a>(assets: &'a [GitHubAsset], name: &str) -> Result<Option<&'a GitHubAsset>> {
+    let mut found = None;
+    for asset in assets {
+        if asset.name == name {
+            ensure!(found.is_none(), "发行元数据包含重复附件 {name}，已中止更新");
+            found = Some(asset);
+        }
+    }
+    Ok(found)
+}
+
+/// 核验已由 Sigstore 密码学校验通过的 in-toto Statement v1 / SLSA Provenance v1 载荷，
+/// 绑定仓库、发布工作流、精确标签，并要求 `SHA256SUMS.txt` 主体唯一且摘要与原始字节一致。
+fn verify_in_toto_slsa_statement(
+    statement_bytes: &[u8],
+    manifest_sha256: &str,
+    repo: &str,
+    tag: &str,
+) -> Result<()> {
+    let stmt: serde_json::Value =
+        serde_json::from_slice(statement_bytes).context("发布证明中的 in-toto 声明 JSON 无效")?;
+    ensure!(
+        stmt.get("_type").and_then(|v| v.as_str()) == Some(IN_TOTO_STATEMENT_V1),
+        "发布证明签名载荷类型无效（非 in-toto Statement v1）"
+    );
+    ensure!(
+        stmt.get("predicateType").and_then(|v| v.as_str()) == Some(SLSA_PROVENANCE_V1),
+        "发布证明构建来源类型无效（非 SLSA Provenance v1）"
+    );
+
+    let expected_repo_uri = format!("https://github.com/{repo}");
+    let expected_ref = format!("refs/tags/{tag}");
+    let expected_builder_id = format!("{expected_repo_uri}/{RELEASE_WORKFLOW_PATH}@{expected_ref}");
+
+    let predicate = stmt
+        .get("predicate")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| anyhow!("发布证明缺少 SLSA predicate 对象"))?;
+    let build_def = predicate
+        .get("buildDefinition")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| anyhow!("发布证明缺少 SLSA buildDefinition"))?;
+    ensure!(
+        build_def.get("buildType").and_then(|v| v.as_str()) == Some(GITHUB_WORKFLOW_BUILD_TYPE_V1),
+        "发布来源身份不符：构建类型不是 GitHub Actions workflow v1"
+    );
+    let workflow = build_def
+        .get("externalParameters")
+        .and_then(|v| v.get("workflow"))
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| anyhow!("发布来源身份不符：缺少 workflow 构建参数"))?;
+    ensure!(
+        workflow.get("repository").and_then(|v| v.as_str()) == Some(expected_repo_uri.as_str()),
+        "发布来源身份不符：SLSA 构建仓库与 {expected_repo_uri} 不一致"
+    );
+    ensure!(
+        workflow.get("path").and_then(|v| v.as_str()) == Some(RELEASE_WORKFLOW_PATH),
+        "发布来源身份不符：SLSA 工作流路径不是 {RELEASE_WORKFLOW_PATH}"
+    );
+    ensure!(
+        workflow.get("ref").and_then(|v| v.as_str()) == Some(expected_ref.as_str()),
+        "发布来源身份不符：SLSA 标签引用不是 {expected_ref}"
+    );
+    ensure!(
+        predicate
+            .get("runDetails")
+            .and_then(|v| v.get("builder"))
+            .and_then(|v| v.get("id"))
+            .and_then(|v| v.as_str())
+            == Some(expected_builder_id.as_str()),
+        "发布来源身份不符：SLSA builder id 与预期发布工作流不一致"
+    );
+
+    let subjects = stmt
+        .get("subject")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("发布证明缺少 subject 主体列表"))?;
+    let mut matching_digests = Vec::new();
+    for subject in subjects {
+        if subject.get("name").and_then(|v| v.as_str()) == Some(CHECKSUMS_ASSET_NAME) {
+            let digest = subject
+                .get("digest")
+                .and_then(|v| v.get("sha256"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("发布证明中 {CHECKSUMS_ASSET_NAME} 主体缺少 sha256 摘要"))?;
+            matching_digests.push(digest);
+        }
+    }
+    ensure!(
+        !matching_digests.is_empty(),
+        "发布清单摘要不符：发布证明主体中未包含 {CHECKSUMS_ASSET_NAME}"
+    );
+    ensure!(
+        matching_digests.len() == 1,
+        "发布证明无效：签名主体包含重复的 {CHECKSUMS_ASSET_NAME} 条目"
+    );
+    let signed_digest = matching_digests[0];
+    ensure!(
+        signed_digest.len() == 64
+            && signed_digest.bytes().all(|b| b.is_ascii_hexdigit())
+            && signed_digest.eq_ignore_ascii_case(manifest_sha256),
+        "发布清单摘要不符：已签 {CHECKSUMS_ASSET_NAME} 摘要与下载字节不一致"
+    );
+    Ok(())
+}
+
+/// 基于指定 Sigstore 信任根执行原生离线验源（用于生产内置根验证与测试反例验证）。
+fn verify_sigstore_bundle_with_root(
+    manifest_bytes: &[u8],
+    bundle_bytes: &[u8],
+    repo: &str,
+    tag: &str,
+    trusted_root: &TrustedRoot,
+) -> Result<()> {
+    let manifest_text =
+        std::str::from_utf8(manifest_bytes).context("SHA256SUMS.txt is not valid UTF-8")?;
+    for script in ["install.ps1", "install.sh"] {
+        parse_sha256sums(manifest_text, script)?;
+    }
+
+    let bundle_text = std::str::from_utf8(bundle_bytes)
+        .context("发布证明无效：SHA256SUMS.txt.sigstore.json 不是有效 UTF-8")?;
+    let trimmed = bundle_text.trim();
+    ensure!(
+        !trimmed.is_empty(),
+        "发布证明无效：SHA256SUMS.txt.sigstore.json 为空"
+    );
+    // 严格要求单个 JSON 对象，拒绝多行拼接或尾部垃圾字节。
+    let raw_json: serde_json::Value = serde_json::from_str(trimmed)
+        .context("发布证明无效：SHA256SUMS.txt.sigstore.json 不是合法单个 JSON 对象")?;
+    ensure!(
+        raw_json.is_object(),
+        "发布证明无效：SHA256SUMS.txt.sigstore.json 顶层必须是 JSON 对象"
+    );
+
+    let bundle = Bundle::from_json(trimmed)
+        .map_err(|e| anyhow!("发布证明签名、证书链或透明日志无效（解析 Bundle 失败）：{e}"))?;
+    let verifier = Verifier::new(trusted_root)
+        .map_err(|e| anyhow!("发布证明校验器初始化失败（信任根无效）：{e}"))?;
+
+    let expected_repo_uri = format!("https://github.com/{repo}");
+    let expected_ref = format!("refs/tags/{tag}");
+    let expected_san = format!("{expected_repo_uri}/{RELEASE_WORKFLOW_PATH}@{expected_ref}");
+    let policy = VerificationPolicy::new(
+        IdentityMatcher::Uri(expected_san.clone()),
+        GITHUB_ACTIONS_OIDC_ISSUER,
+    );
+
+    let verified = match verifier.verify(manifest_bytes, &bundle, &policy) {
+        Ok(res) => res,
+        Err(sigstore_verify::Error::IdentityMismatch { .. })
+        | Err(sigstore_verify::Error::IssuerMismatch { .. }) => {
+            bail!("发布来源身份不符：证书 SAN 或 OIDC 签发者与 {expected_san} 不匹配；未执行安装");
+        }
+        Err(sigstore_verify::Error::ArtifactMismatch { .. }) => {
+            bail!("发布清单摘要不符：{CHECKSUMS_ASSET_NAME} 原始内容与签名证明不一致；未执行安装");
+        }
+        Err(err) => {
+            bail!("发布证明签名、证书链或透明日志无效：{err}；未执行安装");
+        }
+    };
+
+    ensure!(
+        verified.certificate_verified()
+            && verified.sct_verified()
+            && verified.tlog_verified()
+            && verified.identity_policy_checked()
+            && !verified.verified_timestamps().is_empty(),
+        "发布证明签名、证书链或透明日志无效：缺少完整的证书链、SCT、透明日志或受信时间证据"
+    );
+
+    let cert = verified
+        .certificate()
+        .ok_or_else(|| anyhow!("发布证明签名、证书链或透明日志无效：缺少签名证书信息"))?;
+    let ci = &cert.ci_claims;
+    ensure!(
+        ci.build_signer_uri.as_deref() == Some(expected_san.as_str())
+            && ci.build_config_uri.as_deref() == Some(expected_san.as_str())
+            && ci.source_repository_uri.as_deref() == Some(expected_repo_uri.as_str())
+            && ci.source_repository_ref.as_deref() == Some(expected_ref.as_str())
+            && ci.runner_environment.as_deref() == Some("github-hosted"),
+        "发布来源身份不符：Fulcio 证书 CI 声明（仓库、标签、工作流或运行器环境）与预期不一致；未执行安装"
+    );
+
+    let SignatureContent::DsseEnvelope(envelope) = &bundle.content else {
+        bail!("发布证明签名、证书链或透明日志无效：证明内容不是 DSSE 信封");
+    };
+    ensure!(
+        envelope.payload_type == IN_TOTO_PAYLOAD_TYPE,
+        "发布证明签名、证书链或透明日志无效：DSSE payloadType 不是 {IN_TOTO_PAYLOAD_TYPE}"
+    );
+    let manifest_sha256 = format!("{:x}", Sha256::digest(manifest_bytes));
+    verify_in_toto_slsa_statement(envelope.payload.as_bytes(), &manifest_sha256, repo, tag)
+}
+
+fn verify_sigstore_bundle_native(
+    manifest_bytes: &[u8],
+    bundle_bytes: &[u8],
+    repo: &str,
+    tag: &str,
+) -> Result<()> {
+    let trusted_root = EMBEDDED_SIGSTORE_TRUSTED_ROOT
+        .as_ref()
+        .map_err(|e| anyhow!("{e}"))?;
+    verify_sigstore_bundle_with_root(manifest_bytes, bundle_bytes, repo, tag, trusted_root)
+}
+
+async fn verify_manifest_with_gh_using(
+    gh_path: &Path,
+    bytes: &[u8],
+    repo: &str,
+    tag: &str,
+) -> Result<()> {
     use std::process::Stdio;
-    let text = std::str::from_utf8(&bytes)?;
+    let text = std::str::from_utf8(bytes)?;
     for script in ["install.ps1", "install.sh"] {
         parse_sha256sums(text, script)?;
     }
     let dir = tempfile::tempdir()?;
     let manifest = dir.path().join(CHECKSUMS_ASSET_NAME);
     std::fs::write(&manifest, bytes)?;
-    let gh = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-        .filter(|p| p.is_absolute())
-        .map(|p| p.join(if cfg!(windows) { "gh.exe" } else { "gh" }))
-        .find(|p| p.is_file())
-        .context("需要独立安装支持 attestation verify 的 GitHub CLI，未执行更新")?;
-    let mut command = tokio::process::Command::new(gh);
+    let mut command = tokio::process::Command::new(gh_path);
     command
         .current_dir(dir.path())
         .args([
@@ -924,11 +1221,14 @@ async fn verify_manifest(bytes: Vec<u8>, tag: String) -> Result<()> {
             "verify",
             CHECKSUMS_ASSET_NAME,
             "--repo",
-            DEFAULT_REPO,
+            repo,
             "--signer-workflow",
-            &format!("{DEFAULT_REPO}/.github/workflows/release.yml"),
+            &format!("{repo}/{RELEASE_WORKFLOW_PATH}"),
             "--source-ref",
             &format!("refs/tags/{tag}"),
+            "--deny-self-hosted-runners",
+            "--cert-oidc-issuer",
+            GITHUB_ACTIONS_OIDC_ISSUER,
         ])
         .env("GH_HOST", "github.com")
         .env("GH_PROMPT_DISABLED", "1")
@@ -938,23 +1238,82 @@ async fn verify_manifest(bytes: Vec<u8>, tag: String) -> Result<()> {
         .kill_on_drop(true);
     let status = tokio::time::timeout(DOWNLOAD_TIMEOUT, command.status())
         .await
-        .context("发布证明验证超时")??;
+        .context("历史版本发布证明验证超时")??;
     ensure!(
         status.success(),
-        "无法验证发布清单来源。请检查 GitHub CLI、登录状态和发布证明；未执行安装"
+        "无法通过 GitHub CLI 验证历史版本 {tag} 的发布清单来源。请检查 GitHub CLI、登录状态和发布证明；未执行安装"
     );
     Ok(())
 }
 
-async fn perform_update<F: std::future::Future<Output = Result<()>>>(
+/// 仅用于显式指定早于 `v0.3.1` 且不含随包证明的历史版本回退。
+async fn verify_manifest_with_gh_in_path(
+    bytes: &[u8],
+    repo: &str,
+    tag: &str,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Result<()> {
+    let gh = std::env::split_paths(path_env.unwrap_or_default())
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(if cfg!(windows) { "gh.exe" } else { "gh" }))
+        .find(|p| p.is_file())
+        .context(format!(
+            "历史版本 {tag} 未附带 {ATTESTATION_BUNDLE_ASSET_NAME}，回退校验需要独立安装支持 attestation verify 的 GitHub CLI；未执行更新"
+        ))?;
+    verify_manifest_with_gh_using(&gh, bytes, repo, tag).await
+}
+
+async fn verify_manifest_provenance_with_path(
+    input: ProvenanceInput,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Result<()> {
+    if let Some(bundle_bytes) = input.bundle_bytes {
+        let manifest_bytes = input.manifest_bytes;
+        let repo = input.repo;
+        let tag = input.tag;
+        return tokio::task::spawn_blocking(move || {
+            verify_sigstore_bundle_native(&manifest_bytes, &bundle_bytes, &repo, &tag)
+        })
+        .await?;
+    }
+    if is_legacy_gh_fallback_eligible(input.explicit_tag, &input.target_ver) {
+        return verify_manifest_with_gh_in_path(
+            &input.manifest_bytes,
+            &input.repo,
+            &input.tag,
+            path_env,
+        )
+        .await;
+    }
+    bail!(
+        "发布证明缺失：发行版 {} 缺少 {}；未执行安装，不自动降级为仅校验 SHA-256。",
+        input.tag,
+        ATTESTATION_BUNDLE_ASSET_NAME
+    );
+}
+
+/// 正式验源入口：有随包证明时全程走原生 Rust 离线 Sigstore 校验（绝不定位或调用 `gh`）；
+/// 仅当显式指定早于 `v0.3.1` 且缺少随包证明的历史标签时才回退至独立 `gh`。
+async fn verify_manifest_provenance(input: ProvenanceInput) -> Result<()> {
+    let path_env = std::env::var_os("PATH");
+    verify_manifest_provenance_with_path(input, path_env.as_deref()).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn perform_update<FP, FC>(
     opts: &SelfUpdateOptions,
     current_version: &str,
     target: ReleaseTarget,
     exe_path: &Path,
     agent_dir: &Path,
     endpoint: &UpdateEndpoint,
-    verify_provenance: impl FnOnce(Vec<u8>, String) -> F,
-) -> Result<UpdateOutcome> {
+    verify_provenance: impl FnOnce(ProvenanceInput) -> FP,
+    verify_candidate: impl FnOnce(PathBuf, String) -> FC,
+) -> Result<UpdateOutcome>
+where
+    FP: std::future::Future<Output = Result<()>>,
+    FC: std::future::Future<Output = Result<()>>,
+{
     let current = SemVer::parse(current_version)?;
     let requested_tag = match &opts.tag {
         Some(raw) => Some(SemVer::parse(raw)?.tag()),
@@ -1035,27 +1394,26 @@ async fn perform_update<F: std::future::Future<Output = Result<()>>>(
 
     let primary_archive = target.archive_name(&target_tag);
     let legacy_archive = target.legacy_archive_name(&target_tag);
-    let (archive_asset, archive_name, expected_entry) = if let Some(a) =
-        release.assets.iter().find(|a| a.name == primary_archive)
-    {
-        (a, primary_archive, target.expected_entry_path(&target_tag))
-    } else if let Some(a) = release.assets.iter().find(|a| a.name == legacy_archive) {
+    let primary_asset = find_unique_asset(&release.assets, &primary_archive)?;
+    let legacy_asset = find_unique_asset(&release.assets, &legacy_archive)?;
+    let (archive_asset, archive_name, expected_entry) = match (primary_asset, legacy_asset) {
+        (Some(_), Some(_)) => bail!(
+            "Release {target_tag} contains ambiguous archive assets ({primary_archive} and {legacy_archive})"
+        ),
+        (Some(a), None) => (a, primary_archive, target.expected_entry_path(&target_tag)),
         // 兼容 v0.1.0–v0.1.2 改名前以 `pi-v*` 命名的历史发行包。
-        (a, legacy_archive, target.legacy_entry_path(&target_tag))
-    } else {
-        bail!(
+        (None, Some(a)) => (a, legacy_archive, target.legacy_entry_path(&target_tag)),
+        (None, None) => bail!(
             "Release {target_tag} does not include {primary_archive}. \
              Update from source with: cargo install --locked --git https://github.com/{}.git --tag {target_tag} pi-coding-agent --force",
             endpoint.repo
-        );
+        ),
     };
-    let checksums_asset = release
-        .assets
-        .iter()
-        .find(|a| a.name == CHECKSUMS_ASSET_NAME)
+    let checksums_asset = find_unique_asset(&release.assets, CHECKSUMS_ASSET_NAME)?
         .ok_or_else(|| anyhow!("Release {target_tag} is missing {CHECKSUMS_ASSET_NAME}"))?;
+    let bundle_asset = find_unique_asset(&release.assets, ATTESTATION_BUNDLE_ASSET_NAME)?;
 
-    let verify = Progress::new("Fetching checksums…");
+    let verify = Progress::new("Verifying release provenance…");
     let checksums_bytes = fetch_bounded_bytes(
         &client,
         &checksums_asset.browser_download_url,
@@ -1064,10 +1422,35 @@ async fn perform_update<F: std::future::Future<Output = Result<()>>>(
         "text/plain",
     )
     .await?;
+    let bundle_bytes = match bundle_asset {
+        Some(asset) => Some(
+            fetch_bounded_bytes(
+                &client,
+                &asset.browser_download_url,
+                endpoint.allow_http_host.as_deref(),
+                MAX_ATTESTATION_BUNDLE_BYTES,
+                "application/json",
+            )
+            .await
+            .context("下载随包发布证明失败")?,
+        ),
+        None => None,
+    };
+
+    // 先完成发布证明验源，通过后再解析目标校验和并下载安装包。
+    verify_provenance(ProvenanceInput {
+        manifest_bytes: checksums_bytes.clone(),
+        bundle_bytes,
+        repo: endpoint.repo.clone(),
+        tag: target_tag.clone(),
+        target_ver: target_ver.clone(),
+        explicit_tag: requested_tag.is_some(),
+    })
+    .await?;
+
     let checksums_text =
         std::str::from_utf8(&checksums_bytes).context("SHA256SUMS.txt is not valid UTF-8")?;
     let expected_sha = parse_sha256sums(checksums_text, &archive_name)?;
-    verify_provenance(checksums_bytes, target_tag.clone()).await?;
 
     drop(verify);
     let (downloaded_archive, actual_sha) = download_archive_with_sha256(
@@ -1090,17 +1473,21 @@ async fn perform_update<F: std::future::Future<Output = Result<()>>>(
         .to_path_buf();
     let kind = target.kind;
 
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        let staged = extract_binary_to_dir(
+    let staged = tokio::task::spawn_blocking(move || -> Result<TempPath> {
+        extract_binary_to_dir(
             downloaded_archive.path(),
             kind,
             &expected_entry,
             &dest_dir,
             MAX_ARCHIVE_BYTES,
-        )?;
-        replace_executable(&exe_owned, staged)
+        )
     })
     .await??;
+
+    let expected_version = target_ver.to_string();
+    verify_candidate(staged.to_path_buf(), expected_version).await?;
+
+    tokio::task::spawn_blocking(move || replace_executable(&exe_owned, staged)).await??;
 
     if requested_tag.is_none() {
         update_cache(target_ver.to_string()).await;
@@ -1157,7 +1544,7 @@ mod tests {
         writer.finish().unwrap().into_inner()
     }
 
-    // 老版归档夹具只测试提取和替换，不连接线上证明服务。
+    // 老版归档夹具只测试提取和替换，不连接线上证明服务，也不执行假二进制。
     async fn perform_update(
         opts: &SelfUpdateOptions,
         version: &str,
@@ -1166,9 +1553,16 @@ mod tests {
         dir: &Path,
         endpoint: &UpdateEndpoint,
     ) -> Result<UpdateOutcome> {
-        super::perform_update(opts, version, target, exe, dir, endpoint, |_, _| async {
-            Ok(())
-        })
+        super::perform_update(
+            opts,
+            version,
+            target,
+            exe,
+            dir,
+            endpoint,
+            |_| async { Ok(()) },
+            |_, _| async { Ok(()) },
+        )
         .await
     }
 
@@ -1347,7 +1741,7 @@ mod tests {
             1024,
         )
         .unwrap();
-        assert_eq!(std::fs::read(staged.path()).unwrap(), b"NEW-WIN-BIN");
+        assert_eq!(std::fs::read(&*staged).unwrap(), b"NEW-WIN-BIN");
         assert!(!dir.path().join("escape.exe").exists());
 
         let tgz_bytes = make_tar_gz(&[("pi-v0.1.2-x86_64-unknown-linux-gnu/pi", b"NEW-UNIX-BIN")]);
@@ -1361,7 +1755,7 @@ mod tests {
             1024,
         )
         .unwrap();
-        assert_eq!(std::fs::read(staged.path()).unwrap(), b"NEW-UNIX-BIN");
+        assert_eq!(std::fs::read(&*staged).unwrap(), b"NEW-UNIX-BIN");
 
         // 超出大小上限必须报错。
         let err = extract_binary_to_dir(
@@ -1438,11 +1832,12 @@ mod tests {
             &exe,
             &agent_dir,
             &bad_ep,
-            |bytes, tag| async move {
-                assert_eq!(tag, "v0.1.2");
-                assert!(!bytes.is_empty());
+            |input| async move {
+                assert_eq!(input.tag, "v0.1.2");
+                assert!(!input.manifest_bytes.is_empty());
                 bail!("模拟证明不可用")
             },
+            |_, _| async { Ok(()) },
         )
         .await
         .unwrap_err();
@@ -1815,5 +2210,765 @@ mod tests {
             }
         );
         assert_eq!(std::fs::read(&exe).unwrap(), b"LEGACY-0.1.2");
+    }
+
+    const REAL_V0_3_0_MANIFEST: &[u8] =
+        include_bytes!("../tests/fixtures/sigstore/v0.3.0-SHA256SUMS.txt");
+    const REAL_V0_3_0_BUNDLE: &[u8] =
+        include_bytes!("../tests/fixtures/sigstore/v0.3.0-SHA256SUMS.txt.sigstore.json");
+
+    async fn spawn_counted_mock_server_on(
+        listener: TcpListener,
+        routes: HashMap<String, (u16, String, Vec<u8>)>,
+    ) -> (String, Arc<std::sync::Mutex<HashMap<String, usize>>>) {
+        let addr = listener.local_addr().unwrap();
+        let counts: Arc<std::sync::Mutex<HashMap<String, usize>>> =
+            Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let counts_clone = counts.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let routes = routes.clone();
+                let counts = counts_clone.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_owned();
+                    *counts.lock().unwrap().entry(path.clone()).or_default() += 1;
+                    let (status, ct, body) = routes.get(&path).cloned().unwrap_or((
+                        404,
+                        "text/plain".into(),
+                        b"not found".to_vec(),
+                    ));
+                    let header = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), counts)
+    }
+
+    #[test]
+    fn d4_native_sigstore_verifies_real_v0_3_0_bundle_and_distinguishes_all_failures() {
+        use base64::Engine as _;
+
+        // 正例：真实 v0.3.0 公开清单 + 随包证明完全离线验证通过。
+        verify_sigstore_bundle_native(
+            REAL_V0_3_0_MANIFEST,
+            REAL_V0_3_0_BUNDLE,
+            DEFAULT_REPO,
+            "v0.3.0",
+        )
+        .unwrap();
+
+        // 反例 1：清单改动 1 字节 -> 明确归类为清单摘要不符。
+        let mut tampered_manifest = REAL_V0_3_0_MANIFEST.to_vec();
+        tampered_manifest[0] = if tampered_manifest[0] == b'0' {
+            b'1'
+        } else {
+            b'0'
+        };
+        let err = verify_sigstore_bundle_native(
+            &tampered_manifest,
+            REAL_V0_3_0_BUNDLE,
+            DEFAULT_REPO,
+            "v0.3.0",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("发布清单摘要不符"),
+            "unexpected manifest tamper error: {err}"
+        );
+
+        // 反例 2：错误仓库 / 错误标签 -> 明确归类为身份不符（与单纯签名损坏区分）。
+        let wrong_repo = verify_sigstore_bundle_native(
+            REAL_V0_3_0_MANIFEST,
+            REAL_V0_3_0_BUNDLE,
+            "other-org/pi-agent-rust",
+            "v0.3.0",
+        )
+        .unwrap_err();
+        assert!(
+            wrong_repo.to_string().contains("发布来源身份不符"),
+            "unexpected wrong repo error: {wrong_repo}"
+        );
+        let wrong_tag = verify_sigstore_bundle_native(
+            REAL_V0_3_0_MANIFEST,
+            REAL_V0_3_0_BUNDLE,
+            DEFAULT_REPO,
+            "v0.3.1",
+        )
+        .unwrap_err();
+        assert!(
+            wrong_tag.to_string().contains("发布来源身份不符"),
+            "unexpected wrong tag error: {wrong_tag}"
+        );
+
+        // 反例 3：篡改 DSSE 签名字节 -> 归类为签名/证书/日志无效（非身份不符）。
+        let mut sig_json: serde_json::Value = serde_json::from_slice(REAL_V0_3_0_BUNDLE).unwrap();
+        let orig_sig = sig_json["dsseEnvelope"]["signatures"][0]["sig"]
+            .as_str()
+            .unwrap();
+        let mut sig_bytes = base64::engine::general_purpose::STANDARD
+            .decode(orig_sig)
+            .unwrap();
+        let last = sig_bytes.len() - 1;
+        sig_bytes[last] ^= 0xff;
+        sig_json["dsseEnvelope"]["signatures"][0]["sig"] =
+            serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode(&sig_bytes));
+        let bad_sig_err = verify_sigstore_bundle_native(
+            REAL_V0_3_0_MANIFEST,
+            &serde_json::to_vec(&sig_json).unwrap(),
+            DEFAULT_REPO,
+            "v0.3.0",
+        )
+        .unwrap_err();
+        assert!(
+            bad_sig_err
+                .to_string()
+                .contains("发布证明签名、证书链或透明日志无效"),
+            "unexpected bad sig error: {bad_sig_err}"
+        );
+        assert!(!bad_sig_err.to_string().contains("发布来源身份不符"));
+
+        // 反例 4：篡改 Rekor 透明日志证明（inclusionProof rootHash）-> 拒绝。
+        let mut tlog_json: serde_json::Value = serde_json::from_slice(REAL_V0_3_0_BUNDLE).unwrap();
+        tlog_json["verificationMaterial"]["tlogEntries"][0]["inclusionProof"]["rootHash"] =
+            serde_json::Value::String(base64::engine::general_purpose::STANDARD.encode([0u8; 32]));
+        let bad_tlog_err = verify_sigstore_bundle_native(
+            REAL_V0_3_0_MANIFEST,
+            &serde_json::to_vec(&tlog_json).unwrap(),
+            DEFAULT_REPO,
+            "v0.3.0",
+        )
+        .unwrap_err();
+        assert!(
+            bad_tlog_err
+                .to_string()
+                .contains("发布证明签名、证书链或透明日志无效"),
+            "unexpected bad tlog error: {bad_tlog_err}"
+        );
+
+        // 反例 5：破坏签名证书字节 -> 拒绝。
+        let mut cert_json: serde_json::Value = serde_json::from_slice(REAL_V0_3_0_BUNDLE).unwrap();
+        cert_json["verificationMaterial"]["certificate"]["rawBytes"] = serde_json::Value::String(
+            base64::engine::general_purpose::STANDARD.encode(b"bad-cert"),
+        );
+        let bad_cert_err = verify_sigstore_bundle_native(
+            REAL_V0_3_0_MANIFEST,
+            &serde_json::to_vec(&cert_json).unwrap(),
+            DEFAULT_REPO,
+            "v0.3.0",
+        )
+        .unwrap_err();
+        assert!(
+            bad_cert_err
+                .to_string()
+                .contains("发布证明签名、证书链或透明日志无效"),
+            "unexpected bad cert error: {bad_cert_err}"
+        );
+
+        // 反例 6：使用无 Fulcio/Rekor 权威的空信任根 -> 拒绝。
+        let empty_root = TrustedRoot::from_json(
+            r#"{"mediaType":"application/vnd.dev.sigstore.trustedroot+json;version=0.1","tlogs":[],"certificateAuthorities":[],"ctlogs":[],"timestampAuthorities":[]}"#,
+        )
+        .unwrap();
+        let bad_root_err = verify_sigstore_bundle_with_root(
+            REAL_V0_3_0_MANIFEST,
+            REAL_V0_3_0_BUNDLE,
+            DEFAULT_REPO,
+            "v0.3.0",
+            &empty_root,
+        )
+        .unwrap_err();
+        assert!(
+            bad_root_err
+                .to_string()
+                .contains("发布证明签名、证书链或透明日志无效"),
+            "unexpected bad root error: {bad_root_err}"
+        );
+
+        // 反例 7：损坏 JSON 或拼接多行 JSONL -> 拒绝。
+        assert!(verify_sigstore_bundle_native(
+            REAL_V0_3_0_MANIFEST,
+            b"{not-json",
+            DEFAULT_REPO,
+            "v0.3.0"
+        )
+        .is_err());
+        let mut two_lines = REAL_V0_3_0_BUNDLE.to_vec();
+        two_lines.extend_from_slice(REAL_V0_3_0_BUNDLE);
+        assert!(verify_sigstore_bundle_native(
+            REAL_V0_3_0_MANIFEST,
+            &two_lines,
+            DEFAULT_REPO,
+            "v0.3.0"
+        )
+        .is_err());
+
+        // 反例 8：SLSA/in-toto 声明级检查：重复 SHA256SUMS.txt 主体、缺失主体、错误工作流路径均拒绝。
+        let manifest_sha = sha256_hex(REAL_V0_3_0_MANIFEST);
+        let bundle_obj: serde_json::Value = serde_json::from_slice(REAL_V0_3_0_BUNDLE).unwrap();
+        let payload_b64 = bundle_obj["dsseEnvelope"]["payload"].as_str().unwrap();
+        let payload_bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload_b64)
+            .unwrap();
+        verify_in_toto_slsa_statement(&payload_bytes, &manifest_sha, DEFAULT_REPO, "v0.3.0")
+            .unwrap();
+
+        let mut dup_stmt: serde_json::Value = serde_json::from_slice(&payload_bytes).unwrap();
+        let first_subject = dup_stmt["subject"][0].clone();
+        dup_stmt["subject"]
+            .as_array_mut()
+            .unwrap()
+            .push(first_subject);
+        let dup_err = verify_in_toto_slsa_statement(
+            &serde_json::to_vec(&dup_stmt).unwrap(),
+            &manifest_sha,
+            DEFAULT_REPO,
+            "v0.3.0",
+        )
+        .unwrap_err();
+        assert!(dup_err.to_string().contains("重复"), "{dup_err}");
+
+        let mut missing_stmt: serde_json::Value = serde_json::from_slice(&payload_bytes).unwrap();
+        missing_stmt["subject"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|s| s["name"].as_str() != Some(CHECKSUMS_ASSET_NAME));
+        assert!(verify_in_toto_slsa_statement(
+            &serde_json::to_vec(&missing_stmt).unwrap(),
+            &manifest_sha,
+            DEFAULT_REPO,
+            "v0.3.0",
+        )
+        .is_err());
+
+        let mut bad_wf: serde_json::Value = serde_json::from_slice(&payload_bytes).unwrap();
+        bad_wf["predicate"]["buildDefinition"]["externalParameters"]["workflow"]["path"] =
+            serde_json::Value::String(".github/workflows/evil.yml".into());
+        let bad_wf_err = verify_in_toto_slsa_statement(
+            &serde_json::to_vec(&bad_wf).unwrap(),
+            &manifest_sha,
+            DEFAULT_REPO,
+            "v0.3.0",
+        )
+        .unwrap_err();
+        assert!(
+            bad_wf_err.to_string().contains("发布来源身份不符"),
+            "{bad_wf_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn d4_native_path_never_spawns_sentinel_gh_and_blocks_archive_on_proof_failure() {
+        let target = ReleaseTarget {
+            triple: "x86_64-pc-windows-msvc",
+            archive_ext: "zip",
+            bin_name: "pi-rs.exe",
+            legacy_bin_name: "pi.exe",
+            kind: ArchiveKind::Zip,
+        };
+
+        // 在隔离目录放置哨兵假 gh：一旦被执行就写入标记文件（或无法运行直接报错）。
+        let sentinel_dir = tempfile::tempdir().unwrap();
+        let sentinel_marker = sentinel_dir.path().join("gh-was-invoked.marker");
+        let sentinel_gh = sentinel_dir
+            .path()
+            .join(if cfg!(windows) { "gh.exe" } else { "gh" });
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(
+                &sentinel_gh,
+                format!(
+                    "#!/bin/sh\necho called > \"{}\"\nexit 0\n",
+                    sentinel_marker.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&sentinel_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            // 在 Windows 上编译一个极小真实 .exe 哨兵，若被调用会创建 marker 文件并退出 99。
+            let cs = format!(
+                "using System.IO; public class Sentinel {{ public static int Main() {{ File.WriteAllText(@\"{}\", \"called\"); return 99; }} }}",
+                sentinel_marker.display()
+            );
+            let ps = format!(
+                "Add-Type -OutputAssembly '{}' -OutputType ConsoleApplication -TypeDefinition @'\n{}\n'@",
+                sentinel_gh.display(),
+                cs
+            );
+            let out = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "failed to build sentinel gh.exe: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let sentinel_path_env = sentinel_dir.path().as_os_str().to_os_string();
+
+        // 1) 正例（原生验源路径）：真实 v0.3.0 清单 + 证明通过离线验证且哨兵 gh 零调用。
+        let archive_name = target.archive_name("v0.3.0");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let rel_json = serde_json::json!({
+            "tag_name": "v0.3.0",
+            "assets": [
+                { "name": archive_name, "browser_download_url": format!("{base}/dl/{archive_name}") },
+                { "name": CHECKSUMS_ASSET_NAME, "browser_download_url": format!("{base}/dl/{CHECKSUMS_ASSET_NAME}") },
+                { "name": ATTESTATION_BUNDLE_ASSET_NAME, "browser_download_url": format!("{base}/dl/{ATTESTATION_BUNDLE_ASSET_NAME}") }
+            ]
+        })
+        .to_string();
+        let mut routes = HashMap::new();
+        routes.insert(
+            format!("/repos/{DEFAULT_REPO}/releases/latest"),
+            (200, "application/json".into(), rel_json.into_bytes()),
+        );
+        routes.insert(
+            format!("/dl/{CHECKSUMS_ASSET_NAME}"),
+            (200, "text/plain".into(), REAL_V0_3_0_MANIFEST.to_vec()),
+        );
+        routes.insert(
+            format!("/dl/{ATTESTATION_BUNDLE_ASSET_NAME}"),
+            (200, "application/json".into(), REAL_V0_3_0_BUNDLE.to_vec()),
+        );
+        routes.insert(
+            format!("/dl/{archive_name}"),
+            (
+                200,
+                "application/octet-stream".into(),
+                b"wrong-archive-bytes".to_vec(),
+            ),
+        );
+        let (base, counts) = spawn_counted_mock_server_on(listener, routes).await;
+        let ep = UpdateEndpoint {
+            api_base: base,
+            repo: DEFAULT_REPO.into(),
+            allow_http_host: Some("127.0.0.1".into()),
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("pi-rs.exe");
+        let agent_dir = dir.path().join("agent");
+        std::fs::write(&exe, b"ORIGINAL-BIN").unwrap();
+
+        // --check 不下载清单、证明或归档。
+        let check_res = super::perform_update(
+            &SelfUpdateOptions {
+                check_only: true,
+                ..Default::default()
+            },
+            "0.2.1",
+            target,
+            &exe,
+            &agent_dir,
+            &ep,
+            |input| {
+                let p = sentinel_path_env.clone();
+                async move { verify_manifest_provenance_with_path(input, Some(p.as_os_str())).await }
+            },
+            |_, _| async { Ok(()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            check_res,
+            UpdateOutcome::UpdateAvailable {
+                current: "0.2.1".into(),
+                latest: "0.3.0".into(),
+            }
+        );
+        assert_eq!(
+            counts
+                .lock()
+                .unwrap()
+                .get(&format!("/dl/{archive_name}"))
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+        assert_eq!(
+            counts
+                .lock()
+                .unwrap()
+                .get(&format!("/dl/{ATTESTATION_BUNDLE_ASSET_NAME}"))
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+
+        // 真正更新流程：原生 Sigstore 验源通过（哨兵 gh 未被触发）→ 下载归档 → 归档摘要不符中止且原程序未动。
+        let err = super::perform_update(
+            &SelfUpdateOptions::default(),
+            "0.2.1",
+            target,
+            &exe,
+            &agent_dir,
+            &ep,
+            |input| {
+                let p = sentinel_path_env.clone();
+                async move { verify_manifest_provenance_with_path(input, Some(p.as_os_str())).await }
+            },
+            |_, _| async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("SHA-256 verification failed"),
+            "expected archive checksum mismatch after native attestation passed, got: {err}"
+        );
+        assert!(
+            !sentinel_marker.exists(),
+            "native verification path must NEVER execute gh"
+        );
+        assert_eq!(
+            counts
+                .lock()
+                .unwrap()
+                .get(&format!("/dl/{archive_name}"))
+                .copied()
+                .unwrap_or(0),
+            1
+        );
+        assert_eq!(std::fs::read(&exe).unwrap(), b"ORIGINAL-BIN");
+
+        // 2) 反例：v0.3.1 缺失随包证明（即便带 --force）-> 绝不回退 gh、绝不下载归档、原程序未动。
+        let archive_31 = target.archive_name("v0.3.1");
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b2 = format!("http://{}", l2.local_addr().unwrap());
+        let rel_missing = serde_json::json!({
+            "tag_name": "v0.3.1",
+            "assets": [
+                { "name": archive_31, "browser_download_url": format!("{b2}/dl/{archive_31}") },
+                { "name": CHECKSUMS_ASSET_NAME, "browser_download_url": format!("{b2}/dl/{CHECKSUMS_ASSET_NAME}") }
+            ]
+        })
+        .to_string();
+        let mut r2 = HashMap::new();
+        r2.insert(
+            format!("/repos/{DEFAULT_REPO}/releases/tags/v0.3.1"),
+            (200, "application/json".into(), rel_missing.into_bytes()),
+        );
+        r2.insert(
+            format!("/dl/{CHECKSUMS_ASSET_NAME}"),
+            (200, "text/plain".into(), REAL_V0_3_0_MANIFEST.to_vec()),
+        );
+        r2.insert(
+            format!("/dl/{archive_31}"),
+            (
+                200,
+                "application/octet-stream".into(),
+                b"should-never-download".to_vec(),
+            ),
+        );
+        let (b2, c2) = spawn_counted_mock_server_on(l2, r2).await;
+        let ep2 = UpdateEndpoint {
+            api_base: b2,
+            repo: DEFAULT_REPO.into(),
+            allow_http_host: Some("127.0.0.1".into()),
+        };
+        let miss_err = super::perform_update(
+            &SelfUpdateOptions {
+                tag: Some("v0.3.1".into()),
+                force: true,
+                check_only: false,
+            },
+            "0.3.0",
+            target,
+            &exe,
+            &agent_dir,
+            &ep2,
+            |input| {
+                let p = sentinel_path_env.clone();
+                async move { verify_manifest_provenance_with_path(input, Some(p.as_os_str())).await }
+            },
+            |_, _| async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(miss_err.to_string().contains("发布证明缺失"), "{miss_err}");
+        assert!(
+            !sentinel_marker.exists(),
+            "v0.3.1 must never fall back to gh"
+        );
+        assert_eq!(
+            c2.lock()
+                .unwrap()
+                .get(&format!("/dl/{archive_31}"))
+                .copied()
+                .unwrap_or(0),
+            0,
+            "archive must not be downloaded when provenance fails"
+        );
+        assert_eq!(std::fs::read(&exe).unwrap(), b"ORIGINAL-BIN");
+
+        // 3) 反例：随包证明超限（> 256 KiB）& 重复附件 & 限流 429 -> 均不下载归档、原程序未动。
+        let l3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b3 = format!("http://{}", l3.local_addr().unwrap());
+        let rel_big = serde_json::json!({
+            "tag_name": "v0.3.1",
+            "assets": [
+                { "name": archive_31, "browser_download_url": format!("{b3}/dl/{archive_31}") },
+                { "name": CHECKSUMS_ASSET_NAME, "browser_download_url": format!("{b3}/dl/{CHECKSUMS_ASSET_NAME}") },
+                { "name": ATTESTATION_BUNDLE_ASSET_NAME, "browser_download_url": format!("{b3}/dl/{ATTESTATION_BUNDLE_ASSET_NAME}") }
+            ]
+        })
+        .to_string();
+        let rel_dup = serde_json::json!({
+            "tag_name": "v0.3.2",
+            "assets": [
+                { "name": target.archive_name("v0.3.2"), "browser_download_url": format!("{b3}/dl/a.zip") },
+                { "name": CHECKSUMS_ASSET_NAME, "browser_download_url": format!("{b3}/dl/{CHECKSUMS_ASSET_NAME}") },
+                { "name": ATTESTATION_BUNDLE_ASSET_NAME, "browser_download_url": format!("{b3}/dl/b1.json") },
+                { "name": ATTESTATION_BUNDLE_ASSET_NAME, "browser_download_url": format!("{b3}/dl/b2.json") }
+            ]
+        })
+        .to_string();
+        let mut r3 = HashMap::new();
+        r3.insert(
+            format!("/repos/{DEFAULT_REPO}/releases/tags/v0.3.1"),
+            (200, "application/json".into(), rel_big.into_bytes()),
+        );
+        r3.insert(
+            format!("/repos/{DEFAULT_REPO}/releases/tags/v0.3.2"),
+            (200, "application/json".into(), rel_dup.into_bytes()),
+        );
+        r3.insert(
+            format!("/repos/{DEFAULT_REPO}/releases/tags/v0.3.3"),
+            (429, "application/json".into(), b"rate limit".to_vec()),
+        );
+        r3.insert(
+            format!("/dl/{CHECKSUMS_ASSET_NAME}"),
+            (200, "text/plain".into(), REAL_V0_3_0_MANIFEST.to_vec()),
+        );
+        r3.insert(
+            format!("/dl/{ATTESTATION_BUNDLE_ASSET_NAME}"),
+            (
+                200,
+                "application/json".into(),
+                vec![b' '; MAX_ATTESTATION_BUNDLE_BYTES + 1],
+            ),
+        );
+        r3.insert(
+            format!("/dl/{archive_31}"),
+            (200, "application/octet-stream".into(), b"never".to_vec()),
+        );
+        let (b3, c3) = spawn_counted_mock_server_on(l3, r3).await;
+        let ep3 = UpdateEndpoint {
+            api_base: b3,
+            repo: DEFAULT_REPO.into(),
+            allow_http_host: Some("127.0.0.1".into()),
+        };
+
+        let big_err = super::perform_update(
+            &SelfUpdateOptions {
+                tag: Some("v0.3.1".into()),
+                ..Default::default()
+            },
+            "0.3.0",
+            target,
+            &exe,
+            &agent_dir,
+            &ep3,
+            verify_manifest_provenance,
+            |_, _| async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{big_err:#}").contains("size limit"), "{big_err:#}");
+        assert_eq!(
+            c3.lock()
+                .unwrap()
+                .get(&format!("/dl/{archive_31}"))
+                .copied()
+                .unwrap_or(0),
+            0
+        );
+
+        let dup_err = super::perform_update(
+            &SelfUpdateOptions {
+                tag: Some("v0.3.2".into()),
+                ..Default::default()
+            },
+            "0.3.0",
+            target,
+            &exe,
+            &agent_dir,
+            &ep3,
+            verify_manifest_provenance,
+            |_, _| async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(dup_err.to_string().contains("重复附件"), "{dup_err}");
+
+        let rl_err = super::perform_update(
+            &SelfUpdateOptions {
+                tag: Some("v0.3.3".into()),
+                ..Default::default()
+            },
+            "0.3.0",
+            target,
+            &exe,
+            &agent_dir,
+            &ep3,
+            verify_manifest_provenance,
+            |_, _| async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(rl_err.to_string().contains("限流"), "{rl_err}");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"ORIGINAL-BIN");
+
+        // 4) 历史标签显式回退资格与取消/候选版本不符均保持原程序未动。
+        assert!(!is_legacy_gh_fallback_eligible(
+            false,
+            &SemVer::parse("0.3.0").unwrap()
+        ));
+        assert!(is_legacy_gh_fallback_eligible(
+            true,
+            &SemVer::parse("0.3.0").unwrap()
+        ));
+        assert!(is_legacy_gh_fallback_eligible(
+            true,
+            &SemVer::parse("0.2.1").unwrap()
+        ));
+        assert!(!is_legacy_gh_fallback_eligible(
+            true,
+            &SemVer::parse("0.3.1-rc.1").unwrap()
+        ));
+        assert!(!is_legacy_gh_fallback_eligible(
+            true,
+            &SemVer::parse("0.3.1").unwrap()
+        ));
+
+        // 显式指定历史标签 v0.3.0 且无随包证明时走独立 gh 回退：验证哨兵 gh 确被调用且失败时拒绝安装。
+        let legacy_err = verify_manifest_provenance_with_path(
+            ProvenanceInput {
+                manifest_bytes: REAL_V0_3_0_MANIFEST.to_vec(),
+                bundle_bytes: None,
+                repo: DEFAULT_REPO.into(),
+                tag: "v0.3.0".into(),
+                target_ver: SemVer::parse("0.3.0").unwrap(),
+                explicit_tag: true,
+            },
+            Some(sentinel_path_env.as_os_str()),
+        )
+        .await;
+        assert!(
+            sentinel_marker.exists(),
+            "explicit legacy tag < v0.3.1 should invoke gh fallback"
+        );
+        #[cfg(windows)]
+        assert!(legacy_err.is_err());
+        #[cfg(unix)]
+        assert!(legacy_err.is_ok());
+
+        // 5) 候选二进制版本校验失败时清理暂存并保留原程序。
+        let entry_path = target.expected_entry_path("v0.3.1");
+        let zip_bytes = make_zip(&[(&entry_path, b"NOT-A-VALID-BINARY")]);
+        let sums = format!(
+            "{}  {archive_31}\n{}  install.ps1\n{}  install.sh\n",
+            sha256_hex(&zip_bytes),
+            "a".repeat(64),
+            "b".repeat(64),
+        );
+        let l4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b4 = format!("http://{}", l4.local_addr().unwrap());
+        let rel4 = serde_json::json!({
+            "tag_name": "v0.3.1",
+            "assets": [
+                { "name": archive_31, "browser_download_url": format!("{b4}/dl/{archive_31}") },
+                { "name": CHECKSUMS_ASSET_NAME, "browser_download_url": format!("{b4}/dl/{CHECKSUMS_ASSET_NAME}") }
+            ]
+        })
+        .to_string();
+        let mut r4 = HashMap::new();
+        r4.insert(
+            format!("/repos/{DEFAULT_REPO}/releases/latest"),
+            (200, "application/json".into(), rel4.into_bytes()),
+        );
+        r4.insert(
+            format!("/dl/{CHECKSUMS_ASSET_NAME}"),
+            (200, "text/plain".into(), sums.into_bytes()),
+        );
+        r4.insert(
+            format!("/dl/{archive_31}"),
+            (200, "application/octet-stream".into(), zip_bytes),
+        );
+        let (b4, _) = spawn_counted_mock_server_on(l4, r4).await;
+        let ep4 = UpdateEndpoint {
+            api_base: b4,
+            repo: DEFAULT_REPO.into(),
+            allow_http_host: Some("127.0.0.1".into()),
+        };
+        let cand_err = super::perform_update(
+            &SelfUpdateOptions::default(),
+            "0.3.0",
+            target,
+            &exe,
+            &agent_dir,
+            &ep4,
+            |_| async { Ok(()) },
+            verify_staged_binary_version,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            cand_err.to_string().contains("候选程序"),
+            "expected candidate binary check failure: {cand_err}"
+        );
+        assert_eq!(std::fs::read(&exe).unwrap(), b"ORIGINAL-BIN");
+
+        // 6) 请求中途取消（drop future）不会改动原程序。
+        let hang_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_addr = hang_listener.local_addr().unwrap();
+        let _hang_server = tokio::spawn(async move {
+            if let Ok((_socket, _)) = hang_listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+        let hang_ep = UpdateEndpoint {
+            api_base: format!("http://{hang_addr}"),
+            repo: DEFAULT_REPO.into(),
+            allow_http_host: Some("127.0.0.1".into()),
+        };
+        let timed_out = tokio::time::timeout(
+            Duration::from_millis(80),
+            super::perform_update(
+                &SelfUpdateOptions::default(),
+                "0.3.0",
+                target,
+                &exe,
+                &agent_dir,
+                &hang_ep,
+                verify_manifest_provenance,
+                verify_staged_binary_version,
+            ),
+        )
+        .await;
+        assert!(timed_out.is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"ORIGINAL-BIN");
     }
 }

@@ -239,12 +239,86 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Attest release manifest and installers
+        id: attest
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
         with:
           subject-path: |
             release-assets/SHA256SUMS.txt
             release-assets/install.ps1
             release-assets/install.sh
+
+      - name: Attach and offline-verify Sigstore attestation bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.verify-version.outputs.tag }}
+          BUNDLE_PATH: ${{ steps.attest.outputs.bundle-path }}
+          COMMIT_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$BUNDLE_PATH" && test -s "$BUNDLE_PATH" && test ! -L "$BUNDLE_PATH"
+          cp "$BUNDLE_PATH" release-assets/SHA256SUMS.txt.sigstore.json
+          test -s release-assets/SHA256SUMS.txt.sigstore.json && test ! -L release-assets/SHA256SUMS.txt.sigstore.json
+
+          # 确认 7 个预期附件齐全，且 SHA256SUMS.txt 与 3 份归档、2 份脚本字节未变。
+          (
+            cd release-assets
+            expected_assets=(
+              "pi-rs-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+              "pi-rs-${TAG}-aarch64-apple-darwin.tar.gz"
+              "pi-rs-${TAG}-x86_64-pc-windows-msvc.zip"
+              "install.ps1"
+              "install.sh"
+              "SHA256SUMS.txt"
+              "SHA256SUMS.txt.sigstore.json"
+            )
+            for file in "${expected_assets[@]}"; do
+              test -s "$file" && test ! -L "$file"
+            done
+            test "$(find . -mindepth 1 -maxdepth 1 | wc -l)" -eq 7
+            sha256sum -c SHA256SUMS.txt
+          )
+
+          # 离线核对随包 Sigstore 证明：仓库、工作流、精确标签、源提交与主机运行器。
+          for subject in release-assets/SHA256SUMS.txt release-assets/install.ps1 release-assets/install.sh; do
+            gh attestation verify "$subject" \
+              --bundle release-assets/SHA256SUMS.txt.sigstore.json \
+              --repo "$GH_REPO" \
+              --signer-workflow "${GH_REPO}/.github/workflows/release.yml" \
+              --source-ref "refs/tags/${TAG}" \
+              --source-digest "$COMMIT_SHA" \
+              --deny-self-hosted-runners \
+              --cert-oidc-issuer "https://token.actions.githubusercontent.com"
+          done
+
+          # 进一步确认随包证明是单个 JSON 对象，且 DSSE 主体唯一绑定当前 SHA256SUMS.txt 原始字节。
+          python3 - <<'PY'
+          import base64, hashlib, json, os
+          repo = os.environ["GH_REPO"]
+          tag = os.environ["TAG"]
+          commit = os.environ["COMMIT_SHA"]
+          manifest_bytes = open("release-assets/SHA256SUMS.txt", "rb").read()
+          manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+          bundle_text = open("release-assets/SHA256SUMS.txt.sigstore.json", "r", encoding="utf-8").read().strip()
+          bundle = json.loads(bundle_text)
+          assert isinstance(bundle, dict), "bundle must be a single JSON object"
+          env = bundle["dsseEnvelope"]
+          assert env["payloadType"] == "application/vnd.in-toto+json"
+          stmt = json.loads(base64.b64decode(env["payload"]).decode("utf-8"))
+          assert stmt["_type"] == "https://in-toto.io/Statement/v1"
+          assert stmt["predicateType"] == "https://slsa.dev/provenance/v1"
+          matches = [s for s in stmt["subject"] if s.get("name") == "SHA256SUMS.txt"]
+          assert len(matches) == 1, f"expected 1 SHA256SUMS.txt subject, got {len(matches)}"
+          assert matches[0]["digest"]["sha256"] == manifest_sha
+          wf = stmt["predicate"]["buildDefinition"]["externalParameters"]["workflow"]
+          assert wf["repository"] == f"https://github.com/{repo}"
+          assert wf["path"] == ".github/workflows/release.yml"
+          assert wf["ref"] == f"refs/tags/{tag}"
+          deps = stmt["predicate"]["buildDefinition"].get("resolvedDependencies", [])
+          assert any(d.get("digest", {}).get("gitCommit") == commit for d in deps), "commit mismatch"
+          print(f"Verified offline Sigstore bundle for {tag} ({manifest_sha[:12]}...)")
+          PY
 
       - name: Publish GitHub Release
         env:
@@ -282,7 +356,7 @@ jobs:
               esac
               printf '| %s | [%s](%s/%s) | `%s` |\n' "$platform" "$file" "$base" "$file" "$hash"
             done < release-assets/SHA256SUMS.txt
-            printf '\n下载对应压缩包并核对 [SHA256SUMS.txt](%s/SHA256SUMS.txt)。Windows 可用 `Get-FileHash -Algorithm SHA256`，Linux 可用 `sha256sum`，macOS 可用 `shasum -a 256`。\n' "$base"
+            printf '\n下载对应压缩包并核对 [SHA256SUMS.txt](%s/SHA256SUMS.txt) 与随包构建证明 [SHA256SUMS.txt.sigstore.json](%s/SHA256SUMS.txt.sigstore.json)。Windows 可用 `Get-FileHash -Algorithm SHA256`，Linux 可用 `sha256sum`，macOS 可用 `shasum -a 256`。\n' "$base" "$base"
             printf '\n解压后将 `pi-rs.exe` 或 `pi-rs` 放入 PATH 目录，运行 `pi-rs --version` 确认版本为 `%s`。压缩包内含许可证和中英文 README。\n' "${TAG#v}"
           } >> release.md
           gh release create "$TAG" release-assets/* \

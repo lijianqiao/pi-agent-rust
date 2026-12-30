@@ -35,23 +35,49 @@ This project reimplements [pi](https://github.com/badlogic/pi-mono) by Mario Zec
 
 ### Prebuilt binary (recommended)
 
-Install the latest release, verify its SHA-256 checksum, and add `pi-rs` to your user `PATH` automatically:
+First-time script installation requires an independently installed recent [GitHub CLI (`gh`)](https://cli.github.com/) with `attestation verify` support (note: **Git and GitHub CLI are different tools**; installing Git does not install `gh`). Do not pipe an unverified download directly into `iex` or `sh` — download the pinned release script, verify its build provenance bound to this repository, workflow, and tag, and then run that same verified file:
 
 - **Windows (PowerShell)**:
 
 ```powershell
-irm https://github.com/lijianqiao/pi-agent-rust/releases/latest/download/install.ps1 | iex
+# Install GitHub CLI first if needed (then reopen your terminal):
+# winget install --id GitHub.cli -e
+# gh attestation verify --help
+
+$tag = 'v0.3.1'
+$script = Join-Path $env:TEMP "pi-rs-install-$tag.ps1"
+Invoke-WebRequest "https://github.com/lijianqiao/pi-agent-rust/releases/download/$tag/install.ps1" -OutFile $script
+gh attestation verify $script `
+  --repo lijianqiao/pi-agent-rust `
+  --signer-workflow lijianqiao/pi-agent-rust/.github/workflows/release.yml `
+  --source-ref "refs/tags/$tag"
+$env:PI_RS_VERSION = $tag
+& $script
 ```
 
 - **Linux (x64) / macOS (Apple Silicon)**:
 
 ```sh
-curl -fsSL https://github.com/lijianqiao/pi-agent-rust/releases/latest/download/install.sh | sh
+TAG=v0.3.1
+SCRIPT="$(mktemp)"
+curl -fsSL "https://github.com/lijianqiao/pi-agent-rust/releases/download/$TAG/install.sh" -o "$SCRIPT"
+gh attestation verify "$SCRIPT" \
+  --repo lijianqiao/pi-agent-rust \
+  --signer-workflow lijianqiao/pi-agent-rust/.github/workflows/release.yml \
+  --source-ref "refs/tags/$TAG"
+PI_RS_VERSION="$TAG" sh "$SCRIPT"
+rm -f "$SCRIPT"
 ```
 
-To install a specific version, set `PI_RS_VERSION=vX.Y.Z` before running the command. After installation, open a new terminal (or `source` your shell profile) and run `pi-rs --version`.
+After installation, open a new terminal (or `source` your shell profile) and run `pi-rs --version`.
 
-If you downloaded a `.zip` or `.tar.gz` archive manually instead, put `pi-rs` in any folder already on `PATH` (for example `~/.local/bin` on Linux/macOS), or add that folder to your User `Path` in Windows Environment Variables.
+If you downloaded a `.zip` or `.tar.gz` archive manually instead, verify `SHA256SUMS.txt` and its provenance first, put `pi-rs` in any folder already on `PATH` (for example `~/.local/bin` on Linux/macOS), or add that folder to your User `Path` in Windows Environment Variables.
+
+#### Self-updating and migrating from `v0.2.1` / `v0.3.0`
+
+- **Starting with `v0.3.1`**: `pi-rs self-update` verifies each public release's attached `SHA256SUMS.txt.sigstore.json` natively in Rust against the embedded Sigstore public-good trust root — **no GitHub CLI (`gh`), GitHub account, or token is required** for day-to-day public updates. (If anonymous GitHub requests hit rate limits, wait and retry. Other features such as `/share` that depend on `gh` are unchanged.)
+- **One-time migration from `v0.2.1` or `v0.3.0` to `v0.3.1`**: because `v0.2.1` and `v0.3.0` still run the previous updater, this single upgrade requires an independent recent GitHub CLI (or building `v0.3.1` from verified source). On Windows, install GitHub CLI with `winget install --id GitHub.cli -e`, reopen your terminal, confirm `gh attestation verify --help` works (and check `gh auth status` if prompted), then run `pi-rs self-update --tag v0.3.1`.
+- **Explicit historical tags before `v0.3.1`**: releases older than `v0.3.1` do not ship `SHA256SUMS.txt.sigstore.json`; requesting one explicitly (`pi-rs self-update --tag v0.3.0 --force`) falls back to independent `gh attestation verify`. Releases `v0.3.1+` never fall back to `gh` or hash-only verification.
 
 ### Build from source
 
@@ -151,6 +177,7 @@ Open `/settings` and move down from **Thinking level**. Each change saves to the
 
 | Setting | Default | Controls |
 | --- | --- | --- |
+| Compact threshold | `Default` | Enter cycles through `Default` (`contextWindow - reserveTokens`), `90%`, `80%`, `60%`, and `50%` (`compaction.triggerPercent`). Effective threshold uses `min(floor(contextWindow * triggerPercent), contextWindow - reserveTokens)`. Custom ratios in `settings.json` stay untouched until explicitly changed. |
 | Efficiency mode | `off` | Enter toggles parallel and search guidance, inline Codemode signatures, verification warnings, stall hints and Codex SSE Zstd. Mixed selections show `custom`. Enter turns all six on. Turning it off clears all six. Telemetry and automatic diagnostics stay independent. |
 | Tools | `0/5` | Enter opens the checklist. Use ↑/↓ and Space or Enter to toggle `grep`, `find`, `ls`, `codemode` and `apply_patch`. Esc returns to Settings. New installations start with `read`, `bash`, `edit` and `write`. |
 | Transport | `auto` | Enter cycles through `auto`, `sse` and `websocket`. Codex uses SSE in auto mode. Builds without WebSocket support skip that choice. |

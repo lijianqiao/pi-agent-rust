@@ -5,6 +5,17 @@ export GH_HOST=github.com GH_PROMPT_DISABLED=1
 repo=lijianqiao/pi-agent-rust
 dir=${PI_RS_INSTALL_DIR:-$HOME/.local/bin}
 fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+classify_gh_fail() {
+    default_msg=$1
+    log_file=$2
+    if grep -Eiq 'not logged|auth login|GH_TOKEN|HTTP 401|HTTP 403|HTTP 429|rate limit|authentication' "$log_file" 2>/dev/null; then
+        fail 'GitHub CLI authentication or rate-limit error. Check "gh auth status" (or retry later); nothing installed.'
+    fi
+    if grep -Eiq 'dial tcp|i/o timeout|timed out|could not connect|temporary failure|network|TLS|EOF|no such host|connection refused' "$log_file" 2>/dev/null; then
+        fail 'Network error contacting GitHub; nothing installed.'
+    fi
+    fail "$default_msg"
+}
 case "$dir" in /*) ;; *) fail 'PI_RS_INSTALL_DIR must be absolute' ;; esac
 case "$dir" in *:*|*"'"*|*[[:cntrl:]]*) fail 'Invalid PATH directory' ;; esac
 os=$(uname -s)
@@ -13,22 +24,38 @@ case "$os:$(uname -m)" in
     Darwin:arm64|Darwin:aarch64) target=aarch64-apple-darwin ;;
     *) fail 'Unsupported target. Build from source instead.' ;;
 esac
-command -v gh >/dev/null 2>&1 || fail 'Install GitHub CLI with attestation support first.'
-tag=${PI_RS_VERSION:-}
-if [ -z "$tag" ]; then tag=$(gh release view --repo "$repo" --json tagName --jq .tagName); fi
-tag=v${tag#v}
-case "$tag" in *[!0-9A-Za-z.+-]*) fail 'Invalid release tag' ;; esac
-printf '%s\n' "$tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$' || fail 'Invalid release tag'
-archive=pi-rs-$tag-$target.tar.gz
+command -v gh >/dev/null 2>&1 || fail 'GitHub CLI (gh) is not installed (note: Git and GitHub CLI are different tools). Install GitHub CLI first or build from verified source (see README).'
+gh_help=$(gh attestation verify --help 2>&1) || fail 'Installed GitHub CLI (gh) does not support attestation verification. Upgrade GitHub CLI and retry.'
+case "$gh_help" in
+    *--signer-workflow*--source-ref*|*--source-ref*--signer-workflow*) ;;
+    *) fail 'Installed GitHub CLI (gh) is too old (missing --signer-workflow / --source-ref). Upgrade GitHub CLI and retry.' ;;
+esac
 work=$(mktemp -d)
 stage=''
 cleanup() { rm -rf "$work"; if [ -n "$stage" ]; then rm -f "$stage"; fi; }
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
-gh release download "$tag" --repo "$repo" --pattern SHA256SUMS.txt --dir "$work"
-gh attestation verify "$work/SHA256SUMS.txt" --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml" --source-ref "refs/tags/$tag" || fail 'Release provenance verification failed; nothing installed.'
+gh_log=$work/gh.log
+tag=${PI_RS_VERSION:-}
+if [ -z "$tag" ]; then
+    if ! tag=$(gh release view --repo "$repo" --json tagName --jq .tagName 2>"$gh_log"); then
+        classify_gh_fail 'Cannot resolve release tag.' "$gh_log"
+    fi
+fi
+tag=v${tag#v}
+case "$tag" in *[!0-9A-Za-z.+-]*) fail 'Invalid release tag' ;; esac
+printf '%s\n' "$tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$' || fail 'Invalid release tag'
+archive=pi-rs-$tag-$target.tar.gz
+if ! gh release download "$tag" --repo "$repo" --pattern SHA256SUMS.txt --dir "$work" >"$gh_log" 2>&1; then
+    classify_gh_fail 'Missing release manifest.' "$gh_log"
+fi
+if ! gh attestation verify "$work/SHA256SUMS.txt" --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml" --source-ref "refs/tags/$tag" >"$gh_log" 2>&1; then
+    classify_gh_fail 'Release provenance verification failed; nothing installed.' "$gh_log"
+fi
 expected=$(awk -v asset="$archive" '($2 == asset || $2 == "*" asset) && NF==2 {n++; hash=$1} END {if(n!=1 || length(hash)!=64 || hash~/[^0-9a-fA-F]/) exit 1; print tolower(hash)}' "$work/SHA256SUMS.txt") || fail 'Missing, duplicate or invalid checksum'
-gh release download "$tag" --repo "$repo" --pattern "$archive" --dir "$work"
+if ! gh release download "$tag" --repo "$repo" --pattern "$archive" --dir "$work" >"$gh_log" 2>&1; then
+    classify_gh_fail 'Archive download failed.' "$gh_log"
+fi
 if command -v sha256sum >/dev/null 2>&1; then
     actual=$(sha256sum "$work/$archive")
 else

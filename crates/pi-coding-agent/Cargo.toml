@@ -49,6 +49,9 @@ tar = { workspace = true }
 zip = { workspace = true }
 same-file.workspace = true
 yaml-rust2.workspace = true
+sigstore-verify.workspace = true
+sigstore-trust-root.workspace = true
+sigstore-types.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
