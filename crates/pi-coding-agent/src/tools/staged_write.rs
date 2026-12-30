@@ -8,18 +8,23 @@ use tokio_util::sync::CancellationToken;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod acl;
 
-const STAGED_RETRY_LIMIT: usize = 5;
-const STAGED_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(15);
+const STAGED_RETRY_LIMIT: usize = 8;
+const STAGED_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(20);
 
 #[cfg(windows)]
 const WIN_ERROR_SHARING_VIOLATION: i32 = 32;
 #[cfg(windows)]
 const WIN_ERROR_ACCESS_DENIED: i32 = 5;
+#[cfg(windows)]
+const WIN_ERROR_UNABLE_TO_REMOVE_REPLACED: i32 = 1175;
 
 fn is_transient_sharing_error(err: &std::io::Error) -> bool {
     #[cfg(windows)]
     {
-        err.raw_os_error() == Some(WIN_ERROR_SHARING_VIOLATION)
+        matches!(
+            err.raw_os_error(),
+            Some(WIN_ERROR_SHARING_VIOLATION | WIN_ERROR_UNABLE_TO_REMOVE_REPLACED)
+        )
     }
     #[cfg(not(windows))]
     {
@@ -526,10 +531,40 @@ pub(crate) fn replace(file: tempfile::NamedTempFile, target: &Path) -> Result<()
 
 #[cfg(windows)]
 pub(crate) fn replace(file: tempfile::NamedTempFile, target: &Path) -> Result<()> {
+    let temp_identity = FileId::from_file(file.as_file())?;
+    let target_identity = FileId::from_path(target)?;
     let temp = file.into_temp_path();
-    replace_temp_path(&temp, target)?;
-    let _ = temp.keep();
-    Ok(())
+    let mut attempt = 0usize;
+    loop {
+        match replace_temp_path(&temp, target) {
+            Ok(()) => {
+                let _ = temp.keep();
+                return Ok(());
+            }
+            Err(err) if is_transient_sharing_error(&err) && attempt < STAGED_RETRY_LIMIT => {
+                attempt += 1;
+                let target_now = FileId::from_path(target).ok();
+                let temp_now = FileId::from_path(&temp).ok();
+                if target_now == Some(temp_identity) {
+                    let _ = temp.keep();
+                    return Ok(());
+                }
+                if target_now != Some(target_identity) || temp_now != Some(temp_identity) {
+                    cleanup_owned_temp_path(temp, temp_identity);
+                    return Err(err.into());
+                }
+                std::thread::sleep(STAGED_RETRY_DELAY);
+            }
+            Err(err) => {
+                if FileId::from_path(target).ok() == Some(temp_identity) {
+                    let _ = temp.keep();
+                    return Ok(());
+                }
+                cleanup_owned_temp_path(temp, temp_identity);
+                return Err(err.into());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -692,7 +727,8 @@ mod tests {
         assert_dir_contains_only(d.path(), &["perm.txt"]);
         drop(_guard);
 
-        // 2) Windows 瞬时共享冲突（ERROR_SHARING_VIOLATION=32）：持锁复核后有界重试并成功
+        // 2) Windows 瞬时 ReplaceFileW 冲突（ERROR_SHARING_VIOLATION=32 与 ERROR_UNABLE_TO_REMOVE_REPLACED=1175）：
+        // 持锁复核后有界重试并成功
         #[cfg(windows)]
         {
             let p2 = d.path().join("retry.txt");
@@ -700,12 +736,14 @@ mod tests {
             let calls2 = std::sync::Arc::new(AtomicUsize::new(0));
             let calls2_ref = calls2.clone();
             let _g2 = install_replace_injector(&p2, move |_, _| {
-                if calls2_ref.fetch_add(1, Ordering::SeqCst) < 2 {
-                    Some(Err(std::io::Error::from_raw_os_error(
+                match calls2_ref.fetch_add(1, Ordering::SeqCst) {
+                    0 => Some(Err(std::io::Error::from_raw_os_error(
                         WIN_ERROR_SHARING_VIOLATION,
-                    )))
-                } else {
-                    None
+                    ))),
+                    1 => Some(Err(std::io::Error::from_raw_os_error(
+                        WIN_ERROR_UNABLE_TO_REMOVE_REPLACED,
+                    ))),
+                    _ => None,
                 }
             });
             Snapshot::open(&p2, false)
