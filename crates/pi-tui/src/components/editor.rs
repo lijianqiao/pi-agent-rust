@@ -184,7 +184,17 @@ fn word_wrap_line_segmented(
         }
 
         if g_width > max_width {
-            // A single atomic segment wider than the line (e.g. a paste marker): split it visually.
+            // 只有合并的粘贴标记可以继续分割。单个宽字素独占一行，保留原文的字节边界。
+            if grapheme_indices(grapheme).nth(1).is_none() {
+                chunk_start = char_index + grapheme.len();
+                chunks.push(TextChunk {
+                    text: grapheme.to_owned(),
+                    start_index: char_index,
+                    end_index: chunk_start,
+                });
+                current_width = 0;
+                continue;
+            }
             let sub = word_wrap_line(grapheme, max_width);
             for sc in &sub[..sub.len() - 1] {
                 chunks.push(TextChunk {
@@ -217,11 +227,13 @@ fn word_wrap_line_segmented(
         }
     }
 
-    chunks.push(TextChunk {
-        text: line[chunk_start..].to_string(),
-        start_index: chunk_start,
-        end_index: line.len(),
-    });
+    if chunk_start < line.len() {
+        chunks.push(TextChunk {
+            text: line[chunk_start..].to_string(),
+            start_index: chunk_start,
+            end_index: line.len(),
+        });
+    }
     chunks
 }
 
@@ -1003,12 +1015,23 @@ impl Editor {
             let mut display = ll.text.clone();
             let mut line_width = visible_width(&ll.text);
             let mut cursor_in_padding = false;
-            if let Some(pos) = ll.cursor_pos {
+            if line_width > content_width {
+                // 单列放不下宽字素，只替换显示，不改变编辑内容或光标索引。
+                display = if ll.cursor_pos.is_some() {
+                    format!("{marker}{}", render_fake_cursor("?"))
+                } else {
+                    "?".to_owned()
+                };
+                line_width = 1;
+            } else if let Some(pos) = ll.cursor_pos {
                 let (before, after) = ll.text.split_at(pos);
                 if !after.is_empty() {
                     let first = self.graphemes(after).first().map(|(_, g)| *g).unwrap_or("");
                     let rest = &after[first.len()..];
                     display = format!("{before}{marker}{}{rest}", render_fake_cursor(first));
+                } else if padding_x == 0 && line_width == content_width {
+                    // 无处追加空格时，光标落在占满窄行的字素上。
+                    display = format!("{marker}{}", render_fake_cursor(before));
                 } else {
                     display = format!("{before}{marker}{}", render_fake_cursor(" "));
                     line_width += 1;
@@ -2601,6 +2624,46 @@ mod tests {
         assert_eq!(e.text(), "[paste #1 1200 chars]");
         key(&mut e, "\r");
         assert_eq!(e.take_events(), vec![EditorEvent::Submit("x".repeat(1200))]);
+    }
+
+    #[test]
+    fn batch_14_single_column_preserves_graphemes_and_byte_offsets() {
+        let line = "中a👩‍💻好e\u{301}🌊";
+        let chunks = word_wrap_line(line, 1);
+        assert_eq!(chunks.len(), line.graphemes(true).count());
+        for (chunk, (offset, g)) in chunks.iter().zip(grapheme_indices(line)) {
+            assert_eq!(
+                (chunk.start_index, chunk.end_index),
+                (offset, offset + g.len())
+            );
+            assert_eq!(chunk.text, g);
+        }
+        let line = "中[paste #1 +12 lines]🌊";
+        let segs = graphemes_with_markers(line, &BTreeSet::from([1]));
+        let chunks = word_wrap_line_segmented(line, 1, &segs);
+        assert_eq!(
+            chunks.iter().map(|c| c.text.as_str()).collect::<String>(),
+            line
+        );
+        assert!(chunks.iter().all(|c| c.text.graphemes(true).count() == 1));
+    }
+
+    #[test]
+    fn batch_14_narrow_cursor_and_render_stay_inside_viewport() {
+        let mut e = editor();
+        e.set_focused(true);
+        for line in ["a", "界", "👩‍💻a好", "e\u{301}🌊"] {
+            e.set_text(line);
+            for width in [1, 2, 3, 1, 12] {
+                let lines = e.render(width);
+                assert!(
+                    lines.iter().all(|l| visible_width(l) <= width),
+                    "{width}: {lines:?}"
+                );
+                assert!(lines.iter().any(|l| l.contains(CURSOR_MARKER)));
+                assert_eq!(e.text(), line);
+            }
+        }
     }
 
     #[test]
