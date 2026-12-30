@@ -1,0 +1,2 @@
+# 签名绑定原始字节，检出时不得转换换行。
+crates/pi-coding-agent/tests/fixtures/sigstore/** -text

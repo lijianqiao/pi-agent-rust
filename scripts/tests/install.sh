@@ -55,12 +55,9 @@ tar -czf "$work/$base.tar.gz" -C "$work" "$base"
 (cd "$work" && sha256sum "$base.tar.gz" > SHA256SUMS.txt)
 installer=$(dirname "$0")/../install.sh
 
-# 1) 缺少 gh：仅提供最小 POSIX 工具目录（不含 gh），下载前即清晰报错且不安装。
-for tool in sh grep awk mktemp rm mkdir cp mv chmod tar sha256sum shasum install printf cat; do
-    p=$(command -v "$tool" || true)
-    if [ -n "$p" ] && [ ! -e "$work/nogh-bin/$tool" ]; then ln -s "$p" "$work/nogh-bin/$tool"; fi
-done
-if PATH="$work/nogh-bin" sh "$installer" >"$work/nogh.log" 2>&1; then echo 'expected missing gh failure' >&2; exit 1; fi
+# 1) 先定位解释器，隔离后的 PATH 只需提供平台探测用的 uname。
+shell=$(command -v sh)
+if PATH="$work/nogh-bin" "$shell" "$installer" >"$work/nogh.log" 2>&1; then echo 'expected missing gh failure' >&2; exit 1; fi
 grep -F 'GitHub CLI (gh) is not installed' "$work/nogh.log"
 test ! -e "$PI_RS_INSTALL_DIR/pi-rs"
 

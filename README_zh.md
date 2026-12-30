@@ -37,29 +37,41 @@
 # winget install --id GitHub.cli -e
 # gh attestation verify --help
 
-$tag = 'v0.3.1'
-$script = Join-Path $env:TEMP "pi-rs-install-$tag.ps1"
-Invoke-WebRequest "https://github.com/lijianqiao/pi-agent-rust/releases/download/$tag/install.ps1" -OutFile $script
-gh attestation verify $script `
-  --repo lijianqiao/pi-agent-rust `
-  --signer-workflow lijianqiao/pi-agent-rust/.github/workflows/release.yml `
-  --source-ref "refs/tags/$tag"
-$env:PI_RS_VERSION = $tag
-& $script
+& {
+    $ErrorActionPreference = 'Stop'
+    $tag = 'v0.3.1'
+    $script = Join-Path $env:TEMP ("pi-rs-" + [guid]::NewGuid() + ".ps1")
+    $previous = $env:PI_RS_VERSION
+    try {
+        Invoke-WebRequest "https://github.com/lijianqiao/pi-agent-rust/releases/download/$tag/install.ps1" -OutFile $script -UseBasicParsing
+        gh attestation verify $script `
+          --repo lijianqiao/pi-agent-rust `
+          --signer-workflow lijianqiao/pi-agent-rust/.github/workflows/release.yml `
+          --source-ref "refs/tags/$tag"
+        if ($LASTEXITCODE -ne 0) { throw '安装脚本验源失败，已停止。' }
+        $env:PI_RS_VERSION = $tag
+        & $script
+    } finally {
+        $env:PI_RS_VERSION = $previous
+        Remove-Item -LiteralPath $script -Force -ErrorAction SilentlyContinue
+    }
+}
 ```
 
 - **Linux（x64）/ macOS（Apple Silicon）**：
 
 ```sh
-TAG=v0.3.1
-SCRIPT="$(mktemp)"
-curl -fsSL "https://github.com/lijianqiao/pi-agent-rust/releases/download/$TAG/install.sh" -o "$SCRIPT"
-gh attestation verify "$SCRIPT" \
-  --repo lijianqiao/pi-agent-rust \
-  --signer-workflow lijianqiao/pi-agent-rust/.github/workflows/release.yml \
-  --source-ref "refs/tags/$TAG"
-PI_RS_VERSION="$TAG" sh "$SCRIPT"
-rm -f "$SCRIPT"
+(
+  TAG=v0.3.1
+  SCRIPT="$(mktemp)" || exit 1
+  trap 'rm -f "$SCRIPT"' EXIT
+  curl -fsSL "https://github.com/lijianqiao/pi-agent-rust/releases/download/$TAG/install.sh" -o "$SCRIPT" || exit 1
+  gh attestation verify "$SCRIPT" \
+    --repo lijianqiao/pi-agent-rust \
+    --signer-workflow lijianqiao/pi-agent-rust/.github/workflows/release.yml \
+    --source-ref "refs/tags/$TAG" || exit 1
+  PI_RS_VERSION="$TAG" sh "$SCRIPT"
+)
 ```
 
 安装完成后重新打开终端（或执行脚本提示的 `source` 命令），运行 `pi-rs --version` 验证。
