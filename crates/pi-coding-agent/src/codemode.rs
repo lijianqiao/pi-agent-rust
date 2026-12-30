@@ -210,7 +210,7 @@ async fn run(
                     let opts = RunToolCallOptions {
                         tools:&context.tools, context:&context, assistant_message:&assistant, hooks:&hooks, cancel:token.clone(), on_update:None,
                     };
-                    let execution = run_tool_call(&call, opts);
+                    let execution = crate::tools::bash::STRUCTURED_WINDOW.scope((), run_tool_call(&call, opts));
                     tokio::pin!(execution);
                     let reason = tokio::select! {
                         biased;
@@ -312,6 +312,25 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.to_string().contains("TypeError"));
+    }
+
+    #[tokio::test]
+    async fn batch_21_nested_bash_retains_output_window() {
+        let d = tempfile::tempdir().unwrap();
+        let bash = crate::tools::create_tool("bash", d.path(), &Default::default()).unwrap();
+        let code = "const r=await tools.bash({command:'echo bridge'}); return r.output.trim()";
+        assert_eq!(
+            run(
+                code.into(),
+                vec![bash],
+                hooks(),
+                None,
+                CancellationToken::new()
+            )
+            .await
+            .unwrap(),
+            "bridge"
+        );
     }
 
     #[tokio::test]

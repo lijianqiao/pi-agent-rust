@@ -479,49 +479,11 @@ fn map_finish_reason(reason: &str) -> Option<StopReason> {
 }
 
 fn prompt_block_error(feedback: &Value) -> String {
-    let mut details = vec![format!(
-        "Google prompt blocked: {}",
-        feedback
-            .get("blockReason")
-            .and_then(|b| b.as_str())
-            .unwrap_or("unknown reason")
-    )];
-    if let Some(m) = feedback
-        .get("blockReasonMessage")
-        .and_then(|m| m.as_str())
-        .filter(|s| !s.is_empty())
-    {
-        details.push(m.to_string());
-    }
-    if let Some(ratings) = feedback.get("safetyRatings").and_then(|r| r.as_array()) {
-        let list: Vec<String> = ratings
-            .iter()
-            .filter_map(|r| {
-                let cat = r
-                    .get("category")
-                    .and_then(|c| c.as_str())
-                    .filter(|s| !s.is_empty())?;
-                Some(
-                    match r
-                        .get("probability")
-                        .and_then(|p| p.as_str())
-                        .filter(|s| !s.is_empty())
-                    {
-                        Some(p) => format!("{cat} ({p})"),
-                        None => cat.to_string(),
-                    },
-                )
-            })
-            .collect();
-        if !list.is_empty() {
-            details.push(format!(
-                "Safety rating{}: {}",
-                if list.len() == 1 { "" } else { "s" },
-                list.join(", ")
-            ));
-        }
-    }
-    details.join(". ")
+    let reason = feedback["blockReason"]
+        .as_str()
+        .map(public_reason)
+        .unwrap_or("unknown");
+    format!("Google prompt blocked: {reason}")
 }
 
 struct State<'a> {
@@ -541,8 +503,8 @@ impl State<'_> {
     }
 
     fn handle_chunk(&mut self, w: &mut StreamWriter, chunk: &Value) -> Result<(), String> {
-        if let Some(err) = chunk.get("error") {
-            return Err(json_error_message(chunk).unwrap_or_else(|| err.to_string()));
+        if !chunk["error"].is_null() {
+            return Err(crate::provider::remote_json_error(chunk).into());
         }
         self.chunks += 1;
         if let Some(fb) = chunk
@@ -643,7 +605,7 @@ impl State<'_> {
             .and_then(|c| c.get("finishReason"))
             .and_then(|r| r.as_str())
         {
-            w.partial.raw_stop_reason = Some(reason.to_string());
+            w.partial.raw_stop_reason = Some(public_reason(reason).to_owned());
             self.stop = Some(match map_finish_reason(reason) {
                 Some(StopReason::Stop)
                     if w.partial
@@ -654,7 +616,7 @@ impl State<'_> {
                     Ok(StopReason::ToolUse)
                 }
                 Some(r) => Ok(r),
-                None => Err(format!("Provider stopped with: {reason}")),
+                None => Err(format!("Provider stopped with: {}", public_reason(reason))),
             });
         }
         if let Some(u) = chunk.get("usageMetadata").filter(|u| u.is_object()) {
@@ -700,8 +662,8 @@ pub(super) async fn run(
         if data.is_empty() || data == "[DONE]" {
             return Ok(Flow::Continue);
         }
-        let chunk: Value = serde_json::from_str(data)
-            .map_err(|e| format!("Could not parse Google stream chunk: {e}; data={data}"))?;
+        let chunk: Value =
+            serde_json::from_str(data).map_err(|_| "Could not parse Google stream chunk")?;
         state.handle_chunk(w, &chunk)?;
         Ok(Flow::Continue)
     })
@@ -1146,7 +1108,10 @@ mod tests {
         let server = serve(Canned::sse(body)).await;
         m.base_url = server.base_url.clone();
         let msg = GoogleProvider.stream(&m, &ctx, &opts()).result().await;
-        assert_eq!(msg.error_message.as_deref(), Some("Google prompt blocked: PROHIBITED_CONTENT. Safety rating: HARM_CATEGORY_HARASSMENT (HIGH)"));
+        assert_eq!(
+            msg.error_message.as_deref(),
+            Some("Google prompt blocked: PROHIBITED_CONTENT")
+        );
 
         let body = sse_body(&[(
             "",

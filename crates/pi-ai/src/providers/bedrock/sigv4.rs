@@ -148,11 +148,11 @@ pub fn sign(
     payload: &[u8],
     amz_date: &str,
 ) -> Result<Signed, String> {
-    let parsed = url::Url::parse(url).map_err(|e| format!("Invalid URL {url}: {e}"))?;
+    let parsed = url::Url::parse(url).map_err(|_| "Invalid URL")?;
     let host = match (parsed.host_str(), parsed.port()) {
         (Some(h), Some(p)) => format!("{h}:{p}"),
         (Some(h), None) => h.to_string(),
-        _ => return Err(format!("URL has no host: {url}")),
+        _ => return Err("URL has no host".into()),
     };
     let date = amz_date.get(..8).ok_or("Invalid amz date")?;
 

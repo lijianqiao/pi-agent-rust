@@ -1175,7 +1175,7 @@ fn map_finish_reason(reason: &str) -> Result<StopReason, String> {
         "stop" | "end" => Ok(StopReason::Stop),
         "length" => Ok(StopReason::Length),
         "function_call" | "tool_calls" => Ok(StopReason::ToolUse),
-        other => Err(format!("Provider finish_reason: {other}")),
+        other => Err(format!("Provider finish_reason: {}", public_reason(other))),
     }
 }
 
@@ -1306,9 +1306,8 @@ impl StreamState<'_> {
     }
 
     fn handle_chunk(&mut self, w: &mut StreamWriter, chunk: &Value) -> Result<(), String> {
-        if let Some(err) = chunk.get("error").filter(|e| !e.is_null()) {
-            let msg = json_error_message(&json!({"error": err})).unwrap_or_else(|| err.to_string());
-            return Err(msg);
+        if !chunk["error"].is_null() {
+            return Err(crate::provider::remote_json_error(chunk).into());
         }
         if w.partial.response_id.is_none() {
             if let Some(id) = chunk
@@ -1340,7 +1339,7 @@ impl StreamState<'_> {
             }
         }
         if let Some(reason) = choice.get("finish_reason").and_then(|v| v.as_str()) {
-            w.partial.raw_stop_reason = Some(reason.to_string());
+            w.partial.raw_stop_reason = Some(public_reason(reason).to_owned());
             self.stop = Some(map_finish_reason(reason));
             self.has_finish = true;
         }
@@ -1446,10 +1445,10 @@ async fn run(
         if data == "[DONE]" {
             return Ok(Flow::Stop);
         }
-        let chunk: Value = serde_json::from_str(data)
-            .map_err(|e| format!("Could not parse stream chunk: {e}; data={data}"))?;
+        let chunk: Value =
+            serde_json::from_str(data).map_err(|_| "Could not parse stream chunk")?;
         if ev.event.as_deref() == Some("error") {
-            return Err(json_error_message(&chunk).unwrap_or_else(|| data.to_string()));
+            return Err(crate::provider::remote_json_error(&chunk).into());
         }
         state.handle_chunk(w, &chunk)?;
         Ok(Flow::Continue)
@@ -1962,6 +1961,26 @@ mod tests {
                 );
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_21_stream_errors_do_not_echo_remote_data() {
+        let ctx = normalize_context("", &[], vec![Message::User(UserMessage::new("go"))]);
+        for data in [
+            r#"{"error":{"message":"remote-marker"}}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"remote-marker"}]}"#,
+            "remote-marker",
+        ] {
+            let server = serve(Canned::sse(format!("data: {data}\n\n"))).await;
+            let mut m = model();
+            m.base_url = server.base_url.clone();
+            let msg = OpenAICompletionsProvider
+                .stream(&m, &ctx, &opts())
+                .result()
+                .await;
+            assert_eq!(msg.stop_reason, StopReason::Error);
+            assert!(!msg.error_message.unwrap().contains("remote-marker"));
         }
     }
 

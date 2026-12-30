@@ -112,9 +112,14 @@ static RETRYABLE: Lazy<Regex> = Lazy::new(|| {
     ])
 });
 
+/// 脱敏前复用同一份永久配额错误规则，避免 429 被误判成临时限流。
+pub(crate) fn is_quota_error(error: &str) -> bool {
+    NON_RETRYABLE.is_match(error)
+}
+
 /// Whether an error text describes a transient failure worth retrying.
 pub fn is_retryable_error_text(error: &str) -> bool {
-    !NON_RETRYABLE.is_match(error) && RETRYABLE.is_match(error)
+    !is_quota_error(error) && RETRYABLE.is_match(error)
 }
 
 /// Whether a failed assistant message looks transient. Context overflow is the caller's

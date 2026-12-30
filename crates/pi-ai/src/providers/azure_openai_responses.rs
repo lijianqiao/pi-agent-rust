@@ -65,8 +65,7 @@ pub fn resolve_deployment_name(model: &Model, env: EnvLookup) -> String {
 
 fn normalize_azure_base_url(base: &str) -> Result<String, String> {
     let trimmed = base.trim().trim_end_matches('/');
-    let mut url =
-        url::Url::parse(trimmed).map_err(|_| format!("Invalid Azure OpenAI base URL: {base}"))?;
+    let mut url = url::Url::parse(trimmed).map_err(|_| "Invalid Azure OpenAI base URL")?;
     let host = url.host_str().unwrap_or("").to_ascii_lowercase();
     let is_azure = host.ends_with(".openai.azure.com")
         || host.ends_with(".cognitiveservices.azure.com")

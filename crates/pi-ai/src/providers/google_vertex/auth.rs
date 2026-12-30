@@ -79,14 +79,10 @@ pub async fn access_token() -> Result<String, String> {
     }
     let (token, expires_in) = match &path {
         Some(p) => {
-            let text = std::fs::read_to_string(p).map_err(|e| {
-                format!(
-                    "Could not read Google credentials file {}: {e}",
-                    p.display()
-                )
-            })?;
-            let creds: Value = serde_json::from_str(&text)
-                .map_err(|e| format!("Invalid Google credentials file {}: {e}", p.display()))?;
+            let text =
+                std::fs::read_to_string(p).map_err(|_| "Could not read Google credentials file")?;
+            let creds: Value =
+                serde_json::from_str(&text).map_err(|_| "Invalid Google credentials file")?;
             from_credentials(&creds).await?
         }
         None => from_metadata_server().await?,
@@ -139,9 +135,7 @@ async fn from_credentials(creds: &Value) -> Result<(String, u64), String> {
             ];
             token_request(uri, &form).await
         }
-        Some(other) => Err(format!(
-            "Google credentials of type \"{other}\" are not supported; use `gcloud auth application-default login` or a service account key"
-        )),
+        Some(_) => Err("Google credential type not supported; use `gcloud auth application-default login` or a service account key".into()),
         None => Err("Google credentials file has no \"type\"".into()),
     }
 }
@@ -173,7 +167,7 @@ pub fn service_account_jwt(
     );
     let der = pem_to_der(private_key_pem)?;
     let key = ring::signature::RsaKeyPair::from_pkcs8(&der)
-        .map_err(|e| format!("Invalid service account private key: {e}"))?;
+        .map_err(|_| "Invalid service account private key")?;
     let mut sig = vec![0u8; key.public().modulus_len()];
     key.sign(
         &ring::signature::RSA_PKCS1_SHA256,
@@ -193,7 +187,7 @@ fn pem_to_der(pem: &str) -> Result<Vec<u8>, String> {
         .collect();
     STANDARD
         .decode(b64)
-        .map_err(|e| format!("Invalid service account private key: {e}"))
+        .map_err(|_| "Invalid service account private key".to_string())
 }
 
 async fn token_request(uri: &str, form: &[(&str, &str)]) -> Result<(String, u64), String> {
@@ -206,7 +200,7 @@ async fn token_request(uri: &str, form: &[(&str, &str)]) -> Result<(String, u64)
         .body(body)
         .send()
         .await
-        .map_err(|e| format!("Google token request failed: {e}"))?;
+        .map_err(crate::provider::transport_error)?;
     parse_token_response(resp).await
 }
 
@@ -216,15 +210,26 @@ async fn parse_token_response(resp: reqwest::Response) -> Result<(String, u64), 
         crate::provider::bounded_body(resp, &tokio_util::sync::CancellationToken::new()).await?;
     if !status.is_success() {
         return Err(format!(
-            "Google token request failed ({}): {text}",
+            "Google token request failed (HTTP {})",
             status.as_u16()
         ));
     }
-    let v: Value =
-        serde_json::from_str(&text).map_err(|e| format!("Invalid Google token response: {e}"))?;
+    let v: Value = serde_json::from_str(&text).map_err(|_| "Invalid Google token response")?;
     let token = str_field(&v, "access_token")?.to_string();
     let expires_in = v.get("expires_in").and_then(Value::as_u64).unwrap_or(3600);
     Ok((token, expires_in))
+}
+
+#[tokio::test]
+async fn batch_21_vertex_token_failure_is_safe() {
+    use crate::providers::test_server::{serve, Canned};
+    let server = serve(Canned::json(400, "remote-marker")).await;
+    let error = token_request(&server.base_url, &[]).await.unwrap_err();
+    assert_eq!(error, "Google token request failed (HTTP 400)");
+    let error = token_request("not-a-url?query-marker", &[])
+        .await
+        .unwrap_err();
+    assert!(!error.contains("query-marker"));
 }
 
 async fn from_metadata_server() -> Result<(String, u64), String> {

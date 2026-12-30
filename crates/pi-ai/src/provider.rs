@@ -280,7 +280,7 @@ pub(crate) async fn send_json(
     }
     let fut = req.send();
     let resp = tokio::select! {
-        r = fut => r.map_err(|e| if e.is_timeout(){"Request timed out"}else if e.is_connect(){"Connection failed"}else{"Request failed"})?,
+        r = fut => r.map_err(transport_error)?,
         _ = options.cancel.cancelled() => return Err(ABORTED.into()),
     };
     Ok(resp)
@@ -322,6 +322,27 @@ fn http_diagnostics_exclude_remote_content() {
 }
 
 #[test]
+fn batch_21_http_errors_retain_only_safe_classification() {
+    for (status, body, expected) in [
+        (
+            400,
+            r#"{"error":{"code":"context_length_exceeded","message":"remote-marker"}}"#,
+            "context length exceeded",
+        ),
+        (
+            429,
+            r#"{"error":{"code":"insufficient_quota","message":"remote-marker"}}"#,
+            "insufficient_quota",
+        ),
+        (400, "remote-marker overloaded", "Overloaded"),
+    ] {
+        let msg = format_http_error(status, body);
+        assert!(!msg.contains("remote-marker"));
+        assert!(msg.contains(expected), "{msg}");
+    }
+}
+
+#[test]
 fn service_host_labels() {
     assert!(valid_host_label("us-east5"));
     for invalid in ["", "bad.host", "host#", "abc/", "abc@other", "a:42"] {
@@ -331,31 +352,103 @@ fn service_host_labels() {
 
 pub const ABORTED: &str = "__aborted__";
 
+/// reqwest 错误可能带完整 URL，不能将 Display 文本送到会话。
+pub(crate) fn transport_error(e: reqwest::Error) -> String {
+    if e.is_timeout() {
+        "Request timed out"
+    } else if e.is_connect() {
+        "Connection error"
+    } else if e.is_builder() {
+        "Invalid request"
+    } else {
+        "Network error"
+    }
+    .to_owned()
+}
+
+const GENERIC: &str = "Provider error";
+
+/// 只从远端文本提取分类，永不返回匹配到的原文。
+pub(crate) fn remote_diagnostic(raw: &str) -> &'static str {
+    for code in [
+        "subscription_sharing_usage_limit_exceeded",
+        "subscription_sharing_workplace_individual_usage_limit_exceeded",
+        "subscription_sharing_usage_unavailable",
+        "subscription_sharing_user_unavailable",
+        "schema_enforcement_failed",
+    ] {
+        if raw.contains(code) {
+            return code;
+        }
+    }
+    if crate::retry::is_quota_error(raw) {
+        return "insufficient_quota";
+    }
+    if crate::overflow::is_context_overflow_error(raw) {
+        return "context length exceeded";
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("overloaded") {
+        return "Overloaded";
+    }
+    if lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+    {
+        return "Rate limit reached";
+    }
+    if raw == "api_error" || crate::retry::is_retryable_error_text(raw) {
+        return "server_error";
+    }
+    GENERIC
+}
+
+pub(crate) fn remote_json_error(v: &serde_json::Value) -> &'static str {
+    let error = v.get("error").unwrap_or(v);
+    let error = error.get(0).unwrap_or(error);
+    let error = error.get("error").unwrap_or(error);
+    let code = error.get("code");
+    if code.is_some_and(|v| v == 1308 || v == "1308") {
+        return "insufficient_quota";
+    }
+    let fields = [
+        code.and_then(|v| v.as_str()),
+        error["type"].as_str(),
+        error["message"].as_str(),
+        error.as_str(),
+    ];
+    let mut result = GENERIC;
+    for field in fields.into_iter().flatten() {
+        let diagnostic = remote_diagnostic(field);
+        if diagnostic == "insufficient_quota" {
+            return diagnostic;
+        }
+        if result == GENERIC {
+            result = diagnostic;
+        }
+    }
+    result
+}
+
+pub(crate) fn remote_body_error(body: &str) -> &'static str {
+    match serde_json::from_str(body) {
+        Ok(value) => remote_json_error(&value),
+        Err(_) => remote_diagnostic(body),
+    }
+}
+
 /// 仅转发固定诊断，避免服务端回显的请求参数进入持久化消息。
 pub fn format_http_error(status: u16, body: &str) -> String {
-    let msg = serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| {
-            let e = v.get("error").cloned().unwrap_or(v.clone());
-            let e = if e.is_array() {
-                e.get(0).cloned().unwrap_or(e)
-            } else {
-                e
-            };
-            let e = e.get("error").cloned().unwrap_or(e);
-            e.get("message")
-                .and_then(|m| m.as_str())
-                .map(String::from)
-                .or_else(|| e.as_str().map(String::from))
-        })
-        .unwrap_or_default();
+    let category = remote_body_error(body);
     match status {
         401 | 403 => format!("HTTP {status}: authentication failed"),
-        429 => "HTTP 429: Rate limit reached".into(),
         413 => "HTTP 413: request_too_large".into(),
-        _ if crate::overflow::is_context_overflow_error(&msg) => {
-            format!("HTTP {status}: context length exceeded")
+        429 if category != "insufficient_quota"
+            && !category.starts_with("subscription_sharing_") =>
+        {
+            "HTTP 429: Rate limit reached".into()
         }
+        _ if category != GENERIC => format!("HTTP {status}: {category}"),
         _ => format!("HTTP {status}"),
     }
 }

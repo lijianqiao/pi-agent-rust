@@ -320,7 +320,7 @@ async fn service_account_and_user_credentials_get_bearer_tokens() {
     assert!(msg
         .error_message
         .unwrap()
-        .contains("\"external_account\" are not supported"));
+        .contains("Google credential type not supported"));
     let _ = std::fs::remove_dir_all(dir);
 }
 

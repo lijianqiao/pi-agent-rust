@@ -254,11 +254,10 @@ pub fn build_request(
 
 /// Error text for a failed Codex HTTP response (friendly usage-limit message when applicable).
 pub fn parse_error_response(status: u16, raw: &str) -> String {
-    let mut message = if raw.is_empty() {
-        format!("Request failed with status {status}")
-    } else {
-        raw.to_string()
-    };
+    let message = crate::provider::format_http_error(status, raw);
+    if message.contains("insufficient_quota") || message.contains("subscription_sharing_") {
+        return message;
+    }
     let mut friendly: Option<String> = None;
     if let Ok(v) = serde_json::from_str::<Value>(raw) {
         if let Some(err) = v.get("error").filter(|e| e.is_object()) {
@@ -271,14 +270,19 @@ pub fn parse_error_response(status: u16, raw: &str) -> String {
             let lc = code.to_ascii_lowercase();
             if lc.contains("usage_limit_reached")
                 || lc.contains("usage_not_included")
-                || lc.contains("rate_limit_exceeded")
-                || status == 429
+                || (status == 429 && err.get("resets_at").is_some())
             {
                 let plan = err
                     .get("plan_type")
                     .and_then(|p| p.as_str())
-                    .filter(|p| !p.is_empty())
-                    .map(|p| format!(" ({} plan)", p.to_lowercase()))
+                    .map(str::to_ascii_lowercase)
+                    .filter(|p| {
+                        matches!(
+                            p.as_str(),
+                            "free" | "plus" | "pro" | "team" | "enterprise" | "business" | "edu"
+                        )
+                    })
+                    .map(|p| format!(" ({p} plan)"))
                     .unwrap_or_default();
                 let when = err
                     .get("resets_at")
@@ -295,12 +299,6 @@ pub fn parse_error_response(status: u16, raw: &str) -> String {
                         .to_string(),
                 );
             }
-            let m = s("message");
-            message = if !m.is_empty() {
-                m.to_string()
-            } else {
-                friendly.clone().unwrap_or(message)
-            };
         }
     }
     friendly.unwrap_or(message)
@@ -313,26 +311,14 @@ fn map_codex_event(event: Value) -> Result<Option<(Value, bool)>, String> {
         return Ok(None);
     };
     match ty.as_str() {
-        "error" => {
-            let pick = |k: &str| {
-                event
-                    .get(k)
-                    .and_then(|v| v.as_str())
-                    .or_else(|| event.get("error").and_then(|e| e.get(k)?.as_str()))
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-            };
-            let detail = pick("message")
-                .or_else(|| pick("code"))
-                .unwrap_or_else(|| event.to_string());
-            Err(format!("Codex error: {detail}"))
-        }
-        "response.failed" => Err(event
-            .pointer("/response/error/message")
-            .and_then(|m| m.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Codex response failed")
-            .to_string()),
+        "error" => Err(format!(
+            "Codex error: {}",
+            crate::provider::remote_json_error(&event)
+        )),
+        "response.failed" => Err(format!(
+            "Codex response failed: {}",
+            crate::provider::remote_json_error(&event["response"])
+        )),
         "response.done" | "response.completed" | "response.incomplete" => {
             let mut e = event;
             if let Some(resp) = e.get_mut("response").and_then(|r| r.as_object_mut()) {
@@ -535,7 +521,7 @@ mod ws_transport {
         } else if http_url.starts_with("wss://") || http_url.starts_with("ws://") {
             Ok(http_url.to_string())
         } else {
-            Err(format!("Unsupported WebSocket scheme for URL: {http_url}"))
+            Err("Unsupported WebSocket scheme".into())
         }
     }
 
@@ -555,7 +541,7 @@ mod ws_transport {
         let ws_url = to_ws_url(url)?;
         let mut request = ws_url
             .into_client_request()
-            .map_err(|e| format!("Invalid WebSocket request: {e}"))?;
+            .map_err(|_| "Invalid WebSocket request")?;
         let hdrs = request.headers_mut();
         for (k, v) in headers {
             if k.eq_ignore_ascii_case("accept") || k.eq_ignore_ascii_case("content-type") {
@@ -573,7 +559,7 @@ mod ws_transport {
         let res = tokio::select! {
             biased;
             _=options.cancel.cancelled()=>return Err(ABORTED.into()),
-            r=tokio::time::timeout(t,connect_fut)=>r.map_err(|_|"WebSocket connect timed out".to_owned())?.map_err(|e|format!("WebSocket connect failed: {e}"))?,
+            r=tokio::time::timeout(t,connect_fut)=>r.map_err(|_|"WebSocket connect timed out".to_owned())?.map_err(|_|"WebSocket error: connect failed")?,
         };
         Ok(res.0)
     }
@@ -659,11 +645,11 @@ mod ws_transport {
             };
             let msg = match next_msg {
                 Some(Ok(m)) => m,
-                Some(Err(e)) => {
+                Some(Err(_)) => {
                     return if !emitted_any_event {
                         WsAttempt::FallbackToSse
                     } else {
-                        WsAttempt::Error(format!("WebSocket stream error: {e}"))
+                        WsAttempt::Error("WebSocket error: stream read failed".into())
                     };
                 }
                 None => {
@@ -683,8 +669,8 @@ mod ws_transport {
                     }
                     let event: Value = match serde_json::from_str(trimmed) {
                         Ok(v) => v,
-                        Err(e) => {
-                            return WsAttempt::Error(format!("Invalid Codex WS JSON: {e}"));
+                        Err(_) => {
+                            return WsAttempt::Error("Invalid Codex WS JSON".into());
                         }
                     };
                     match map_codex_event(event) {
@@ -735,7 +721,7 @@ mod ws_transport {
             }
         }
 
-        match state.finish(w, "Codex WebSocket stream ended without a stop reason") {
+        match state.finish("Codex WebSocket stream ended without a stop reason") {
             Ok(reason) => {
                 // 仅在完整成功结束时更新增量状态并归还连接池。
                 conn.incremental = completed_response
@@ -780,7 +766,7 @@ async fn run_sse(
         rb = rb.timeout(t);
     }
     let resp = tokio::select! {
-        r = rb.send() => r.map_err(|e| format!("Request failed: {e}"))?,
+        r = rb.send() => r.map_err(crate::provider::transport_error)?,
         _ = options.cancel.cancelled() => return Err(ABORTED.into()),
     };
     if !resp.status().is_success() {
@@ -795,8 +781,7 @@ async fn run_sse(
         if data.is_empty() || data == "[DONE]" {
             return Ok(Flow::Continue);
         }
-        let event: Value =
-            serde_json::from_str(data).map_err(|e| format!("Invalid Codex SSE JSON: {e}"))?;
+        let event: Value = serde_json::from_str(data).map_err(|_| "Invalid Codex SSE JSON")?;
         match map_codex_event(event)? {
             None => Ok(Flow::Continue),
             Some((e, terminal)) => {
@@ -806,7 +791,7 @@ async fn run_sse(
         }
     };
     drive_sse(resp, &options.cancel, &mut on_event).await?;
-    state.finish(w, "Codex stream ended without a stop reason")
+    state.finish("Codex stream ended without a stop reason")
 }
 
 async fn run(
@@ -1038,13 +1023,10 @@ pub(crate) mod tests {
         );
         assert_eq!(
             parse_error_response(400, r#"{"error":{"message":"bad input","type":"invalid"}}"#),
-            "bad input"
+            "HTTP 400"
         );
-        assert_eq!(parse_error_response(502, "upstream down"), "upstream down");
-        assert_eq!(
-            parse_error_response(500, ""),
-            "Request failed with status 500"
-        );
+        assert_eq!(parse_error_response(502, "upstream down"), "HTTP 502");
+        assert_eq!(parse_error_response(500, ""), "HTTP 500");
     }
 
     #[tokio::test]
@@ -1107,7 +1089,10 @@ pub(crate) mod tests {
             .stream(&model(&server.base_url), &ctx, &opts())
             .result()
             .await;
-        assert_eq!(msg.error_message.as_deref(), Some("Codex error: Too long"));
+        assert_eq!(
+            msg.error_message.as_deref(),
+            Some("Codex error: context length exceeded")
+        );
 
         let body = sse_body(&[(
             "response.failed",
@@ -1118,7 +1103,10 @@ pub(crate) mod tests {
             .stream(&model(&server.base_url), &ctx, &opts())
             .result()
             .await;
-        assert_eq!(msg.error_message.as_deref(), Some("Codex response failed"));
+        assert_eq!(
+            msg.error_message.as_deref(),
+            Some("Codex response failed: Provider error")
+        );
 
         let server = serve(Canned::json(
             429,

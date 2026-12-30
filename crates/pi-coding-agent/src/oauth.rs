@@ -400,7 +400,9 @@ pub async fn login(
     })
     .await
     .context("OAuth login timed out")??;
-    storage.set(provider, cred)
+    let storage = storage.clone();
+    let provider = provider.to_owned();
+    tokio::task::spawn_blocking(move || storage.set(&provider, cred)).await?
 }
 
 pub async fn refresh_if_needed(storage: &AuthStorage, provider: &str) -> Result<()> {

@@ -748,20 +748,15 @@ pub fn build_request(
     })
 }
 
-fn map_stop_reason(reason: &str, details: Option<&Value>) -> Result<StopReason, String> {
+fn map_stop_reason(reason: &str) -> Result<StopReason, String> {
     match reason {
         "end_turn" | "pause_turn" | "stop_sequence" => Ok(StopReason::Stop),
         "max_tokens" => Ok(StopReason::Length),
         "tool_use" => Ok(StopReason::ToolUse),
-        "refusal" => Err(details
-            .and_then(|d| d.get("explanation"))
-            .and_then(|e| e.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("The model refused to complete the request")
-            .to_string()),
+        "refusal" => Err("The model refused to complete the request".into()),
         SCHEMA_FAILURE => Err(constrained::SCHEMA_ERROR.into()),
         "sensitive" => Err("Provider stopped with: sensitive".into()),
-        other => Err(format!("Unhandled stop reason: {other}")),
+        other => Err(format!("Unhandled stop reason: {}", public_reason(other))),
     }
 }
 
@@ -964,11 +959,8 @@ impl StreamState<'_> {
             }
             "message_delta" => {
                 if let Some(reason) = event.pointer("/delta/stop_reason").and_then(|v| v.as_str()) {
-                    w.partial.raw_stop_reason = Some(reason.to_string());
-                    self.stop = Some(map_stop_reason(
-                        reason,
-                        event.pointer("/delta/stop_details"),
-                    ));
+                    w.partial.raw_stop_reason = Some(public_reason(reason).to_owned());
+                    self.stop = Some(map_stop_reason(reason));
                 }
                 if let Some(u) = event.get("usage").filter(|u| u.is_object()) {
                     self.update_usage(w, u, false);
@@ -1053,7 +1045,7 @@ async fn run(
         }
         let name = ev.event.as_deref().unwrap_or("");
         if name == "error" {
-            return Err(ev.data);
+            return Err(crate::provider::remote_body_error(&ev.data).into());
         }
         if !matches!(
             name,
@@ -1066,12 +1058,8 @@ async fn run(
         ) {
             return Ok(Flow::Continue);
         }
-        let event: Value = serde_json::from_str(&ev.data).map_err(|e| {
-            format!(
-                "Could not parse Anthropic SSE event {name}: {e}; data={}",
-                ev.data
-            )
-        })?;
+        let event: Value =
+            serde_json::from_str(&ev.data).map_err(|_| "Could not parse Anthropic SSE event")?;
         state.handle(w, &event)?;
         Ok(Flow::Continue)
     })
@@ -1708,7 +1696,10 @@ mod tests {
         m.base_url = server.base_url.clone();
         let msg = AnthropicProvider.stream(&m, &ctx, &opts()).result().await;
         assert_eq!(msg.stop_reason, StopReason::Error);
-        assert_eq!(msg.error_message.as_deref(), Some("Nope"));
+        assert_eq!(
+            msg.error_message.as_deref(),
+            Some("The model refused to complete the request")
+        );
     }
 
     #[tokio::test]

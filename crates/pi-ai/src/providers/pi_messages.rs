@@ -56,29 +56,6 @@ pub fn build_payload(model: &Model, context: &Context, options: &StreamOptions) 
     json!({"model": model.id, "context": context, "options": opts})
 }
 
-/// `"<status> <reason>: <message> (<code>)"`, as in the original.
-fn format_response_error(status: reqwest::StatusCode, body: &str) -> String {
-    let error = serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|v| v.get("error").filter(|e| e.is_object()).cloned());
-    let message = error
-        .as_ref()
-        .and_then(|e| e.get("message"))
-        .and_then(Value::as_str)
-        .unwrap_or(body);
-    let code = error
-        .as_ref()
-        .and_then(|e| e.get("code"))
-        .and_then(Value::as_str)
-        .map(|c| format!(" ({c})"))
-        .unwrap_or_default();
-    format!(
-        "{} {}: {message}{code}",
-        status.as_u16(),
-        status.canonical_reason().unwrap_or("")
-    )
-}
-
 fn index_of(event: &Value) -> Option<Result<usize, ()>> {
     let v = event.get("contentIndex")?;
     Some(v.as_u64().map(|n| n as usize).ok_or(()))
@@ -99,10 +76,7 @@ fn apply(
             w.open_index()
         };
         if index.ok() != expected || expected.is_none() {
-            return Err(format!(
-                "Invalid contentIndex {} in pi-messages {ty} event",
-                event["contentIndex"]
-            ));
+            return Err("Invalid contentIndex in pi-messages event".into());
         }
     }
     let s = |k: &str| {
@@ -153,9 +127,7 @@ fn apply(
         "toolcall_end" => {
             let tc: ToolCall =
                 serde_json::from_value(event.get("toolCall").cloned().unwrap_or(Value::Null))
-                    .map_err(|e| {
-                        format!("Invalid toolCall in pi-messages toolcall_end event: {e}")
-                    })?;
+                    .map_err(|_| "Invalid toolCall in pi-messages toolcall_end event")?;
             let json = tc.arguments.to_string();
             w.with_open_toolcall(|open| *open = tc);
             // The final arguments win over the streamed ones.
@@ -192,7 +164,7 @@ fn apply(
             return Ok(Some(Err(if reason == StopReason::Aborted {
                 ABORTED.into()
             } else {
-                msg
+                crate::provider::remote_diagnostic(&msg).to_string()
             })));
         }
         // Unknown event types are ignored, like the TS converter's fall-through.
@@ -229,13 +201,13 @@ async fn run(
         req = req.timeout(t);
     }
     let resp = tokio::select! {
-        r = req.send() => r.map_err(|e| format!("Request failed: {e}"))?,
+        r = req.send() => r.map_err(crate::provider::transport_error)?,
         _ = options.cancel.cancelled() => return Err(ABORTED.into()),
     };
     if !resp.status().is_success() {
         let status = resp.status();
         let text = crate::provider::bounded_body(resp, &options.cancel).await?;
-        return Err(format_response_error(status, &text));
+        return Err(crate::provider::format_http_error(status.as_u16(), &text));
     }
     let mut outcome = None;
     drive_sse(resp, &options.cancel, &mut |ev: crate::sse::SseEvent| {
@@ -243,8 +215,8 @@ async fn run(
         if data.is_empty() || data == "[DONE]" {
             return Ok(Flow::Continue);
         }
-        let event: Value = serde_json::from_str(data)
-            .map_err(|e| format!("Could not parse pi-messages event: {e}"))?;
+        let event: Value =
+            serde_json::from_str(data).map_err(|_| "Could not parse pi-messages event")?;
         if event.is_null() {
             return Ok(Flow::Continue);
         }
@@ -399,7 +371,7 @@ mod tests {
                 .await;
         assert_eq!(
             msg.error_message.as_deref(),
-            Some("429 Too Many Requests: slow down (rate_limited)")
+            Some("HTTP 429: Rate limit reached")
         );
 
         let body = sse_body(&[(
@@ -411,7 +383,7 @@ mod tests {
             collect(PiMessagesProvider::new().stream(&model(&server.base_url), &ctx(), &opts))
                 .await;
         assert_eq!(msg.stop_reason, StopReason::Error);
-        assert_eq!(msg.error_message.as_deref(), Some("upstream failed"));
+        assert_eq!(msg.error_message.as_deref(), Some("Provider error"));
 
         let body = sse_body(&[(
             "",
@@ -423,7 +395,7 @@ mod tests {
                 .await;
         assert_eq!(
             msg.error_message.as_deref(),
-            Some("Invalid contentIndex 5 in pi-messages text_delta event")
+            Some("Invalid contentIndex in pi-messages event")
         );
 
         let server = serve(Canned::sse(sse_body(&[("", json!({"type": "start"}))]))).await;

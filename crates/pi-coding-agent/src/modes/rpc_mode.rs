@@ -18,6 +18,37 @@ use std::io::Write;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
+#[tokio::test]
+async fn batch_21_rpc_model_does_not_expose_headers() {
+    use crate::auth_storage::AuthStorage;
+    use crate::model_registry::ModelRegistry;
+    use crate::settings::{SettingsManager, SharedSettings};
+    let dir = tempfile::tempdir().unwrap();
+    let mut o = SessionOptions::new(
+        dir.path().to_owned(),
+        dir.path().join("agent"),
+        Arc::new(SharedSettings::new(SettingsManager::in_memory(json!({})))),
+        ModelRegistry::new(Arc::new(AuthStorage::in_memory(Default::default())), None),
+    );
+    let mut model = pi_ai::providers::faux::FauxProvider::model();
+    model.headers = Some(std::collections::HashMap::from([(
+        "x-test".into(),
+        "rpc-private-marker".into(),
+    )]));
+    o.model = Some(model.clone());
+    o.no_context_files = true;
+    o.no_skills = true;
+    let rt = RpcRuntime::new(o.template(), AgentSession::new(o).unwrap(), |_| (0, 0));
+    let resp = handle_command(&rt, &json!({"type":"get_state"}), rt.session())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp["data"]["model"]["id"], model.id);
+    assert!(resp["data"]["model"].get("headers").is_none());
+    assert!(!resp.to_string().contains("rpc-private-marker"));
+    assert_eq!(rt.session().model().unwrap().headers, model.headers);
+}
+
 /// Write one JSON line to stdout.
 fn output(v: &Value) {
     let mut out = std::io::stdout().lock();
@@ -130,6 +161,14 @@ fn str_field<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
 }
 
 /// Handle one command. `None` when the response is sent later (prompt).
+fn sanitize_model_for_rpc(model: &pi_ai::Model) -> Value {
+    let mut value = serde_json::to_value(model).unwrap_or_default();
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("headers");
+    }
+    value
+}
+
 async fn handle_command(
     rt: &Arc<RpcRuntime>,
     cmd: &Value,
@@ -197,7 +236,7 @@ async fn handle_command(
                 state["saveError"] = json!(e);
             }
             if let Some(m) = s.model() {
-                state["model"] = serde_json::to_value(m).unwrap_or_default();
+                state["model"] = sanitize_model_for_rpc(&m);
             }
             if let Some(f) = s.session_file() {
                 state["sessionFile"] = json!(f);
@@ -220,15 +259,17 @@ async fn handle_command(
                 return Ok(Some(error(&id, ty, &format!("Model not found: {p}/{m}"))));
             };
             s.set_model(model.clone())?;
-            ok(Some(serde_json::to_value(model).unwrap_or_default()))
+            ok(Some(sanitize_model_for_rpc(&model)))
         }
         "cycle_model" => match s.cycle_model()? {
             None => ok(Some(Value::Null)),
             Some((model, level)) => ok(Some(json!({
-                "model": model, "thinkingLevel": level.as_str(), "isScoped": false
+                "model": sanitize_model_for_rpc(&model), "thinkingLevel": level.as_str(), "isScoped": false
             }))),
         },
-        "get_available_models" => ok(Some(json!({ "models": s.available_models() }))),
+        "get_available_models" => ok(Some(
+            json!({ "models": s.available_models().iter().map(sanitize_model_for_rpc).collect::<Vec<_>>() }),
+        )),
         "set_thinking_level" => {
             let level = str_field(cmd, "level")
                 .and_then(ThinkingLevel::parse)

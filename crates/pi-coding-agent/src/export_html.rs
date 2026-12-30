@@ -134,7 +134,22 @@ pub fn generate_html(session_data: &Value, theme: &Theme) -> String {
     vars.push(format!("--exportCardBg: {card};"));
     vars.push(format!("--exportInfoBg: {info};"));
 
-    let data = base64::engine::general_purpose::STANDARD.encode(session_data.to_string());
+    let mut projected = std::borrow::Cow::Borrowed(session_data);
+    if session_data["entries"].as_array().is_some_and(|rows| {
+        rows.iter().any(|row| {
+            row["message"]["toolName"] == "bash"
+                && row["message"]["details"]["structuredContent"]
+                    .get("output")
+                    .is_some()
+        })
+    }) {
+        if let Some(entries) = projected.to_mut()["entries"].as_array_mut() {
+            for entry in entries {
+                crate::session_manager::strip_bash_window(entry);
+            }
+        }
+    }
+    let data = base64::engine::general_purpose::STANDARD.encode(projected.to_string());
     // `replacen(.., 1)` inserts text literally (the JS contains `$$` sequences).
     let css = TEMPLATE_CSS
         .replacen("{{THEME_VARS}}", &vars.join("\n      "), 1)
@@ -209,9 +224,37 @@ pub(crate) fn export_jsonl(source: &Path, output: &Path) -> std::io::Result<()> 
     if !source.metadata()?.is_file() {
         return Err(std::io::Error::other("会话来源必须是普通文件"));
     }
-    let mut file = std::fs::File::open(source)?;
+    use std::io::{BufRead, Read, Write};
+    let mut file = std::io::BufReader::new(std::fs::File::open(source)?);
     write_export(source, output, |tmp| {
-        std::io::copy(&mut file, tmp).map(|_| ())
+        let mut line = Vec::new();
+        let limit = crate::input_limits::INPUT_BYTES;
+        loop {
+            line.clear();
+            if file
+                .by_ref()
+                .take(limit as u64 + 1)
+                .read_until(b'\n', &mut line)?
+                == 0
+            {
+                break;
+            }
+            if line.len() > limit {
+                return Err(std::io::Error::other("会话记录超过 32 MiB"));
+            }
+            if !line.iter().all(u8::is_ascii_whitespace) {
+                let mut row = serde_json::from_slice(&line)?;
+                if crate::session_manager::strip_bash_window(&mut row) {
+                    serde_json::to_writer(&mut *tmp, &row)?;
+                    if line.ends_with(b"\n") {
+                        tmp.write_all(b"\n")?;
+                    }
+                    continue;
+                }
+            }
+            tmp.write_all(&line)?;
+        }
+        Ok(())
     })
 }
 
@@ -308,6 +351,28 @@ mod tests {
         assert_eq!(l[1], "#f0f0f0");
         assert_eq!(derive_export_colors("bogus")[0], "rgb(24, 24, 30)");
         assert_eq!(parse_color("rgb(1, 2, 3)"), Some((1.0, 2.0, 3.0)));
+    }
+
+    #[test]
+    fn batch_21_export_strips_legacy_bash_windows() {
+        let mut data = json!({"entries":[{"type":"message","message":{"role":"toolResult","toolName":"bash","details":{"structuredContent":{"output":"extra-window","exit_code":0}}}}]});
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("old.jsonl");
+        let dst = dir.path().join("out.jsonl");
+        std::fs::write(&src, data["entries"][0].to_string()).unwrap();
+        let html = generate_html(&data, &Theme::dark());
+        data["entries"][0]["message"]["details"]["structuredContent"]
+            .as_object_mut()
+            .unwrap()
+            .remove("output");
+        assert!(html.contains(&base64::engine::general_purpose::STANDARD.encode(data.to_string())));
+        export_jsonl(&src, &dst).unwrap();
+        assert!(!std::fs::read_to_string(dst)
+            .unwrap()
+            .contains("extra-window"));
+        assert!(std::fs::read_to_string(src)
+            .unwrap()
+            .contains("extra-window"));
     }
 
     #[test]

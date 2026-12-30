@@ -559,11 +559,11 @@ fn map_status(
         None | Some("completed") | Some("in_progress") | Some("queued") => Ok(StopReason::Stop),
         Some("incomplete") => match incomplete_reason {
             Some("max_output_tokens") => Ok(StopReason::Length),
-            Some(r) => Err(Some(format!("Response incomplete: {r}"))),
+            Some(r) => Err(Some(format!("Response incomplete: {}", public_reason(r)))),
             None => Err(Some("Response incomplete without a provider reason".into())),
         },
         Some("failed") | Some("cancelled") => Err(None),
-        Some(other) => Err(Some(format!("Unhandled stop reason: {other}"))),
+        Some(_) => Err(Some("Unhandled stop reason".into())),
     }
 }
 
@@ -933,7 +933,8 @@ impl StreamState<'_> {
         let incomplete = response
             .pointer("/incomplete_details/reason")
             .and_then(|r| r.as_str());
-        w.partial.raw_stop_reason = match (status, incomplete) {
+        w.partial.raw_stop_reason = match (status.map(public_reason), incomplete.map(public_reason))
+        {
             (Some(s), Some(r)) => Some(format!("{s}.{r}")),
             (Some(s), None) => Some(s.to_string()),
             _ => None,
@@ -1005,45 +1006,11 @@ impl StreamState<'_> {
                 let response = event.get("response").cloned().unwrap_or(Value::Null);
                 self.finalize(w, &response);
             }
-            "error" => {
-                let code = event
-                    .get("code")
-                    .map(|c| {
-                        c.as_str()
-                            .map(String::from)
-                            .unwrap_or_else(|| c.to_string())
-                    })
-                    .unwrap_or_default();
-                let message = event.get("message").and_then(|m| m.as_str()).unwrap_or("");
-                return Err(format!("Error Code {code}: {message}"));
-            }
+            "error" => return Err(crate::provider::remote_json_error(event).into()),
             "response.failed" => {
                 self.terminal = true;
-                let r = event.get("response").cloned().unwrap_or(Value::Null);
-                if let Some(s) = r.get("status").and_then(|s| s.as_str()) {
-                    w.partial.raw_stop_reason = Some(s.to_string());
-                }
-                let msg = if let Some(e) = r.get("error").filter(|e| e.is_object()) {
-                    format!(
-                        "{}: {}",
-                        e.get("code")
-                            .and_then(|c| c.as_str())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("unknown"),
-                        e.get("message")
-                            .and_then(|c| c.as_str())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("no message")
-                    )
-                } else if let Some(reason) = r
-                    .pointer("/incomplete_details/reason")
-                    .and_then(|v| v.as_str())
-                {
-                    format!("incomplete: {reason}")
-                } else {
-                    "Unknown error (no error details in response)".to_string()
-                };
-                return Err(msg);
+                w.partial.raw_stop_reason = Some("failed".into());
+                return Err(crate::provider::remote_json_error(&event["response"]).into());
             }
             _ => {}
         }
@@ -1093,13 +1060,13 @@ pub(super) async fn run_responses_sse(
         if data.is_empty() || data == "[DONE]" {
             return Ok(Flow::Continue);
         }
-        let event: Value = serde_json::from_str(data)
-            .map_err(|e| format!("Could not parse Responses event: {e}; data={data}"))?;
+        let event: Value =
+            serde_json::from_str(data).map_err(|_| "Could not parse Responses event")?;
         state.handle(w, &event)?;
         Ok(Flow::Continue)
     })
     .await?;
-    state.finish(w, missing_stop)
+    state.finish(missing_stop)
 }
 
 impl<'a> StreamState<'a> {
@@ -1115,11 +1082,7 @@ impl<'a> StreamState<'a> {
         }
     }
 
-    pub(super) fn finish(
-        mut self,
-        w: &StreamWriter,
-        missing_stop: &str,
-    ) -> Result<StopReason, String> {
+    pub(super) fn finish(mut self, missing_stop: &str) -> Result<StopReason, String> {
         if !self.terminal {
             return Err("OpenAI Responses stream ended before a terminal response event".into());
         }
@@ -1128,17 +1091,8 @@ impl<'a> StreamState<'a> {
             Some(Err(msg)) => return Err(msg.unwrap_or_else(|| "An unknown error occurred".into())),
             Some(Ok(r)) => r,
         };
-        if reason == StopReason::ToolUse {
-            let mut unfinished: Vec<usize> = self.unfinished_tool_calls.iter().copied().collect();
-            unfinished.sort();
-            if let Some(idx) = unfinished.first() {
-                if let Some(Content::ToolCall(tc)) = w.partial.content.get(*idx) {
-                    return Err(format!(
-                        "OpenAI Responses stream completed with an unfinished tool call: {} ({})",
-                        tc.name, tc.id
-                    ));
-                }
-            }
+        if reason == StopReason::ToolUse && !self.unfinished_tool_calls.is_empty() {
+            return Err("OpenAI Responses stream completed with an unfinished tool call".into());
         }
         Ok(reason)
     }
@@ -1641,10 +1595,7 @@ mod tests {
             .result()
             .await;
         assert_eq!(msg.stop_reason, StopReason::Error);
-        assert_eq!(
-            msg.error_message.as_deref(),
-            Some("server_error: The server had an error")
-        );
+        assert_eq!(msg.error_message.as_deref(), Some("server_error"));
 
         let body = sse_body(&[(
             "response.created",

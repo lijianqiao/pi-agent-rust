@@ -19,7 +19,6 @@ use std::collections::HashMap;
 pub const MISTRAL_CONVERSATIONS_API: &str = "mistral-conversations";
 const DEFAULT_BASE_URL: &str = "https://api.mistral.ai";
 const MISTRAL_TOOL_CALL_ID_LENGTH: usize = 9;
-const MAX_MISTRAL_ERROR_BODY_CHARS: usize = 4000;
 
 /// Mistral tool call ids are exactly 9 alphanumeric characters.
 fn derive_tool_call_id(id: &str, attempt: usize) -> String {
@@ -72,15 +71,6 @@ impl IdNormalizer {
             attempt += 1;
         }
     }
-}
-
-fn truncate_error_text(text: &str, max: usize) -> String {
-    let count = text.chars().count();
-    if count <= max {
-        return text.to_string();
-    }
-    let head: String = text.chars().take(max).collect();
-    format!("{head}... [truncated {} chars]", count - max)
 }
 
 fn tool_result_text(text: &str, has_images: bool, supports_images: bool, is_error: bool) -> String {
@@ -341,7 +331,7 @@ fn map_finish_reason(reason: &str) -> Result<StopReason, String> {
         "stop" => Ok(StopReason::Stop),
         "length" | "model_length" => Ok(StopReason::Length),
         "tool_calls" => Ok(StopReason::ToolUse),
-        other => Err(format!("Provider stopped with: {other}")),
+        other => Err(format!("Provider stopped with: {}", public_reason(other))),
     }
 }
 
@@ -408,7 +398,7 @@ impl State<'_> {
             return Ok(());
         };
         if let Some(reason) = choice.get("finish_reason").and_then(|r| r.as_str()) {
-            w.partial.raw_stop_reason = Some(reason.to_string());
+            w.partial.raw_stop_reason = Some(public_reason(reason).to_owned());
             self.stop = Some(map_finish_reason(reason));
         }
         let delta = choice.get("delta").cloned().unwrap_or(Value::Null);
@@ -529,27 +519,13 @@ async fn run(
         rb = rb.timeout(t);
     }
     let resp = tokio::select! {
-        r = rb.send() => r.map_err(|e| format!("Request failed: {e}"))?,
+        r = rb.send() => r.map_err(crate::provider::transport_error)?,
         _ = options.cancel.cancelled() => return Err(ABORTED.into()),
     };
     if !resp.status().is_success() {
         let status = resp.status().as_u16();
-        let reason = resp.status().canonical_reason().unwrap_or("").to_string();
         let text = crate::provider::bounded_body(resp, &options.cancel).await?;
-        let text = text.trim();
-        return Err(if text.is_empty() {
-            let m = if reason.is_empty() {
-                format!("Request failed with status {status}")
-            } else {
-                reason
-            };
-            format!("Mistral API error ({status}): {m}")
-        } else {
-            format!(
-                "Mistral API error ({status}): {}",
-                truncate_error_text(text, MAX_MISTRAL_ERROR_BODY_CHARS)
-            )
-        });
+        return Err(crate::provider::format_http_error(status, &text));
     }
     w.start();
     let mut state = State {
@@ -565,7 +541,11 @@ async fn run(
         if data == "[DONE]" {
             return Ok(Flow::Stop);
         }
-        let chunk: Value = serde_json::from_str(data).map_err(|e| e.to_string())?;
+        let chunk: Value =
+            serde_json::from_str(data).map_err(|_| "Invalid Mistral streaming event")?;
+        if ev.event.as_deref() == Some("error") || !chunk["error"].is_null() {
+            return Err(crate::provider::remote_json_error(&chunk).into());
+        }
         if !chunk.is_object() || !chunk.get("choices").is_some_and(|c| c.is_array()) {
             return Err("Invalid Mistral streaming event".into());
         }
@@ -640,6 +620,26 @@ mod tests {
         StreamOptions {
             api_key: Some("mk".into()),
             ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_21_mistral_http_and_sse_omit_response_body() {
+        let ctx = normalize_context("", &[], vec![Message::User(UserMessage::new("go"))]);
+        for response in [
+            Canned::json(502, "remote-marker"),
+            Canned::sse(sse_body(&[(
+                "error",
+                json!({"error":{"message":"remote-marker"}}),
+            )])),
+        ] {
+            let server = serve(response).await;
+            let msg = MistralProvider
+                .stream(&model(&server.base_url), &ctx, &opts())
+                .result()
+                .await;
+            assert_eq!(msg.stop_reason, StopReason::Error);
+            assert!(!msg.error_message.unwrap().contains("remote-marker"));
         }
     }
 
@@ -866,7 +866,7 @@ mod tests {
             .await;
         assert_eq!(
             msg.error_message.as_deref(),
-            Some(r#"Mistral API error (401): {"message":"Unauthorized"}"#)
+            Some("HTTP 401: authentication failed")
         );
 
         let body = sse_body(&[(

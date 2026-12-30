@@ -78,7 +78,7 @@ pub enum StorageError {
 impl std::fmt::Display for StorageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Busy => "auth.json 已被锁定，请稍后重试",
+            Self::Busy => "auth.json 已被锁定，请重试；若持续锁定，请确认所有主机上的写入进程均已退出，再将 auth.json.lock 目录改名备查",
             Self::Invalid => "auth.json 格式或凭据无效",
             Self::Permission => "没有读取 auth.json 的权限",
             Self::Io => "无法读取 auth.json",
@@ -113,25 +113,134 @@ pub(crate) struct RefreshGuard {
 
 const STALE: Duration = Duration::from_secs(30);
 
-struct DirLock(PathBuf);
+#[derive(Serialize, Deserialize)]
+struct LockOwner {
+    host: String,
+    pid: u32,
+    created: u64,
+}
+
+fn local_host() -> Option<String> {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        // SAFETY: buf 可写，长度与传给 gethostname 的缓冲区长度一致。
+        if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0)?;
+        std::str::from_utf8(&buf[..end])
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::var("COMPUTERNAME").ok().filter(|s| !s.is_empty())
+    }
+}
+
+fn lock_path(real: &Path) -> PathBuf {
+    let mut name = real.as_os_str().to_owned();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+struct DirLock {
+    dir: PathBuf,
+    owner: Option<std::fs::File>,
+}
+
+impl DirLock {
+    fn create(dir: PathBuf) -> anyhow::Result<Self> {
+        use std::io::Write;
+        let mut guard = Self { dir, owner: None };
+        // 元数据完整且租约生效后才发布。空目录和旧版锁绝不自动抢占。
+        let mut temp = tempfile::NamedTempFile::new_in(&guard.dir)?;
+        let owner = LockOwner {
+            host: local_host().unwrap_or_default(),
+            pid: std::process::id(),
+            created: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_secs(),
+        };
+        serde_json::to_writer(&mut temp, &owner)?;
+        temp.flush()?;
+        temp.as_file()
+            .try_lock_shared()
+            .map_err(std::io::Error::from)?;
+        guard.owner = Some(temp.persist_noclobber(guard.dir.join("owner.json"))?);
+        Ok(guard)
+    }
+}
+
 impl Drop for DirLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir(&self.0);
+        if let Some(file) = self.owner.take() {
+            let _ = std::fs::remove_file(self.dir.join("owner.json"));
+            drop(file);
+        }
+        let _ = std::fs::remove_dir(&self.dir);
     }
+}
+
+// 不靠目录年龄或可复用的 PID 判断。仅回收本机、租约已释放且目录项身份不变的锁。
+fn recover_abandoned_lock(dir: &Path) -> bool {
+    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    let path = dir.join("owner.json");
+    if !path
+        .symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= 4096)
+    {
+        return false;
+    }
+    let Ok(mut file) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+    else {
+        return false;
+    };
+    if file.try_lock().is_err() {
+        return false;
+    }
+    let Ok(data) = crate::input_limits::read_bytes(&mut file, 4096) else {
+        return false;
+    };
+    let Ok(owner) = serde_json::from_slice::<LockOwner>(&data) else {
+        return false;
+    };
+    if local_host().as_ref() != Some(&owner.host) || owner.pid == 0 || owner.created == 0 {
+        return false;
+    }
+    let Ok(identity) = same_file::Handle::from_file(file) else {
+        return false;
+    };
+    if !same_file::Handle::from_path(&path).is_ok_and(|current| identity == current) {
+        return false;
+    }
+    if std::fs::remove_file(&path).is_err() {
+        return false;
+    }
+    drop(identity);
+    std::fs::remove_dir(dir).is_ok()
 }
 
 fn acquire_lock(path: &Path) -> anyhow::Result<DirLock> {
     let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let lock = PathBuf::from(format!("{}.lock", real.display()));
+    let lock = lock_path(&real);
     let deadline = std::time::Instant::now() + STALE;
     loop {
         match std::fs::create_dir(&lock) {
-            Ok(()) => return Ok(DirLock(lock)),
+            Ok(()) => return DirLock::create(lock),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                // A lock older than the stale window belongs to a dead process.
-                // 旧策略只按时间判断；无法确认所有者时不能抢锁。
                 if std::time::Instant::now() > deadline {
-                    anyhow::bail!("Lock file is already being held");
+                    return Err(StorageError::Busy.into());
+                }
+                if recover_abandoned_lock(&lock) {
+                    continue;
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -217,9 +326,9 @@ impl AuthStorage {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => path.clone(),
                     Err(e) => return Err(e.into()),
                 };
-                let lock = PathBuf::from(format!("{}.lock", real.display()));
+                let lock = lock_path(&real);
                 // 写方以同目录原子替换发布，多个读者无需互斥。
-                if lock.try_exists()? {
+                if lock.try_exists()? && !recover_abandoned_lock(&lock) {
                     return Err(StorageError::Busy);
                 }
                 match std::fs::read_to_string(path) {
@@ -539,6 +648,30 @@ if ($env:PI_INIT -eq '1') {
         assert!(!before.is_empty());
         store.set("test", Credential::api_key("rotated")).unwrap();
         assert_eq!(acl(false), before);
+    }
+
+    #[test]
+    fn batch_21_auth_locks_have_owner_and_do_not_steal_active_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("auth.json");
+        let storage = AuthStorage::create(Some(path.clone()));
+        let lock = acquire_lock(&path).unwrap();
+        let owner_path = d.path().join("auth.json.lock/owner.json");
+        let owner: Value = serde_json::from_slice(&std::fs::read(&owner_path).unwrap()).unwrap();
+        assert_eq!(owner["pid"], std::process::id());
+        assert!(owner["host"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(owner["created"].is_u64());
+        assert!(matches!(storage.snapshot(), Err(StorageError::Busy)));
+        drop(lock);
+        assert!(!owner_path.exists());
+        // 模拟退出后留下的目录和未持锁元信息。
+        std::fs::create_dir(owner_path.parent().unwrap()).unwrap();
+        std::fs::write(&owner_path, owner.to_string()).unwrap();
+        assert!(storage.snapshot().is_ok());
+        assert!(!owner_path.exists());
+        std::fs::create_dir(owner_path.parent().unwrap()).unwrap();
+        assert!(matches!(storage.snapshot(), Err(StorageError::Busy)));
+        assert!(StorageError::Busy.to_string().contains("auth.json.lock"));
     }
 
     #[test]

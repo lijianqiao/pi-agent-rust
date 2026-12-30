@@ -355,6 +355,27 @@ fn validate_links(rows: &[Value]) -> Result<(), String> {
     Ok(())
 }
 
+fn strip_bash_output(details: &mut Value) -> bool {
+    details
+        .get_mut("structuredContent")
+        .and_then(Value::as_object_mut)
+        .and_then(|fields| fields.remove("output"))
+        .is_some()
+}
+
+/// 旧会话可能含有额外的 Bash 窗口。仅在投影和重新写出时去除，不修写源文件。
+pub(crate) fn strip_bash_window(entry: &mut Value) -> bool {
+    if entry["type"] != "message" {
+        return false;
+    }
+    let Some(msg) = entry.get_mut("message") else {
+        return false;
+    };
+    msg["role"] == "toolResult"
+        && msg["toolName"] == "bash"
+        && msg.get_mut("details").is_some_and(strip_bash_output)
+}
+
 fn read_rows(path: &Path) -> Result<(Vec<Value>, usize, bool), String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     if file.metadata().map_err(|e| e.to_string())?.len() == 0 {
@@ -389,7 +410,10 @@ fn read_rows(path: &Path) -> Result<(Vec<Value>, usize, bool), String> {
             continue;
         }
         match serde_json::from_slice::<Value>(&line) {
-            Ok(v) => entries.push(v),
+            Ok(mut v) => {
+                strip_bash_window(&mut v);
+                entries.push(v);
+            }
             Err(_) => skipped += 1,
         }
     }
@@ -1663,7 +1687,14 @@ impl SessionManager {
     }
 
     /// Append a message (LLM, custom or bash execution). Summaries have their own methods.
-    pub fn append_message(&mut self, message: AgentMessage) -> Result<String, String> {
+    pub fn append_message(&mut self, mut message: AgentMessage) -> Result<String, String> {
+        if let AgentMessage::ToolResult(t) = &mut message {
+            if t.tool_name == "bash" {
+                if let Some(details) = &mut t.details {
+                    strip_bash_output(details);
+                }
+            }
+        }
         self.append_entry(EntryKind::Message { message })
     }
 
@@ -2260,6 +2291,22 @@ mod tests {
             );
             assert_eq!(std::fs::read_to_string(&file).unwrap(), data);
         }
+    }
+
+    #[test]
+    fn batch_21_session_drops_only_bash_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = SessionManager::create(".", Some(dir.path()), Default::default()).unwrap();
+        sm.append_message(AgentMessage::user("go")).unwrap();
+        for tool in ["bash", "other"] {
+            let msg = serde_json::json!({"role":"toolResult","toolCallId":"t","toolName":tool,"content":[],"details":{"structuredContent":{"output":format!("{tool}-window"),"exit_code":1,"full_output_path":"out"}}});
+            sm.append_message(serde_json::from_value(msg).unwrap())
+                .unwrap();
+        }
+        let raw = std::fs::read_to_string(sm.session_file().unwrap()).unwrap();
+        assert!(!raw.contains("bash-window"));
+        assert!(raw.contains("other-window"));
+        assert_eq!(raw.matches("full_output_path").count(), 2);
     }
 
     #[test]

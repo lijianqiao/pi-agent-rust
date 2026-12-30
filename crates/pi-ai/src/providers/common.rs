@@ -622,7 +622,8 @@ where
         };
         match next {
             None => return Ok(()),
-            Some(Err(e)) => return Err(format!("Stream read failed: {e}")),
+            Some(Err(e)) if e == "SSE 行或事件超出输入预算" => return Err(e),
+            Some(Err(_)) => return Err("upstream_stream_read_error".into()),
             Some(Ok(ev)) => {
                 if let Flow::Stop = on_event(ev)? {
                     return Ok(());
@@ -656,14 +657,55 @@ pub fn finish(
     }
 }
 
-/// Error message from a JSON error object (`{"error": {...}}` or `{"message": ...}`).
+/// 只返回公开诊断，保留原有无 message 时返回 None 的接口。
 pub fn json_error_message(v: &Value) -> Option<String> {
     let e = v.get("error").unwrap_or(v);
-    if let Some(s) = e.as_str() {
-        return Some(s.to_string());
+    e.as_str().or_else(|| e["message"].as_str())?;
+    Some(crate::provider::remote_json_error(v).to_owned())
+}
+
+/// 停止原因也会写进 JSONL，仅保留已知的协议枚举值。
+pub(super) fn public_reason(reason: &str) -> &str {
+    match reason {
+        "stop"
+        | "end"
+        | "length"
+        | "function_call"
+        | "tool_calls"
+        | "error"
+        | "content_filter"
+        | "stop_sequence"
+        | "end_turn"
+        | "pause_turn"
+        | "tool_use"
+        | "max_tokens"
+        | "refusal"
+        | "schema_enforcement_failed"
+        | "sensitive"
+        | "model_length"
+        | "model_context_window_exceeded"
+        | "completed"
+        | "in_progress"
+        | "queued"
+        | "incomplete"
+        | "max_output_tokens"
+        | "failed"
+        | "cancelled"
+        | "requires_action"
+        | "STOP"
+        | "MAX_TOKENS"
+        | "CONTINUATION"
+        | "SAFETY"
+        | "RECITATION"
+        | "PROHIBITED_CONTENT"
+        | "BLOCKLIST"
+        | "SPII"
+        | "MALFORMED_FUNCTION_CALL"
+        | "guardrail_intervened"
+        | "content_filtered"
+        | "malformed_response" => reason,
+        _ => "unknown",
     }
-    let msg = e.get("message").and_then(|m| m.as_str())?;
-    Some(msg.to_string())
 }
 
 #[cfg(test)]

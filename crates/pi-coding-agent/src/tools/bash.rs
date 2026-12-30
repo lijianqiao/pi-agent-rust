@@ -21,6 +21,11 @@ pub const BASH_UPDATE_THROTTLE_MS: u64 = 100;
 const MAX_TIMEOUT_MS: f64 = 2_147_483_647.0;
 const STRUCTURED_OUTPUT_MAX_BYTES: usize = 1024 * 1024;
 
+tokio::task_local! {
+    // 仅在 Codemode 桥接调用的 future 内可读，不接受模型参数开启。
+    pub(crate) static STRUCTURED_WINDOW: ();
+}
+
 pub const BASH_SNIPPET: &str = "Execute bash commands (ls, grep, find, etc.)";
 pub const BASH_GUIDELINES: &[&str] =
     &["You can inspect PI_* environment variables for current model and session details."];
@@ -529,12 +534,19 @@ impl AgentTool for BashTool {
                     ));
                 };
                 let wall = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
-                let (full, full_truncated) = tokio::task::spawn_blocking(move || {
-                    output.read_full_output(STRUCTURED_OUTPUT_MAX_BYTES)
-                })
-                .await?;
-                let mut structured = json!({ "output": full, "truncated": full_truncated, "exit_code": code, "wall_time_seconds": wall });
-                if full_truncated {
+                let mut structured = json!({ "exit_code": code, "wall_time_seconds": wall });
+                let truncated = if STRUCTURED_WINDOW.try_with(|_| ()).is_ok() {
+                    let (full, truncated) = tokio::task::spawn_blocking(move || {
+                        output.read_full_output(STRUCTURED_OUTPUT_MAX_BYTES)
+                    })
+                    .await?;
+                    structured["output"] = Value::String(full);
+                    truncated
+                } else {
+                    snapshot.truncation.truncated
+                };
+                structured["truncated"] = json!(truncated);
+                if truncated {
                     match &snapshot.full_output_file {
                         Some(OutputFileResult::Saved(p)) => {
                             structured["full_output_path"] = json!(p.to_string_lossy())
@@ -705,6 +717,24 @@ mod tests {
             e.to_string(),
             "Invalid timeout: must be a finite number of seconds"
         );
+    }
+
+    #[tokio::test]
+    async fn batch_21_direct_bash_omits_extra_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = BashTool::new(dir.path(), Default::default())
+            .execute(
+                "direct",
+                json!({"command":"echo visible"}),
+                CancellationToken::new(),
+                noop(),
+            )
+            .await
+            .unwrap();
+        assert!(text(&r).contains("visible"));
+        let structured = &r.details["structuredContent"];
+        assert_eq!(structured["exit_code"], 0);
+        assert!(structured.get("output").is_none());
     }
 
     #[tokio::test]

@@ -764,26 +764,16 @@ fn prefix_for(exception: &str) -> String {
         "serviceUnavailableException" | "ServiceUnavailableException" => {
             "Service unavailable".into()
         }
-        other => {
-            let mut c = other.chars();
-            c.next()
-                .map(|f| f.to_uppercase().chain(c).collect())
-                .unwrap_or_default()
-        }
+        _ => "Bedrock error".into(),
     }
 }
 
-/// `<prefix>: <message>` (the retry logic matches the prefixes), with the data-retention hint.
 fn format_error(exception: Option<&str>, message: &str) -> String {
-    let hint = if message.to_lowercase().contains("data retention mode") {
-        format!(" See {DATA_RETENTION_DOCS_URL} for supported data retention modes.")
-    } else {
-        String::new()
-    };
-    match exception {
-        Some(e) => format!("{}: {message}{hint}", prefix_for(e)),
-        None => format!("{message}{hint}"),
+    let prefix = prefix_for(exception.unwrap_or_default());
+    if message.to_ascii_lowercase().contains("data retention mode") {
+        return format!("{prefix}: data retention mode. See {DATA_RETENTION_DOCS_URL} for supported data retention modes.");
     }
+    format!("{prefix}: {}", crate::provider::remote_diagnostic(message))
 }
 
 fn map_stop_reason(reason: &str) -> Result<StopReason, String> {
@@ -793,7 +783,7 @@ fn map_stop_reason(reason: &str) -> Result<StopReason, String> {
         "tool_use" => Ok(StopReason::ToolUse),
         SCHEMA_FAILURE => Err(constrained::SCHEMA_ERROR.into()),
         "" => Err("An unknown error occurred".into()),
-        other => Err(format!("Provider stopped with: {other}")),
+        other => Err(format!("Provider stopped with: {}", public_reason(other))),
     }
 }
 
@@ -904,7 +894,7 @@ impl State<'_> {
                         }
                         let bytes =
                             base64::Engine::decode(&base64::engine::general_purpose::STANDARD, rd)
-                                .map_err(|e| format!("Invalid redacted reasoning: {e}"))?;
+                                .map_err(|_| "Invalid redacted reasoning")?;
                         self.redacted.extend(bytes);
                     }
                 }
@@ -916,7 +906,7 @@ impl State<'_> {
             }
             "messageStop" => {
                 let reason = p["stopReason"].as_str().unwrap_or("");
-                w.partial.raw_stop_reason = Some(reason.to_owned());
+                w.partial.raw_stop_reason = Some(public_reason(reason).to_owned());
                 self.stop = Some(map_stop_reason(reason));
             }
             "metadata" => {
@@ -1019,7 +1009,7 @@ async fn send(
         req = req.timeout(t);
     }
     let resp = tokio::select! {
-        r = req.send() => r.map_err(|e| format!("Request failed: {e}"))?,
+        r = req.send() => r.map_err(crate::provider::transport_error)?,
         _ = options.cancel.cancelled() => return Err(ABORTED.into()),
     };
     Ok(resp)
@@ -1068,7 +1058,11 @@ async fn run(
                 continue;
             }
         }
-        return Err(format_error(error_type, &message));
+        return Err(if error_type.is_some() {
+            format_error(error_type, &message)
+        } else {
+            crate::provider::format_http_error(status, &message)
+        });
     };
     let mut state = State {
         model,
@@ -1085,14 +1079,13 @@ async fn run(
             c = body.next() => c,
         };
         let Some(chunk) = chunk else { break };
-        let chunk = chunk.map_err(|e| format!("Stream read failed: {e}"))?;
+        let chunk = chunk.map_err(|_| "upstream_stream_read_error")?;
         decoder.push(&chunk);
         while let Some(msg) = decoder.next_message()? {
             let payload: Value = if msg.payload.is_empty() {
                 json!({})
             } else {
-                serde_json::from_slice(&msg.payload)
-                    .map_err(|e| format!("Invalid Bedrock event: {e}"))?
+                serde_json::from_slice(&msg.payload).map_err(|_| "Invalid Bedrock event")?
             };
             match msg.header(":message-type") {
                 Some("exception") | Some("error") => {

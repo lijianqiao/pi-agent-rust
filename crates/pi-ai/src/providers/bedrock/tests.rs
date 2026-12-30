@@ -258,7 +258,7 @@ async fn exceptions_and_http_errors_keep_the_retryable_prefixes() {
     assert_eq!(msg.stop_reason, StopReason::Error);
     assert_eq!(
         msg.error_message.as_deref(),
-        Some("Throttling error: Too many requests")
+        Some("Throttling error: Rate limit reached")
     );
 
     let server = serve_fn(|_| {

@@ -295,8 +295,7 @@ pub fn classify_error(
     let error = parse_error_body(body);
     let message = |hint: Option<String>| {
         [
-            Some(status.to_string()),
-            Some(error.message.clone()).filter(|m| !m.is_empty()),
+            Some(crate::provider::format_http_error(status, &error.message)),
             hint,
         ]
         .into_iter()
@@ -313,7 +312,7 @@ pub fn classify_error(
         });
         let wait = retry_after
             .and_then(|r| r.trim().parse::<f64>().ok())
-            .filter(|w| *w >= 0.0);
+            .filter(|w| w.is_finite() && *w >= 0.0);
         let allowance_message = ALLOWANCE.is_match(&error.message);
         let sanitized = SANITIZED.captures(&error.message);
         let upgrade_only = error.message.contains("Please upgrade your tier")
@@ -474,12 +473,7 @@ impl Converter<'_> {
                 }
                 self.status = Some(interaction["status"].as_str().unwrap_or("").to_string());
             }
-            "error" => {
-                return Err(ev["error"]["message"]
-                    .as_str()
-                    .unwrap_or("Google stream error")
-                    .to_string());
-            }
+            "error" => return Err(crate::provider::remote_json_error(ev).into()),
             _ => {}
         }
         Ok(())
@@ -522,7 +516,7 @@ async fn run(
         req = req.timeout(t);
     }
     let resp = tokio::select! {
-        r = req.send() => r.map_err(|e| format!("Request failed: {e}"))?,
+        r = req.send() => r.map_err(crate::provider::transport_error)?,
         _ = options.cancel.cancelled() => return Err(ABORTED.into()),
     };
     if !resp.status().is_success() {
@@ -551,8 +545,8 @@ async fn run(
         if ev.data.is_empty() || ev.data == "[DONE]" {
             return Ok(Flow::Continue);
         }
-        let v: Value = serde_json::from_str(&ev.data)
-            .map_err(|e| format!("Could not parse Google stream event: {e}"))?;
+        let v: Value =
+            serde_json::from_str(&ev.data).map_err(|_| "Could not parse Google stream event")?;
         conv.handle(w, &v)?;
         Ok(if conv.status.is_some() {
             Flow::Stop
@@ -565,12 +559,15 @@ async fn run(
     let Some(status) = conv.status else {
         return Err("Google stream ended before interaction.completed".into());
     };
-    w.partial.raw_stop_reason = Some(status.clone());
+    w.partial.raw_stop_reason = Some(public_reason(&status).to_owned());
     match status.as_str() {
         "completed" => Ok(StopReason::Stop),
         "requires_action" => Ok(StopReason::ToolUse),
         "incomplete" => Ok(StopReason::Length),
-        other => Err(format!("Interaction ended with status {other}")),
+        other => Err(format!(
+            "Interaction ended with status {}",
+            public_reason(other)
+        )),
     }
 }
 
@@ -752,7 +749,7 @@ mod tests {
         let body = r#"{"error":{"message":"You have reached your monthly allowance."}}"#;
         assert_eq!(
             classify_error(429, Some("90000"), body, "m"),
-            "429 You have reached your monthly allowance. Resets in 1d 1h. Learn more: https://ai.dev/connect"
+            "HTTP 429: insufficient_quota Resets in 1d 1h. Learn more: https://ai.dev/connect"
         );
         let body = r#"{"error":{"message":"Quota exceeded","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"PerMinute","quotaValue":"0"}]}]}}"#;
         assert!(classify_error(429, None, body, "gemini-x").ends_with(
@@ -760,17 +757,17 @@ mod tests {
         ));
         assert_eq!(
             classify_error(429, Some("5"), r#"{"error":{"message":"slow"}}"#, "m"),
-            "429 slow"
+            "HTTP 429: Rate limit reached"
         );
         assert_eq!(
             classify_error(401, None, r#"[{"error":{"message":"bad token"}}]"#, "m"),
-            "401 bad token Run /login to sign in again."
+            "HTTP 401: authentication failed Run /login to sign in again."
         );
         assert!(
             classify_error(403, None, "data: {\"error\":{\"message\":\"nope\"}}", "m")
                 .contains("eligible Google AI Ultra plan")
         );
-        assert_eq!(classify_error(500, None, "oops", "m"), "500 oops");
+        assert_eq!(classify_error(500, None, "oops", "m"), "HTTP 500");
     }
 
     #[tokio::test]
