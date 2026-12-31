@@ -42,7 +42,7 @@ irm https://github.com/lijianqiao/pi-agent-rust/releases/latest/download/install
 curl -fsSL https://github.com/lijianqiao/pi-agent-rust/releases/latest/download/install.sh | sh
 ```
 
-如需指定版本，可在执行前设置环境变量 `PI_RS_VERSION=v0.3.2`。安装完成后运行 `pi-rs --version` 验证（若其他终端尚未识别，重新打开终端或按提示 `source` 配置文件即可）。
+如需指定版本，可在执行前设置环境变量 `PI_RS_VERSION=v0.3.3`。安装完成后运行 `pi-rs --version` 验证（若其他终端尚未识别，重新打开终端或按提示 `source` 配置文件即可）。
 
 如果手动下载了 `.zip` / `.tar.gz` 压缩包，请核对 `SHA256SUMS.txt` 后将解压出的 `pi-rs` 放入已在 `PATH` 中的目录（如 Linux/macOS 的 `~/.local/bin`），或在 Windows「系统属性 → 环境变量 → 用户变量 → Path」中添加所在目录即可。
 
@@ -56,7 +56,7 @@ curl -fsSL https://github.com/lijianqiao/pi-agent-rust/releases/latest/download/
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $tag = 'v0.3.2'
+    $tag = 'v0.3.3'
     $script = Join-Path $env:TEMP ("pi-rs-" + [guid]::NewGuid() + ".ps1")
     $previousVer = $env:PI_RS_VERSION
     $previousVerify = $env:PI_RS_VERIFY_PROVENANCE
@@ -82,7 +82,7 @@ curl -fsSL https://github.com/lijianqiao/pi-agent-rust/releases/latest/download/
 
 ```sh
 (
-  TAG=v0.3.2
+  TAG=v0.3.3
   SCRIPT="$(mktemp)" || exit 1
   trap 'rm -f "$SCRIPT"' EXIT
   curl -fsSL "https://github.com/lijianqiao/pi-agent-rust/releases/download/$TAG/install.sh" -o "$SCRIPT" || exit 1
@@ -101,7 +101,7 @@ curl -fsSL https://github.com/lijianqiao/pi-agent-rust/releases/latest/download/
 - **从 `v0.3.1` 起**：`pi-rs self-update` 使用内置 Rust 原生 Sigstore 校验随包证明 `SHA256SUMS.txt.sigstore.json`（基于内嵌 Sigstore Public Good 信任根），日常更新公开版本**不再需要安装 `gh`、登录 GitHub 账号或配置 token**。（匿名访问若触发 GitHub 限流，请稍后重试；`/share` 等其他功能对 `gh` 的依赖保持不变。）
 - **从 `v0.2.1` / `v0.3.0` 升至 `v0.3.1+`**：
   - **未安装 `gh`（最简单）**：直接重跑一次上方的一行安装命令即可原地覆盖升级到最新版本，升级完成后后续日常更新直接走 `pi-rs self-update`（全程免 `gh` 且自带 Sigstore 强验源）。
-  - **本机已装新版 `gh`**：也可直接运行 `pi-rs self-update --tag v0.3.2`（或从已验证源码构建）。
+  - **本机已装新版 `gh`**：也可直接运行 `pi-rs self-update --tag v0.3.3`（或从已验证源码构建）。
 - **显式指定 `v0.3.1` 之前的历史标签**：早于 `v0.3.1` 的发行版不含 `SHA256SUMS.txt.sigstore.json`，仅当显式指定历史标签（如 `pi-rs self-update --tag v0.3.0 --force`）时才回退到独立 `gh attestation verify`。`v0.3.1` 及之后版本若缺少或证明无效，绝不回退 `gh` 或降级为仅校验 SHA-256。
 
 ### 从源码构建

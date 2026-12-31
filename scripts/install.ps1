@@ -37,6 +37,37 @@ function Throw-GhError {
     throw $DefaultMsg
 }
 
+function Test-TransientFileLock {
+    param($Exception)
+    $cur = $Exception
+    while ($cur) {
+        if ($cur -is [UnauthorizedAccessException]) { return $true }
+        if ($cur -is [IO.IOException]) {
+            $code = $cur.HResult -band 0xFFFF
+            if ($code -eq 5 -or $code -eq 32 -or $code -eq 33 -or $code -eq 1175 -or $code -eq 1176 -or $code -eq 1177) {
+                return $true
+            }
+        }
+        $cur = $cur.InnerException
+    }
+    return $false
+}
+
+function Invoke-FileOpWithRetry {
+    param([scriptblock]$Action, [string]$BusyMessage)
+    $delays = @(50, 100, 150, 200, 250, 300, 400, 500, 500, 500)
+    for ($attempt = 0; ; $attempt++) {
+        try {
+            & $Action
+            return
+        } catch {
+            if (!(Test-TransientFileLock $_.Exception)) { throw }
+            if ($attempt -ge $delays.Length) { throw $BusyMessage }
+            [Threading.Thread]::Sleep($delays[$attempt])
+        }
+    }
+}
+
 $gh = $null
 if ($VerifyProvenance) {
     $ghCmd = Get-Command gh.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -135,14 +166,13 @@ try {
 
     Expand-Archive -LiteralPath $Zip -DestinationPath (Join-Path $TmpDir 'extract')
     $Source = Join-Path $TmpDir "extract\pi-rs-$Tag-$Target\pi-rs.exe"
-    [IO.Directory]::CreateDirectory($InstallDir) | Out-Null
-    $Dest = Join-Path $InstallDir 'pi-rs.exe'
-    $Stage = Join-Path $InstallDir ('.pi-rs-' + [Guid]::NewGuid().ToString('N') + '.exe')
-    [IO.File]::Copy($Source, $Stage, $false)
-    $Version = (& $Stage --version).Trim()
+    $Version = (& $Source --version).Trim()
     if ($LASTEXITCODE -ne 0 -or $Version -cne $Tag.Substring(1)) { throw 'Candidate version or platform mismatch.' }
 
-    if (Test-Path -LiteralPath $Dest) {
+    [IO.Directory]::CreateDirectory($InstallDir) | Out-Null
+    $Dest = Join-Path $InstallDir 'pi-rs.exe'
+    $HasDest = Test-Path -LiteralPath $Dest
+    if ($HasDest) {
         $Item = Get-Item -LiteralPath $Dest -Force
         if ($Item.PSIsContainer -or ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Refusing to replace a link or directory.' }
         $Old = (& $Dest --version).Trim()
@@ -153,9 +183,15 @@ try {
             Write-Warning "Possible downgrade: $Old -> $Version"
             if ($env:PI_RS_ALLOW_DOWNGRADE -ne '1') { throw 'Set PI_RS_ALLOW_DOWNGRADE=1 to confirm.' }
         }
-        [IO.File]::Replace($Stage, $Dest, [System.Management.Automation.Language.NullString]::Value)
+    }
+
+    $Stage = Join-Path $InstallDir ('.pi-rs-' + [Guid]::NewGuid().ToString('N') + '.exe')
+    $BusyMsg = "Failed to install $Dest because the file is currently in use (for example by a running pi-rs process or antivirus scanner). Close running pi-rs instances and retry."
+    Invoke-FileOpWithRetry -BusyMessage $BusyMsg -Action { [IO.File]::Copy($Source, $Stage, $true) }
+    if ($HasDest) {
+        Invoke-FileOpWithRetry -BusyMessage $BusyMsg -Action { [IO.File]::Replace($Stage, $Dest, [System.Management.Automation.Language.NullString]::Value) }
     } else {
-        [IO.File]::Move($Stage, $Dest)
+        Invoke-FileOpWithRetry -BusyMessage $BusyMsg -Action { [IO.File]::Move($Stage, $Dest) }
     }
     $Stage = $null
     Write-Host "Installed $Version at $Dest"

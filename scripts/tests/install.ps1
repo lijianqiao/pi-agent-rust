@@ -180,7 +180,47 @@ public class Fixture {
     if (!$warnings.Contains("程序已安装至 $dest，仅 PATH 更新失败") -or !$warnings.Contains('SetEnvironmentVariable') -or !$warnings.Contains('Current shell resolves')) { throw "Missing partial success: $warnings" }
     if ((& $dest --version) -ne '0.3.1') { throw 'PATH failure lost installed binary' }
 
-    # 5) Tampered archive rejected while preserving previous install.
+    # 5) Windows transient file lock on target is retried and succeeds; persistent lock fails cleanly without leaving staging files.
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Threading;
+public static class InstallerLockHelper {
+    public static FileStream Hold(string path, int releaseAfterMs) {
+        var fs = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (releaseAfterMs > 0) {
+            var t = new Thread(() => { Thread.Sleep(releaseAfterMs); try { fs.Dispose(); } catch {} });
+            t.IsBackground = true;
+            t.Start();
+        }
+        return fs;
+    }
+}
+'@
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $transientLock = [InstallerLockHelper]::Hold($dest, 1200)
+    try {
+        & $installer
+    } finally {
+        $transientLock.Dispose()
+    }
+    $sw.Stop()
+    if ($sw.ElapsedMilliseconds -lt 1100) { throw "Transient lock did not overlap Replace (elapsed=$($sw.ElapsedMilliseconds)ms)" }
+    if ((& $dest --version) -ne '0.3.1') { throw 'Transient lock retry did not install 0.3.1' }
+    if (@(Get-ChildItem -LiteralPath $env:PI_RS_INSTALL_DIR -Force -Filter '.pi-rs-*.exe').Count -ne 0) { throw 'Leftover staging file after transient lock retry' }
+
+    $persistentLock = [InstallerLockHelper]::Hold($dest, 0)
+    try {
+        try { & $installer; throw 'Expected busy-file error' } catch {
+            if ($_ -notmatch 'currently in use') { throw "Unexpected busy-file error: $_" }
+        }
+    } finally {
+        $persistentLock.Dispose()
+    }
+    if ((& $dest --version) -ne '0.3.1') { throw 'Persistent lock failure did not preserve installed binary' }
+    if (@(Get-ChildItem -LiteralPath $env:PI_RS_INSTALL_DIR -Force -Filter '.pi-rs-*.exe').Count -ne 0) { throw 'Leftover staging file after persistent lock failure' }
+
+    # 6) Tampered archive rejected while preserving previous install.
     [IO.File]::AppendAllText($zip, 'tampered')
     try { & $installer; throw 'Expected digest error' } catch { if ($_ -notmatch 'Archive checksum mismatch') { throw } }
     if ((& $dest --version) -ne '0.3.1') { throw 'Previous install not preserved' }
