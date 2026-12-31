@@ -49,7 +49,7 @@ irm https://github.com/lijianqiao/pi-agent-rust/releases/latest/download/install
 curl -fsSL https://github.com/lijianqiao/pi-agent-rust/releases/latest/download/install.sh | sh
 ```
 
-To install a specific version, set `PI_RS_VERSION=v0.3.1` before running the command. After installation, run `pi-rs --version` (open a new terminal or `source` your shell profile if another shell does not see it yet).
+To install a specific version, set `PI_RS_VERSION=v0.3.2` before running the command. After installation, run `pi-rs --version` (open a new terminal or `source` your shell profile if another shell does not see it yet).
 
 If you downloaded a `.zip` or `.tar.gz` archive manually instead, verify its SHA-256 against `SHA256SUMS.txt`, put `pi-rs` in any folder already on `PATH` (for example `~/.local/bin` on Linux/macOS), or add that folder to your User `Path` in Windows Environment Variables.
 
@@ -63,7 +63,7 @@ The default one-line installer relies on GitHub HTTPS and `SHA256SUMS.txt`. If y
 ```powershell
 & {
     $ErrorActionPreference = 'Stop'
-    $tag = 'v0.3.1'
+    $tag = 'v0.3.2'
     $script = Join-Path $env:TEMP ("pi-rs-" + [guid]::NewGuid() + ".ps1")
     $previousVer = $env:PI_RS_VERSION
     $previousVerify = $env:PI_RS_VERIFY_PROVENANCE
@@ -89,7 +89,7 @@ The default one-line installer relies on GitHub HTTPS and `SHA256SUMS.txt`. If y
 
 ```sh
 (
-  TAG=v0.3.1
+  TAG=v0.3.2
   SCRIPT="$(mktemp)" || exit 1
   trap 'rm -f "$SCRIPT"' EXIT
   curl -fsSL "https://github.com/lijianqiao/pi-agent-rust/releases/download/$TAG/install.sh" -o "$SCRIPT" || exit 1
@@ -106,9 +106,9 @@ The default one-line installer relies on GitHub HTTPS and `SHA256SUMS.txt`. If y
 #### Self-updating and migrating from `v0.2.1` / `v0.3.0`
 
 - **Starting with `v0.3.1`**: `pi-rs self-update` verifies each public release's attached `SHA256SUMS.txt.sigstore.json` natively in Rust against the embedded Sigstore public-good trust root — **no GitHub CLI (`gh`), GitHub account, or token is required** for day-to-day public updates. (If anonymous GitHub requests hit rate limits, wait and retry. Other features such as `/share` that depend on `gh` are unchanged.)
-- **Upgrading from `v0.2.1` or `v0.3.0` to `v0.3.1`**:
-  - **Without `gh` (easiest)**: simply re-run the one-line install command above once to upgrade in place to `v0.3.1`; after that, future `pi-rs self-update` runs verify Sigstore provenance natively without `gh`.
-  - **With a recent `gh` already installed**: you can also run `pi-rs self-update --tag v0.3.1` directly (or build `v0.3.1` from verified source).
+- **Upgrading from `v0.2.1` or `v0.3.0` to `v0.3.1+`**:
+  - **Without `gh` (easiest)**: simply re-run the one-line install command above once to upgrade in place to the latest release; after that, future `pi-rs self-update` runs verify Sigstore provenance natively without `gh`.
+  - **With a recent `gh` already installed**: you can also run `pi-rs self-update --tag v0.3.2` directly (or build from verified source).
 - **Explicit historical tags before `v0.3.1`**: releases older than `v0.3.1` do not ship `SHA256SUMS.txt.sigstore.json`; requesting one explicitly (`pi-rs self-update --tag v0.3.0 --force`) falls back to independent `gh attestation verify`. Releases `v0.3.1+` never fall back to `gh` or hash-only verification.
 
 ### Build from source
