@@ -1,9 +1,11 @@
 #!/bin/sh
-# 只运行已通过发布证明验证的脚本，详见 README。兼容 POSIX sh。
+# pi-rs Linux / macOS 一键安装脚本（兼容 POSIX sh）。
+# 默认使用 HTTPS + SHA256SUMS.txt 校验，不依赖 GitHub CLI（gh）；
+# 设置 PI_RS_VERIFY_PROVENANCE=1 时额外要求通过独立 `gh attestation verify` 验源。
 set -eu
-export GH_HOST=github.com GH_PROMPT_DISABLED=1
 repo=lijianqiao/pi-agent-rust
 dir=${PI_RS_INSTALL_DIR:-$HOME/.local/bin}
+verify_provenance=${PI_RS_VERIFY_PROVENANCE:-0}
 fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 classify_gh_fail() {
     default_msg=$1
@@ -24,44 +26,68 @@ case "$os:$(uname -m)" in
     Darwin:arm64|Darwin:aarch64) target=aarch64-apple-darwin ;;
     *) fail 'Unsupported target. Build from source instead.' ;;
 esac
-command -v gh >/dev/null 2>&1 || fail 'GitHub CLI (gh) is not installed (note: Git and GitHub CLI are different tools). Install GitHub CLI first or build from verified source (see README).'
-gh_help=$(gh attestation verify --help 2>&1) || fail 'Installed GitHub CLI (gh) does not support attestation verification. Upgrade GitHub CLI and retry.'
-case "$gh_help" in
-    *--signer-workflow*--source-ref*|*--source-ref*--signer-workflow*) ;;
-    *) fail 'Installed GitHub CLI (gh) is too old (missing --signer-workflow / --source-ref). Upgrade GitHub CLI and retry.' ;;
-esac
+command -v curl >/dev/null 2>&1 || fail 'curl is required to download pi-rs.'
+if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+    fail 'sha256sum or shasum is required to verify downloads.'
+fi
+if [ "$verify_provenance" = 1 ]; then
+    command -v gh >/dev/null 2>&1 || fail 'PI_RS_VERIFY_PROVENANCE=1 requires GitHub CLI (gh). Note: Git and GitHub CLI are different tools. Install GitHub CLI first or unset PI_RS_VERIFY_PROVENANCE.'
+    gh_help=$(GH_HOST=github.com GH_PROMPT_DISABLED=1 gh attestation verify --help 2>&1) || fail 'Installed GitHub CLI (gh) does not support attestation verification. Upgrade GitHub CLI and retry.'
+    case "$gh_help" in
+        *--signer-workflow*--source-ref*|*--source-ref*--signer-workflow*) ;;
+        *) fail 'Installed GitHub CLI (gh) is too old (missing --signer-workflow / --source-ref). Upgrade GitHub CLI and retry.' ;;
+    esac
+fi
+
+tag=${PI_RS_VERSION:-}
+if [ -z "$tag" ]; then
+    api_body=$(curl -fsSL -H 'User-Agent: pi-rs-installer' "https://api.github.com/repos/$repo/releases/latest" 2>/dev/null || true)
+    if [ -n "$api_body" ]; then
+        tag=$(printf '%s\n' "$api_body" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    fi
+    if [ -z "$tag" ]; then
+        final_url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' -H 'User-Agent: pi-rs-installer' "https://github.com/$repo/releases/latest" 2>/dev/null || true)
+        case "$final_url" in
+            */releases/tag/*)
+                tag=${final_url##*/releases/tag/}
+                tag=${tag%%[?#]*}
+                ;;
+        esac
+    fi
+    [ -n "$tag" ] || fail 'Cannot resolve latest release tag from GitHub.'
+fi
+tag=v${tag#v}
+case "$tag" in *[!0-9A-Za-z.+-]*) fail 'Invalid release tag' ;; esac
+printf '%s\n' "$tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$' || fail 'Invalid release tag'
+
+archive=pi-rs-$tag-$target.tar.gz
+base_url="https://github.com/$repo/releases/download/$tag"
 work=$(mktemp -d)
 stage=''
 cleanup() { rm -rf "$work"; if [ -n "$stage" ]; then rm -f "$stage"; fi; }
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
-gh_log=$work/gh.log
-tag=${PI_RS_VERSION:-}
-if [ -z "$tag" ]; then
-    if ! tag=$(gh release view --repo "$repo" --json tagName --jq .tagName 2>"$gh_log"); then
-        classify_gh_fail 'Cannot resolve release tag.' "$gh_log"
+
+printf 'Downloading pi-rs %s (%s)...\n' "$tag" "$target"
+curl -fsSL -H 'User-Agent: pi-rs-installer' -o "$work/SHA256SUMS.txt" "$base_url/SHA256SUMS.txt" || fail 'Missing release manifest.'
+
+if [ "$verify_provenance" = 1 ]; then
+    gh_log=$work/gh.log
+    if ! GH_HOST=github.com GH_PROMPT_DISABLED=1 gh attestation verify "$work/SHA256SUMS.txt" --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml" --source-ref "refs/tags/$tag" >"$gh_log" 2>&1; then
+        classify_gh_fail 'Release provenance verification failed; nothing installed.' "$gh_log"
     fi
 fi
-tag=v${tag#v}
-case "$tag" in *[!0-9A-Za-z.+-]*) fail 'Invalid release tag' ;; esac
-printf '%s\n' "$tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$' || fail 'Invalid release tag'
-archive=pi-rs-$tag-$target.tar.gz
-if ! gh release download "$tag" --repo "$repo" --pattern SHA256SUMS.txt --dir "$work" >"$gh_log" 2>&1; then
-    classify_gh_fail 'Missing release manifest.' "$gh_log"
-fi
-if ! gh attestation verify "$work/SHA256SUMS.txt" --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml" --source-ref "refs/tags/$tag" >"$gh_log" 2>&1; then
-    classify_gh_fail 'Release provenance verification failed; nothing installed.' "$gh_log"
-fi
+
 expected=$(awk -v asset="$archive" '($2 == asset || $2 == "*" asset) && NF==2 {n++; hash=$1} END {if(n!=1 || length(hash)!=64 || hash~/[^0-9a-fA-F]/) exit 1; print tolower(hash)}' "$work/SHA256SUMS.txt") || fail 'Missing, duplicate or invalid checksum'
-if ! gh release download "$tag" --repo "$repo" --pattern "$archive" --dir "$work" >"$gh_log" 2>&1; then
-    classify_gh_fail 'Archive download failed.' "$gh_log"
-fi
+curl -fsSL -H 'User-Agent: pi-rs-installer' -o "$work/$archive" "$base_url/$archive" || fail 'Archive download failed.'
+
 if command -v sha256sum >/dev/null 2>&1; then
-    actual=$(sha256sum "$work/$archive")
+    actual=$(sha256sum "$work/$archive" | awk '{print tolower($1)}')
 else
-    actual=$(shasum -a 256 "$work/$archive")
+    actual=$(shasum -a 256 "$work/$archive" | awk '{print tolower($1)}')
 fi
-[ "${actual%% *}" = "$expected" ] || fail 'Archive checksum mismatch'
+[ "$actual" = "$expected" ] || fail 'Archive checksum mismatch'
+
 entry=pi-rs-$tag-$target/pi-rs
 tar -xzf "$work/$archive" -C "$work" "$entry"
 [ -f "$work/$entry" ] && [ ! -L "$work/$entry" ] || fail 'Invalid archive entry'
